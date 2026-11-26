@@ -1439,6 +1439,9 @@ export struct HomeTab {
    * 已经下完过（已完成任务指着它、文件还在盘上）就跳过，不再堆重复任务和
    * " (n)" 副本（用户报：反复解析同一条链接，已完成里堆出两倍条目）。判定
    * 本身出错不拦下载，照常走建任务。
+   * r398：候选带实况视频地址（抖音图文实况照片）时，图片结果先算出不早退，
+   * 随后把同名 .mp4 一并派发（同样的去重），最后统一弹 toast；视频派发独立
+   * 兜底，失败只记日志，返回值与计数始终只认图片候选。
    */
   private async downloadShareCandidate(index: number, quiet: boolean): Promise<string> {
     const r: ShareParseResult | null = this.shareResult;
@@ -1447,49 +1450,92 @@ export struct HomeTab {
     }
     const c: ShareCandidate = r.candidates[index];
     const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+    const fileExists = (p: string): boolean => {
+      try {
+        return fs.accessSync(p);
+      } catch (e) {
+        return false;
+      }
+    };
     // r334 去重：与 addTask 同序先确立公共目录（静默无弹窗），再按引擎同源的
-    // 目录口径（MediaHelper.downloadDirForDownload）算候选的落点目录去比对
+    // 目录口径（MediaHelper.downloadDirForDownload）算候选的落点目录去比对。
+    // r398：目录与任务快照只算一次，图片与实况视频两次去重共用；判定出错
+    // 不拦下载（dir 为空时 spShareDupPath 恒返回 ''），照常走建任务
+    let dir: string = '';
+    const paths: string[] = [];
+    const dones: boolean[] = [];
     try {
       await PublicDownloadDir.ensurePublicDirPath(ctx);
-      const dir: string = MediaHelper.downloadDirForDownload(ctx);
-      const paths: string[] = [];
-      const dones: boolean[] = [];
+      dir = MediaHelper.downloadDirForDownload(ctx);
       for (const t of this.engine.getAllTasks()) {
         paths.push(t.filePath);
         dones.push(t.status === TaskStatus.COMPLETED);
       }
-      const dup: string = spShareDupPath(dir, sanitizeFileName(c.fileName), c.kind, paths, dones,
-        (p: string): boolean => {
-          try {
-            return fs.accessSync(p);
-          } catch (e) {
-            return false;
-          }
-        });
-      if (dup.length > 0) {
-        if (!quiet) {
-          promptAction.showToast({ message: '已存在，未重复下载' });
-        }
-        return 'skipped';
-      }
+    } catch (e) {
+      dir = '';
+    }
+    let outcome: string = 'failed';
+    let failMsg: string = '';
+    let imageDup: boolean = false;
+    try {
+      imageDup = spShareDupPath(dir, sanitizeFileName(c.fileName), c.kind, paths, dones, fileExists).length > 0;
     } catch (e) {
       // 去重判定出错不拦下载，照常建任务
     }
-    try {
-      const task: DownloadTaskInfo = await this.engine.addTask(c.url, c.fileName, c.referer,
-        undefined, undefined, undefined, undefined, undefined, ctx);
-      if (!quiet) {
-        promptAction.showToast({ message: '已添加下载' });
+    if (imageDup) {
+      outcome = 'skipped';
+    } else {
+      try {
+        const task: DownloadTaskInfo = await this.engine.addTask(c.url, c.fileName, c.referer,
+          undefined, undefined, undefined, undefined, undefined, ctx);
+        this.engine.startTask(task.id).catch((e: Error) => {
+          logWarn(`下载失败: ${e.message}`);
+        });
+        outcome = 'added';
+      } catch (e) {
+        failMsg = (e as Error).message;
+        logWarn(`新建下载失败: ${failMsg}`);
+        outcome = 'failed';
       }
-      this.engine.startTask(task.id).catch((e: Error) => {
-        logWarn(`下载失败: ${e.message}`);
-      });
-      return 'added';
-    } catch (e) {
-      logWarn(`新建下载失败: ${(e as Error).message}`);
-      promptAction.showToast({ message: `新建下载失败: ${(e as Error).message}` });
-      return 'failed';
     }
+    // r398：实况照片的视频一并派发（与图片同主名、扩展名换 .mp4，走普通
+    // MP4 直链的引擎/aria2 通道与既有完成登记）；独立 try/catch，失败只记
+    // 日志，绝不改变图片的结果与返回值
+    let videoAdded: boolean = false;
+    if (c.liveVideoUrl.length > 0) {
+      try {
+        const videoFileName: string = `${spNameStemExt(sanitizeFileName(c.fileName))[0]}.mp4`;
+        let videoDup: boolean = false;
+        try {
+          videoDup = spShareDupPath(dir, videoFileName, 'video', paths, dones, fileExists).length > 0;
+        } catch (e) {
+          // 去重判定出错不拦下载，照常建任务
+        }
+        if (!videoDup) {
+          const vtask: DownloadTaskInfo = await this.engine.addTask(c.liveVideoUrl, videoFileName, c.referer,
+            undefined, undefined, undefined, undefined, undefined, ctx);
+          logInfo(`实况视频一并下载: ${videoFileName}`);
+          this.engine.startTask(vtask.id).catch((e: Error) => {
+            logWarn(`下载失败: ${e.message}`);
+          });
+          videoAdded = true;
+        }
+      } catch (e) {
+        logWarn(`实况视频一并下载失败: ${(e as Error).message}`);
+      }
+    }
+    // toast 汇总：失败沿原路径口径（不受 quiet 影响）；其余仅单项派发时弹——
+    // 图片已添加、或图片已存在但实况视频新加了，都报「已添加下载」
+    if (outcome === 'failed') {
+      promptAction.showToast({ message: `新建下载失败: ${failMsg}` });
+    } else if (!quiet) {
+      if (outcome === 'added' || videoAdded) {
+        promptAction.showToast({ message: '已添加下载' });
+      } else {
+        promptAction.showToast({ message: '已存在，未重复下载' });
+      }
+    }
+    return outcome;
   }
 
   // ---------------- 退出 ----------------

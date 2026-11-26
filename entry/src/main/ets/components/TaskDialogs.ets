@@ -607,10 +607,30 @@ function spCleanObjectId(url: string): string {
   return id;
 }
 
+/** r398：从 video / bit_rate 记录里取 play_addr.url_list 第一条 http 地址，没有给空串 */
+function spLivePlayUrl(rec: Record<string, Object>): string {
+  const pa: Record<string, Object> | null = spRecOf(rec['play_addr']);
+  if (pa === null) {
+    return '';
+  }
+  const list: Object[] | null = spArrOf(pa['url_list']);
+  if (list === null) {
+    return '';
+  }
+  for (const entry of list) {
+    if (typeof entry === 'string' && (entry as string).startsWith('http')) {
+      return entry as string;
+    }
+  }
+  return '';
+}
+
 /** r338：cleanapi 换图结果（urls 是换好的全量地址，sub 是实际换掉的张数） */
 class CleanApiOutcome {
   urls: string[] = [];
   sub: number = 0;
+  /** r398：与 winners 平行的实况视频地址（命中的 detail 图是实况照片才非空，其余恒空串） */
+  liveUrls: string[] = [];
   /** detail JSON 的 status_code，读不到为 -1 */
   code: number = -1;
   /** detail images 张数（status_code=0 且 images 是数组时才记），否则 -1 */
@@ -628,6 +648,10 @@ class CleanApiOutcome {
 function spCleanApiApply(winners: string[], root: Object | null): CleanApiOutcome {
   const out: CleanApiOutcome = new CleanApiOutcome();
   out.urls = winners.slice();
+  out.liveUrls = [];
+  for (let i: number = 0; i < winners.length; i++) {
+    out.liveUrls.push('');
+  }
   if (root === null) {
     return out;
   }
@@ -657,6 +681,7 @@ function spCleanApiApply(winners: string[], root: Object | null): CleanApiOutcom
   out.ok = true;
   const candFirst: string[] = [];
   const candIds: string[][] = [];
+  const candLive: string[] = [];
   for (const imgObj of images) {
     const img: Record<string, Object> | null = spRecOf(imgObj);
     const list: Object[] | null = img !== null ? spArrOf(img['url_list']) : null;
@@ -678,20 +703,43 @@ function spCleanApiApply(winners: string[], root: Object | null): CleanApiOutcom
     }
     candFirst.push(first);
     candIds.push(ids);
+    // r398：实况照片的视频地址——video.play_addr 首条 http，取不到再退 bit_rate[0].play_addr
+    let live: string = '';
+    const video: Record<string, Object> | null = img !== null ? spRecOf(img['video']) : null;
+    if (video !== null) {
+      live = spLivePlayUrl(video);
+      if (live.length === 0) {
+        const brs: Object[] | null = spArrOf(video['bit_rate']);
+        if (brs !== null && brs.length > 0) {
+          const br0: Record<string, Object> | null = spRecOf(brs[0]);
+          if (br0 !== null) {
+            live = spLivePlayUrl(br0);
+          }
+        }
+      }
+    }
+    candLive.push(live);
   }
   for (let i: number = 0; i < winners.length; i++) {
     const wid: string = spCleanObjectId(winners[i]);
     let cand: string = '';
+    let matchJ: number = -1;
     if (wid.length > 0) {
       for (let j: number = 0; j < candIds.length; j++) {
         if (candIds[j].indexOf(wid) >= 0) {
           cand = candFirst[j];
+          matchJ = j;
           break;
         }
       }
     }
     if (cand.length === 0 && i < candFirst.length) {
       cand = candFirst[i];
+      matchJ = i;
+    }
+    // r398：命中图是实况照片时，把它的视频地址平行记下（与换图是否生效无关）
+    if (matchJ >= 0 && matchJ < candLive.length) {
+      out.liveUrls[i] = candLive[matchJ];
     }
     if (cand.startsWith('http') && cand.indexOf('dy-water') < 0 && cand !== winners[i]) {
       out.urls[i] = cand;
@@ -1087,6 +1135,7 @@ export struct ShareParseDialog {
     let codeText: string = '-';
     let imgsText: string = '-';
     let subText: string = '-';
+    let liveText: string = '-';
     const request: http.HttpRequest = http.createHttp();
     try {
       const options: http.HttpRequestOptions = {
@@ -1114,22 +1163,30 @@ export struct ShareParseDialog {
         imgsText = `${outcome.imgs}`;
       }
       let applied: number = 0;
+      let liveCount: number = 0;
       if (response.responseCode === 200 && outcome.ok) {
         for (let i: number = 0; i < result.candidates.length; i++) {
           result.candidates[i].url = outcome.urls[i];
+          // r398：实况视频地址平行落到候选（无实况时为空串，不影响原有流程）
+          result.candidates[i].liveVideoUrl = outcome.liveUrls[i] ?? '';
+          if (result.candidates[i].liveVideoUrl.length > 0) {
+            liveCount++;
+          }
         }
         applied = outcome.sub;
       }
       subText = `${applied}/${winners.length}`;
+      liveText = `${liveCount}`;
     } catch (e) {
       statusText = `err:${spTrunc(spOneLine((e as Error).message), 60)}`;
       codeText = '-';
       imgsText = '-';
       subText = '-';
+      liveText = '-';
     } finally {
       request.destroy();
     }
-    logInfo(`ShareParse cleanapi status=${statusText} code=${codeText} imgs=${imgsText} sub=${subText}`);
+    logInfo(`ShareParse cleanapi status=${statusText} code=${codeText} imgs=${imgsText} sub=${subText} live=${liveText}`);
     deliver();
   }
 

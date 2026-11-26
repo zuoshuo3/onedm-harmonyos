@@ -31,6 +31,8 @@ export class ShareCandidate {
   platform: string = '';
   /** 下载时要带的 Referer（平台 CDN 防盗链） */
   referer: string = '';
+  /** r398：实况照片的视频地址（仅抖音图文 cleanapi 命中时填，其余平台/流程恒空） */
+  liveVideoUrl: string = '';
 }
 
 /** r340：YouTube 字幕轨道（来自 player 响应的 captions 段；抖音/小红书不用） */

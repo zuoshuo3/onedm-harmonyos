@@ -1,6 +1,6 @@
-# OneDM Lite 3.1.396（HarmonyOS / API 26）
+# OneDM Lite 3.1.398（HarmonyOS / API 26）
 
-下载器优先的鸿蒙版 1DM Lite。当前版本 3.1.396（r396）；自 3.1.80（r376）以来的修复见 `CHANGELOG-3.1.396.md`。
+下载器优先的鸿蒙版 1DM Lite。当前版本 3.1.398（r398）；自 3.1.396（r396）以来的更新见 `CHANGELOG-3.1.398.md`，r377–r396 的修复见 `CHANGELOG-3.1.396.md`。
 3.1.80 基于 3.1.79 源码做了**可靠性修复**（详见 `CHANGELOG-3.1.80.md`），
 并把 README、`ARCHITECTURE.md` 与代码对齐（3.1.79 的 README 与实际代码差异很大）。
 

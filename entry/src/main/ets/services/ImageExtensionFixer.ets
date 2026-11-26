@@ -34,8 +34,10 @@
  * 纯 ArkTS 解码重编码：ImageSource 解码 → PixelMap → ImagePacker 以
  * image/jpeg、质量 92 打包到临时文件，验非空才改名就位，再删原图、走同一套
  * repoint 更新任务记录，最后登记 .jpg 进相册。转换在状态回调之后异步进行、
- * 不阻塞收尾；任一步失败都保留原图按原格式登记，绝不丢文件。动图 WebP 只
- * 取第一帧（createPixelMap 默认解第一帧）。详见 afterFix / convertWebpToJpeg。
+ * 不阻塞收尾；任一步失败都保留原图按原格式登记，绝不丢文件。详见 afterFix / convertWebpToJpeg。
+ * r397 追加：动图 WebP（帧数 > 1）不转码——转 JPEG 只剩第一帧、动画就没了。
+ * afterFix 在分流前先数帧数（ImageSource.getFrameCount），动图直接按原格式
+ * 登记 .webp；静态图与帧数读不到（未知）时才走 r332 的转 JPEG 流程。
  */
 import fs from '@ohos.file.fs';
 import common from '@ohos.app.ability.common';
@@ -95,12 +97,68 @@ export class ImageExtensionFixer {
    * 同一路径转失败过就不再转，后续状态回调直接登记原图（引擎自动移动换了
    * 路径，会以新路径重新尝试）。转换进行中又来状态回调时直接跳过——在途的
    * 那次收尾时会登记。
+   * r397：真 WebP 先异步数帧数——动图（帧数 > 1）不转码，直接按原格式登记
+   * .webp（见 countWebpFrames）；静态图与帧数未知（-1）才走原转换分流
+   * startWebpConvert，口径与 r332 完全一致。
    */
   private static afterFix(taskId: string, finalFile: FinalImageFile): void {
     if (ImageExtensionFixer.sniffImageExt(finalFile.path) !== 'webp') {
       ImageExtensionFixer.registerInGallery(taskId, finalFile);
       return;
     }
+    ImageExtensionFixer.countWebpFrames(finalFile.path)
+      .then((frames: number): void => {
+        if (frames > 1) {
+          logInfo(`动图WebP保留原图: ${finalFile.name}（${frames} 帧），按原格式登记`);
+          ImageExtensionFixer.registerInGallery(taskId, finalFile);
+          return;
+        }
+        ImageExtensionFixer.startWebpConvert(taskId, finalFile);
+      })
+      .catch((e: Error): void => {
+        // countWebpFrames 内部已全兜底（失败返回 -1），这里只是防漏网：
+        // 判定不了就按 r332 原口径走转换分流
+        logWarn(`图片帧数判定异常，按静态图处理: ${finalFile.name}，${e.message}`);
+        ImageExtensionFixer.startWebpConvert(taskId, finalFile);
+      });
+  }
+
+  /**
+   * r397：数一个 WebP 文件的帧数（动图判定用）。打开文件建 ImageSource
+   * （与 convertWebpToJpeg 同款构造）调 getFrameCount；源与句柄在 finally
+   * 里释放。任一步失败返回 -1（未知）——调用方按静态图走原转换流程，
+   * 转换本身再失败还有保留原图的兜底，判定失败绝不丢图。
+   */
+  private static async countWebpFrames(filePath: string): Promise<number> {
+    let file: fs.File | null = null;
+    let source: image.ImageSource | null = null;
+    try {
+      file = fs.openSync(filePath, fs.OpenMode.READ_ONLY);
+      source = image.createImageSource(file.fd);
+      const frames: number = await source.getFrameCount();
+      return frames;
+    } catch (e) {
+      return -1;
+    } finally {
+      if (source !== null) {
+        try {
+          source.release();
+        } catch (e) {
+          // 忽略
+        }
+      }
+      if (file !== null) {
+        try {
+          fs.closeSync(file);
+        } catch (e) {
+          // 忽略
+        }
+      }
+    }
+  }
+
+  /** r332 的 WebP 转 JPEG 分流本体（r397 起由 afterFix 数完帧数后调用，逻辑未动） */
+  private static startWebpConvert(taskId: string, finalFile: FinalImageFile): void {
     const key: string = `${taskId}|${finalFile.path}`;
     if (ImageExtensionFixer.convertInFlight.has(key)) {
       return;
@@ -137,7 +195,8 @@ export class ImageExtensionFixer {
    * 最终文件；目标 .jpg 已存在时照纠正流程的碰撞口径放弃转换（不覆盖别人的
    * 文件）。任一步失败：清掉临时文件、记一行失败日志、返回 null（调用方保留
    * 原图登记）。资源（PixelMap / ImageSource / ImagePacker / 文件句柄）在
-   * finally 里逐个释放。动图 WebP 只取第一帧。
+   * finally 里逐个释放。r397 起本方法只会被静态 WebP 与帧数未知的 WebP 走到
+   * （动图已在 afterFix 按原格式保留），createPixelMap 默认解第一帧对静态图无影响。
    */
   private static async convertWebpToJpeg(taskId: string, finalFile: FinalImageFile): Promise<FinalImageFile | null> {
     const srcPath: string = finalFile.path;
