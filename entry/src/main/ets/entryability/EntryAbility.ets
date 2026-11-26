@@ -7,6 +7,7 @@
  * 退出时按设置清除 Cookie/历史/网页存储。
  */
 import UIAbility from '@ohos.app.ability.UIAbility';
+import AbilityConstant from '@ohos.app.ability.AbilityConstant';
 import { BusinessError } from '@ohos.base';
 import Want from '@ohos.app.ability.Want';
 import window from '@ohos.window';
@@ -41,8 +42,39 @@ import { MediaConverter } from '../services/MediaConverter';
 export default class EntryAbility extends UIAbility {
   /** 待打开的主题链接（idmtheme 深链收到后由首页 onPageShow 消费） */
   static pendingThemeUrl: string = '';
+  /** r382：待消费的通知点击动作（'openFile' 打开文件 / 'openDetails' 进详情）与任务 ID。
+   * 与 pendingThemeUrl 同款暂存：onCreate（冷启动点通知）与 onNewWant（后台拉回）
+   * 两路都先经 captureNotifyAction 暂存到这里 + AppStorage，首页 HomeTab 消费一次后清空。 */
+  static pendingNotifyAction: string = '';
+  static pendingNotifyTaskId: string = '';
 
-  onCreate(): void {
+  /**
+   * r382：从 Want 里提取通知点击动作（DownloadNotifier 给终态通知挂的 WantAgent
+   * 只带 notifyAction / taskId 两个 parameters）。命中就暂存（静态字段供冷启动时
+   * 首页 aboutToAppear 捡，AppStorage 供已运行的首页 Watch 立即反应）并返回 true，
+   * 调用方直接 return，不再走下面的 uri 路由。普通深链/分享 Want 没有这两个
+   * 参数，返回 false、原样放行。
+   */
+  private static captureNotifyAction(want: Want): boolean {
+    try {
+      const params = want.parameters as Record<string, string> | undefined;
+      const action: string = (params?.['notifyAction'] as string) ?? '';
+      if (action.length === 0) {
+        return false;
+      }
+      const taskId: string = (params?.['taskId'] as string) ?? '';
+      EntryAbility.pendingNotifyAction = action;
+      EntryAbility.pendingNotifyTaskId = taskId;
+      AppStorage.setOrCreate<string>('notifyOpenAction', action);
+      AppStorage.setOrCreate<string>('notifyOpenTaskId', taskId);
+      logInfo(`收到通知点击: action=${action} taskId=${taskId}`);
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     // r249：日志落盘最先初始化（定下落盘路径，把上次运行的日志读回内存），
     // 再注册崩溃监听——崩了重开，运行日志页里才能看到崩之前的行。
     initLogger(this.context);
@@ -50,6 +82,9 @@ export default class EntryAbility extends UIAbility {
     // 倒进内存日志，打开“运行日志”页就能直接看到。
     CrashRecorder.init(this.context);
     CrashRecorder.loadIntoMemory();
+    // r382：冷启动点通知进来时，启动 Want 就带着 notifyAction——先暂存，
+    // 首页挂载后由 HomeTab.aboutToAppear 消费（此刻 UI 还不存在，不能直接处理）
+    EntryAbility.captureNotifyAction(want);
     // r143 临时诊断：把上次挂载留下的里程碑倒进内存日志（闪退前走到了哪一步）
     MountTrace.init(this.context);
     MountTrace.loadIntoMemory();
@@ -169,6 +204,11 @@ export default class EntryAbility extends UIAbility {
    * 智能下载开启时，分享来的下载链接直接新建下载；否则只记日志。
    */
   onNewWant(want: Want): void {
+    // r382：通知点击（应用在后台时 WantAgent 拉回前台走这里）——先于一切 uri
+    // 路由暂存，首页 Watch 立即消费；命中就不再往下走
+    if (EntryAbility.captureNotifyAction(want)) {
+      return;
+    }
     const uri: string = want.uri ?? '';
     // r192 M-69：magnet 深链——BT 已按用户要求排除，做不了磁力下载；只注册 scheme 接住链接，
     // 告诉用户不支持、并把磁力链接复制到剪贴板（可粘贴到别的 BT 客户端），不要静默吞掉。

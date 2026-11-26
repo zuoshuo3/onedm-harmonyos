@@ -4225,6 +4225,23 @@ export struct BrowserLite {
               this.closeTab(idx);
             }
           }
+          // r395：点下载直接回首页「下载中」看新任务（r394 是按返回才跳，
+          // 用户澄清要点击即跳）：先经既有分段请求桥让 HomeTab 切到
+          // 「下载中」（homeSegmentRequestIndex=0 + homeSegmentRequestSignal
+          // 自增），再自增 goHomeDownloadsSignal；最后 NavStore.pop()
+          // 弹掉本压栈页，露出页签宿主。信号须在 pop 之前发，
+          // 顺序与 r394 的返回分支一致。
+          // r396：消费端改时序——r395 真机上 @Watch 在 Home 被本页盖住时
+          // 写入信号被吸收、页签没切过去；改由 MainTabs 在 Home 目标页
+          // onShown 直读信号消费切页签，HomeTab 在 onHomeShown 补消费
+          // 分段请求。本处发信号 + 弹页的动作不变，只多一行链路日志。
+          AppStorage.setOrCreate<number>('homeSegmentRequestIndex', 0);
+          const segSignal: number = AppStorage.get<number>('homeSegmentRequestSignal') ?? 0;
+          AppStorage.setOrCreate<number>('homeSegmentRequestSignal', segSignal + 1);
+          const homeSignal: number = AppStorage.get<number>('goHomeDownloadsSignal') ?? 0;
+          AppStorage.setOrCreate<number>('goHomeDownloadsSignal', homeSignal + 1);
+          logInfo('GoHome dispatch jump');
+          NavStore.pop();
         },
         // r192 M-51：导出链接清单（不关弹窗，导完继续选）
         onExport: () => {

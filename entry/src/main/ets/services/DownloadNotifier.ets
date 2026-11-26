@@ -9,6 +9,7 @@
  */
 import notificationManager from '@ohos.notificationManager';
 import vibrator from '@ohos.vibrator';
+import wantAgent from '@ohos.app.ability.wantAgent';
 import common from '@ohos.app.ability.common';
 import { SettingsStore } from './SettingsStore';
 import { BackgroundRunner } from './BackgroundRunner';
@@ -104,7 +105,7 @@ export class DownloadNotifier {
     // r194：接线 playSoundOnComplete / vibrateOnComplete（原 1DM 的完成提醒）。
     // 提示音走通知槽 SERVICE_INFORMATION（LEVEL_HIGH，带系统默认提示音 + 横幅）；
     // 震动直接调 vibrator（通知槽的震动开关本版 API 改不了，只能走这个）。
-    await this.publish(taskId, fileName, '下载完成', false, settings.playSoundOnComplete);
+    await this.publish(taskId, fileName, '下载完成', false, settings.playSoundOnComplete, 'openFile');
     if (settings.vibrateOnComplete) {
       try {
         await vibrator.startVibration({ type: 'time', duration: 200 }, { usage: 'notification' });
@@ -126,7 +127,7 @@ export class DownloadNotifier {
     }
     this.lastUpdate.delete(taskId);
     await this.cancel(taskId);
-    await this.publish(taskId, fileName, `下载失败：${reason}`, false);
+    await this.publish(taskId, fileName, `下载失败：${reason}`, false, false, 'openDetails');
     this.notificationIds.delete(taskId);
   }
 
@@ -146,7 +147,7 @@ export class DownloadNotifier {
   }
 
   private async publish(taskId: string, title: string, text: string, ongoing: boolean,
-    playSound: boolean = false): Promise<void> {
+    playSound: boolean = false, action: string = ''): Promise<void> {
     let id: number | undefined = this.notificationIds.get(taskId);
     if (id === undefined) {
       id = this.nextId++;
@@ -183,6 +184,28 @@ export class DownloadNotifier {
     };
     if (slotType !== undefined) {
       request.notificationSlotType = slotType;
+    }
+    // r382：终态通知（完成/失败）挂 WantAgent——此前 request 完全没带 wantAgent，
+    // 点通知毫无反应（用户 2026-11-26 报）。点完成通知应打开已下载文件、点失败
+    // 通知应进任务详情：Want 只带 notifyAction + taskId 两个参数回 EntryAbility，
+    // 由 EntryAbility 暂存、首页消费（见 EntryAbility.captureNotifyAction 与
+    // HomeTab.consumePendingNotifyAction）。进度通知 action 为空，不挂，保持原样。
+    // 创建失败只降级为“通知照发、点击无动作”，不能让通知本身发不出去。
+    if (action.length > 0) {
+      try {
+        request.wantAgent = await wantAgent.getWantAgent({
+          wants: [{
+            bundleName: 'com.example.onedm.lite',
+            abilityName: 'EntryAbility',
+            parameters: { notifyAction: action, taskId: taskId }
+          }],
+          operationType: wantAgent.OperationType.START_ABILITY,
+          requestCode: id,
+          wantAgentFlags: [wantAgent.WantAgentFlags.UPDATE_PRESENT_FLAG]
+        });
+      } catch (e) {
+        logWarn(`创建通知 WantAgent 失败（通知照发，点击将无动作）: ${(e as Error).message}`);
+      }
     }
     try {
       await notificationManager.publish(request);

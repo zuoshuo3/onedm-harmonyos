@@ -37,7 +37,8 @@
 import common from '@ohos.app.ability.common';
 import { SymbolGlyphModifier, SegmentButton, SegmentButtonOptions, Chip, uiMaterial } from '@kit.ArkUI';
 import { LengthMetrics } from '@ohos.arkui.node';
-import { HdsTabs, HdsNavigation, HdsNavDestination, ScrollEffectType, BottomBuilderShowType } from '@kit.UIDesignKit';
+import { HdsTabs, HdsTabsController, HdsNavigation, HdsNavDestination, ScrollEffectType, BottomBuilderShowType } from '@kit.UIDesignKit';
+import { logInfo } from '../utils/Logger';
 import EntryAbility from '../entryability/EntryAbility';
 import { Theme } from '../services/Theme';
 import { Immersive } from '../services/Immersive';
@@ -76,13 +77,34 @@ struct MainTabs {
   /** r364：首页标题栏桥的渲染侧订阅（状态本体归 HomeTab，本页只读渲染；
    * 'homeMultiSelect' 与 onBackPress 读的同一键。计数两键带 Watch 改分段字，
    * 分段下标键带 Watch 对齐选中态——守卫见各 Watch 方法） */
-  @StorageProp('homeMultiSelect') barMultiSelect: boolean = false;
+  @StorageProp('homeMultiSelect') @Watch('onHomeMultiSelectChanged') barMultiSelect: boolean = false;
   @StorageProp('homeSelectedCount') barSelectedCount: number = 0;
   @StorageProp('homeAllSelected') barAllSelected: boolean = false;
   @StorageProp('homeVisibleCount') barVisibleCount: number = 0;
   @StorageProp('homeDlCount') @Watch('onHomeBarCountsChanged') barDlCount: number = 0;
   @StorageProp('homeCompCount') @Watch('onHomeBarCountsChanged') barCompCount: number = 0;
   @StorageProp('homeBarSegmentIndex') @Watch('onHomeBarSegmentIndexChanged') barSegmentIndex: number = 0;
+  /** r396：浏览器派发下载后跳首页的信号水位（BrowserLite 自增
+   * 'goHomeDownloadsSignal'）。r394/r395 用 @StorageProp+@Watch 在本页
+   * 消费，真机实证不可靠：信号在 Home 目标页被浏览器压栈页盖住时写入，
+   * @Watch 被吸收、处理方法不跑，弹页后只露出浏览页签起始页。改在 Home
+   * 目标页 onShown 里直读 AppStorage 消费（见 destinationBuilder 的 Home
+   * 分支），本字段只留水位守卫，同值不重复执行 */
+  private lastGoHomeSignal: number = 0;
+  /** r396：页签控制器——程序切页签（跳首页 / 回浏览器）除落 selectedTab
+   * 外再调 changeIndex 双保险（宿主原设计只有点按一条切换来源、HdsTabs
+   * 只给单向 index；r395 真机上 selectedTab 已落 0 而页签没切过去） */
+  private tabsController: HdsTabsController = new HdsTabsController();
+  /** r394（追加）：一次性“返回回浏览器”武装——跳首页落定后，用户在首页
+   * 按返回 → 回浏览页签而不是退出应用（消费在 handleRootBack）。作废条件：
+   * 用户手动切页签（onChange 判别）、Home 被压栈页盖住（Home 目标页
+   * onHidden）、首页进入多选（barMultiSelect 的 Watch），任一发生即按
+   * 平常返回行为，不再跳 */
+  private returnToBrowserArmed: boolean = false;
+  /** r394（追加）：信号驱动切页签的目标下标——onChange 拿它区分程序切换
+   * 与用户点按（回调下标与它同值 = 程序切换，不作废武装）；-1 = 无待判
+   * 的程序切换 */
+  private lastSignalTabTarget: number = -1;
   @State homeSegmentIndexes: number[] = [0];
   /** r364：标题栏分段的选项对象（V1 capsule，r362 形态——@Observed 选项 +
    * 原地改字是与 AppStorage 桥最简的接法，故不沿用 r363 的 V2）。材质细化
@@ -209,6 +231,25 @@ struct MainTabs {
         AppStorage.setOrCreate<number>('homeMultiExit', n + 1);
         return true;
       }
+      // r394（追加）：一次性“返回回浏览器”——跳首页后用户在首页按返回，
+      // 回浏览页签而不是退出应用（武装/作废见 returnToBrowserArmed 字段
+      // 注）。栈深显式查 <=1：本方法也被页级 onBackPress 在事件冒泡时
+      // 调用，那时可能有压栈页在顶，不该隔着它切页签。切法与点按页签
+      // 同款：先自增 multiSelectExitSignal（onChange 对任何切页签都发
+      // 的既有信号），再记程序切换目标、落 selectedTab 驱动 HdsTabs 切
+      // 过去；随后 onChange 的同值回调据目标判为程序切换、守卫跳过其余
+      // 信号，不重复发
+      if (this.returnToBrowserArmed && NavStore.stack.size() <= 1) {
+        this.returnToBrowserArmed = false;
+        const n: number = AppStorage.get<number>('multiSelectExitSignal') ?? 0;
+        AppStorage.setOrCreate<number>('multiSelectExitSignal', n + 1);
+        this.lastSignalTabTarget = 2;
+        this.selectedTab = 2;
+        // r396：与跳首页同款双保险——落 selectedTab 之外再经控制器切一次
+        this.tabsController.changeIndex(2);
+        logInfo('GoHome return-to-browser consume');
+        return true;
+      }
     }
     if (this.selectedTab === 1) {
       const ms: boolean = AppStorage.get<boolean>('filesMultiSelect') ?? false;
@@ -314,6 +355,16 @@ struct MainTabs {
     }
   }
 
+  /** r394（追加）：首页进入多选 → “回浏览器”武装作废。多选期间返回先退
+   * 多选是既有规则（handleRootBack 的首页分支在消费判断之前先处理多选）；
+   * 若不作废，用户退出多选后再按返回会意外跳去浏览页签，而不是按平常
+   * 退出应用 */
+  private onHomeMultiSelectChanged(): void {
+    if (this.barMultiSelect) {
+      this.returnToBrowserArmed = false;
+    }
+  }
+
   /**
    * r364：首页标题行（标题栏 content.stackBuilder 托管；r366 起托管位置为
    * Home 目标页的标题栏，形态与桥接不变）——形态逐项照搬
@@ -404,11 +455,13 @@ struct MainTabs {
   /**
    * r366：四页签宿主（原 build() 根内容整树原样迁入，成为 'Home' 目标页的内容）。
    * 注：HdsTabsOptions 的 index 不支持 $$ 双向绑定语法（编译器不认），
-   * 用单向 index + onChange 同步（点按是唯一的切换来源，onChange 必达）
+   * 用单向 index + onChange 同步（点按是主要的切换来源，onChange 必达）。
+   * r396：另挂 tabsController——程序切页签（跳首页 / 回浏览器）走
+   * selectedTab 落值 + controller.changeIndex 双路（见 tabsController 字段注）
    */
   @Builder
   private homeTabsContent() {
-    HdsTabs({ barPosition: BarPosition.End, index: this.selectedTab }) {
+    HdsTabs({ barPosition: BarPosition.End, index: this.selectedTab, controller: this.tabsController }) {
       TabContent() {
         HomeTab()
       }.tabBar(this.tabBarStyle($r('sys.symbol.house_fill'), '首页'))
@@ -446,12 +499,24 @@ struct MainTabs {
     .scrollable(false)
     .animationDuration(300)
     .onChange((index: number) => {
+      // r394（追加）：程序切换（跳首页 / 回浏览器，发起处已记目标下标）的
+      // 回调不算手动切换；其余下标变化都是用户点按 → “回浏览器”武装作废
+      if (index === this.lastSignalTabTarget) {
+        this.lastSignalTabTarget = -1;
+      } else {
+        this.returnToBrowserArmed = false;
+      }
       // r343：真正切了页签（index 与当前不同）时发全局退出多选信号——首页/文件页
       // 在多选里切走再回来应已退出多选（用户口述定版）。index 未变的回调（初始
       // 挂载若触发也必是同值）不发信号；页签页经 @StorageProp 收到后各自退出。
       if (index !== this.selectedTab) {
         const n: number = AppStorage.get<number>('multiSelectExitSignal') ?? 0;
         AppStorage.setOrCreate<number>('multiSelectExitSignal', n + 1);
+      }
+      // r379：切回首页页签 → 自增 'homeShownTick'，HomeTab 收到后重挂引擎
+      // 监听并与引擎全量对齐（与 Home 目标页 onShown 同一座桥）
+      if (index === 0 && index !== this.selectedTab) {
+        this.bumpHomeSignal('homeShownTick');
       }
       this.selectedTab = index;
     })
@@ -551,6 +616,41 @@ struct MainTabs {
         // r373：本目标页被回调即说明它在栈顶、也就是栈底（其上无压栈页），
         // 无可消费时同页级兜底：结束应用，不让框架把 Home 弹栈留空白页
         return this.exitAppAtRoot();
+      })
+      .onShown(() => {
+        // r396：先消费待处理的跳首页信号——直读 AppStorage 而非 @Watch
+        // （信号在 Home 被浏览器压栈页盖住时写入，@Watch 消费不可靠、
+        // r395 真机未切页签，见 lastGoHomeSignal 字段注）。消费动作与
+        // r394 的 @Watch 处理同款：武装一次性“返回回浏览器”、自增
+        // 'multiSelectExitSignal'（切页签退出多选，r343）、记程序切换
+        // 目标、落 selectedTab 并经控制器 changeIndex(0) 双路切页签；
+        // 随后 onChange 的同值回调据目标判为程序切换，不作废武装、
+        // 不重复发信号。无待处理信号时（平常从日志页等目标页返回）
+        // 本段整段跳过，不触发任何跳页签。
+        const sig: number = AppStorage.get<number>('goHomeDownloadsSignal') ?? 0;
+        if (sig !== this.lastGoHomeSignal) {
+          this.lastGoHomeSignal = sig;
+          this.returnToBrowserArmed = true;
+          const n: number = AppStorage.get<number>('multiSelectExitSignal') ?? 0;
+          AppStorage.setOrCreate<number>('multiSelectExitSignal', n + 1);
+          this.lastSignalTabTarget = 0;
+          this.selectedTab = 0;
+          this.tabsController.changeIndex(0);
+          logInfo(`GoHome onShown consume sig=${sig}`);
+        }
+        // r379：Home 目标页重新可见（压栈页弹出回到栈底，如从日志页返回）→
+        // 自增 'homeShownTick'，HomeTab 收到后重挂引擎监听并全量对齐。
+        // 与 BrowserDestination 的 onShown → shownTick 同款桥；HomeTab 与本页
+        // 同属一棵树、无包装层可传 @Prop，故走 AppStorage 计数。排在跳首页
+        // 消费之后：HomeTab 的 shown 重同步（含分段请求补消费）在切页签
+        // 发起之后跑。
+        this.bumpHomeSignal('homeShownTick');
+      })
+      .onHidden(() => {
+        // r394（追加）：Home 被压栈页盖住（跳首页落定后用户又点进了某个
+        // 目标页）→ “回浏览器”武装作废：之后返回先回首页，再按返回应
+        // 按平常退出应用，不再跳浏览页签
+        this.returnToBrowserArmed = false;
       })
     } else if (name === 'About') {
       HdsNavDestination() {

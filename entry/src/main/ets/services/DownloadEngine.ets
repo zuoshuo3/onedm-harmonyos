@@ -68,6 +68,9 @@ export class DownloadEngine {
   private running: Set<string> = new Set<string>();
   private pauseFlags: Set<string> = new Set<string>();
   private cancelFlags: Set<string> = new Set<string>();
+  /** r392：暂停收尾（worker 未退出）期间用户点了继续——先记意图，worker 在
+   * startTask 的 finally 真正退出后重新拉起；暂停/取消/删除都会清掉它 */
+  private resumeRequested: Set<string> = new Set<string>();
   private progressListeners: Array<(e: ProgressEvent) => void> = [];
   private statusListeners: Array<(task: DownloadTaskInfo) => void> = [];
   private removeListeners: Array<(taskId: string) => void> = [];
@@ -85,6 +88,9 @@ export class DownloadEngine {
   private speedHistoryLoaded: boolean = false;
   /** r342：每任务 emit 计数（速度历史下载中落盘节流用） */
   private speedHistoryEmitCounts: Map<string, number> = new Map<string, number>();
+  /** r381：速度历史区间平均的锚点（{时刻, 已下载字节}）——历史每点记自上一个
+   * 记录点以来的平均速度，锚点即上一个记录点；暂停/完成/失败与删除时清 */
+  private speedHistoryAnchors: Map<string, SpeedSample> = new Map<string, SpeedSample>();
   /** 正在跑的任务数（排队上限用） */
   private activeCount: number = 0;
   /** 等空位的任务唤醒函数 */
@@ -313,12 +319,24 @@ export class DownloadEngine {
         const delta: number = task.downloadedSize - oldest.bytes;
         task.speed = delta > 0 ? Math.floor(delta * 1000 / span) : 0;
       }
-      // r342：速度历史（详情页图表，与窗口采样是两套数据）：记算好的速度值，
+      // 速度历史（详情页图表，与窗口采样是两套数据）。r342 原记采样瞬间的
+      // 滑动窗口速度；r381 改记区间平均：每点是自上一个记录点（锚点）以来的
+      // 平均速度（字节增量÷时间，锚点间隔至少 1 秒）——HLS 分片是攒批写盘的，
+      // 瞬间值大多为 0、夹几个尖峰，拼不成整条曲线；区间平均把空窗摊平，
+      // 整段下载连成一条连续曲线。首个记录点（无锚点）仍记当时的窗口速度。
       // 超 240 条抽稀（隔条保留），曲线始终覆盖整个下载过程；完成/失败不清，
       // 任务删除才清（见 deleteTask）。落盘节流：每 20 次 emit 写一次 JSON，
       // 完成/失败/暂停另有 emitStatus 的落点（见彼处）。
       let history: number[] = this.speedHistory.get(task.id) ?? [];
-      history.push(task.speed);
+      const anchor: SpeedSample | undefined = this.speedHistoryAnchors.get(task.id);
+      if (anchor === undefined || task.downloadedSize < anchor.bytes) {
+        // 无锚点或进度被重置：以当前点为锚，第一点记当时的窗口速度
+        this.speedHistoryAnchors.set(task.id, { t: now, bytes: task.downloadedSize });
+        history.push(task.speed);
+      } else if (now - anchor.t >= 1000) {
+        history.push(Math.floor((task.downloadedSize - anchor.bytes) * 1000 / (now - anchor.t)));
+        this.speedHistoryAnchors.set(task.id, { t: now, bytes: task.downloadedSize });
+      }
       if (history.length > 240) {
         const halved: number[] = [];
         for (let i = 0; i < history.length; i += 2) {
@@ -335,8 +353,10 @@ export class DownloadEngine {
         this.speedHistoryEmitCounts.set(task.id, emitCount);
       }
     } else {
-      // 非下载中：清窗口采样（暂停/完成/失败后重下不带旧窗口）；历史保留给图表
+      // 非下载中：清窗口采样（暂停/完成/失败后重下不带旧窗口）；历史保留给图表。
+      // r381：同时清历史锚点，续传时重新起锚，不把暂停间隙算进区间平均
       this.speedSamples.delete(task.id);
+      this.speedHistoryAnchors.delete(task.id);
     }
     this.lastEmitTime.set(task.id, now);
     this.lastEmitBytes.set(task.id, task.downloadedSize);
@@ -511,6 +531,11 @@ export class DownloadEngine {
       return;
     }
     if (this.running.has(taskId)) {
+      // r392：暂停还在收尾（worker 未退出）时点继续——记下意图，worker 在
+      // finally 真正退出后重新拉起，不让这次点击白点（见 finally 的处理）
+      if (task.status === TaskStatus.PAUSED && this.pauseFlags.has(taskId)) {
+        this.resumeRequested.add(taskId);
+      }
       return;
     }
     // 仅 Wi-Fi 设置：当前不是 Wi-Fi 就不开始，任务置为已暂停并写明原因
@@ -551,30 +576,43 @@ export class DownloadEngine {
       this.emitStatus(task);
       this.refreshBackgroundState();
       await this.runTaskWithRecovery(task);
-      if (task.status === TaskStatus.DOWNLOADING) {
-        if (this.pauseFlags.has(taskId)) {
-          // 暂停时文件还没下完才算暂停；单次下载在暂停前已拉完的，仍算完成
-          const finished: boolean = task.totalSize > 0 && task.downloadedSize >= task.totalSize;
-          if (finished) {
-            await this.onTaskCompleted(task);
-          } else {
-            await this.onTaskPaused(task);
-          }
-        } else if (!this.cancelFlags.has(taskId)) {
+      if (this.pauseFlags.has(taskId) &&
+        (task.status === TaskStatus.DOWNLOADING || task.status === TaskStatus.PAUSED)) {
+        // 暂停收尾。r392：pauseTask 已在点击时即时置 PAUSED（不等 worker 排空
+        // 在途分片），到这里状态可能是 PAUSED——对账照旧走：暂停时文件还没
+        // 下完才算暂停；单次下载在暂停前已拉完的，仍算完成。onTaskPaused
+        // 幂等，与即时置位重复执行无副作用（“已暂停”日志只在这里打）。
+        // 取消中的任务状态是 CANCELED，不进此分支（保持原有行为）。
+        const finished: boolean = task.totalSize > 0 && task.downloadedSize >= task.totalSize;
+        if (finished) {
           await this.onTaskCompleted(task);
+        } else {
+          await this.onTaskPaused(task);
         }
+      } else if (task.status === TaskStatus.DOWNLOADING && !this.cancelFlags.has(taskId)) {
+        await this.onTaskCompleted(task);
       }
     } catch (e) {
       if (task.status === TaskStatus.DOWNLOADING) {
         await this.onTaskFailed(task, (e as Error).message);
       }
     } finally {
+      // r392：先取“暂停收尾后继续”的意图再清标志（意图已在上方暂停分支判断过，
+      // 这里只认最终状态仍是 PAUSED 的——排空期间下完的走完成、取消的走取消，
+      // 都不再拉起；任务若已被删，startTask 查不到任务会直接返回，不会复活）
+      const resumeAfterDrain: boolean = this.resumeRequested.delete(taskId) &&
+        task.status === TaskStatus.PAUSED;
       this.running.delete(taskId);
       // 任务真正停下来了才清标志：删任务/取消时设的标志要活到 worker 退出为止（见 deleteTask）
       this.pauseFlags.delete(taskId);
       this.cancelFlags.delete(taskId);
       if (slotAcquired) {
         this.releaseSlot();
+      }
+      if (resumeAfterDrain) {
+        this.startTask(taskId).catch(() => {
+          // 忽略：失败原因已由 startTask 内部记录
+        });
       }
     }
   }
@@ -801,6 +839,8 @@ export class DownloadEngine {
     if (!task) {
       return;
     }
+    // r392：新的暂停操作作废之前记下的“收尾后继续”意图（最后一次操作为准）
+    this.resumeRequested.delete(taskId);
     if (task.status === TaskStatus.QUEUED) {
       // 排队中：直接置暂停并叫醒排队循环
       this.pauseFlags.add(taskId);
@@ -817,7 +857,14 @@ export class DownloadEngine {
     this.pauseFlags.add(taskId);
     // m3u8 也要通知 HLS 下载器停下
     HlsDownloader.getInstance().pause(taskId);
-    // 正在跑的分段会自己停下来；状态由 startTask 的尾巴收尾（见 onTaskPaused）
+    // r392：状态即时翻 PAUSED 并通知界面——不再等 worker 把在途分片排空
+    // （慢 CDN 上一批要二十多秒，按钮看起来像没反应）。在途分片仍由下载器
+    // 自己停下；startTask 的尾巴负责最后对账（见 onTaskPaused，日志在那边打，
+    // 这里不重复打）。
+    task.status = TaskStatus.PAUSED;
+    task.speed = 0;
+    await this.persistTask(task);
+    this.emitStatus(task);
   }
 
   /**
@@ -843,6 +890,8 @@ export class DownloadEngine {
     if (!task) {
       return;
     }
+    // r392：取消作废“收尾后继续”意图，任务不能被 finally 重新拉起
+    this.resumeRequested.delete(taskId);
     this.cancelFlags.add(taskId);
     this.pauseFlags.add(taskId);
     HlsDownloader.getInstance().cancel(taskId);
@@ -867,6 +916,8 @@ export class DownloadEngine {
     if (!task) {
       return;
     }
+    // r392：删除作废“收尾后继续”意图，已删任务绝不能被 finally 重新拉起
+    this.resumeRequested.delete(taskId);
     // 正在跑的任务：只设标志，不能在这里清。
     // 以前设完立刻 delete，worker 循环里 `pauseFlags.has()` 就永远为 false，
     // 用户删掉任务后它还会把剩下的分段全下完（写进已 unlink 的 fd，纯耗流量和电）。
@@ -890,6 +941,7 @@ export class DownloadEngine {
     this.speedSamples.delete(taskId);
     this.speedHistory.delete(taskId);
     this.speedHistoryEmitCounts.delete(taskId);
+    this.speedHistoryAnchors.delete(taskId);
     this.flushSpeedHistory();
     SpeedLimiter.getInstance().clear(taskId);
     DownloadNotifier.getInstance().cancel(taskId).catch(() => {

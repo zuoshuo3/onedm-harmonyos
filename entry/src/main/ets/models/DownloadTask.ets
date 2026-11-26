@@ -116,6 +116,12 @@ export class DownloadTaskInfo {
    * 续传前按这个值把文件截断，保证“文件内容”和“已完成分片数”严格对齐。
    */
   hlsBytesDone: number = 0;
+  /**
+   * r392：HLS 清单的分片总数（解析清单时落库）。内存里的分片进度表重启即失，
+   * 进度条/分块图改用 已下分片 ÷ 本字段 兜底，重启后暂停态也能显示进度；
+   * 0 = 还没解析过清单（未开始或老记录）。
+   */
+  hlsTotalSegments: number = 0;
   /** 清单正文是否已从库里加载（启动时为了省内存不读 playlist_text，用到再查） */
   playlistLoaded: boolean = false;
   /** 分段列表（普通下载用；HLS 任务为空） */
@@ -165,6 +171,7 @@ export class DownloadTaskInfo {
     c.hlsDoneSegments = this.hlsDoneSegments;
     c.hlsPlaylistKey = this.hlsPlaylistKey;
     c.hlsBytesDone = this.hlsBytesDone;
+    c.hlsTotalSegments = this.hlsTotalSegments;
     c.segments = this.segments.slice();
     c.failCount = this.failCount;
     return c;

@@ -53,7 +53,7 @@ export struct TaskDetails {
   /** 最近的速度样本（MB/s），最多 40 个；r342：打开时先用引擎记录的历史播种，
    * 本页打开期间再续接实时采样（此前只有本页采样、完成任务打开恒为空图） */
   @State speedSamples: number[] = [];
-  /** 速度图画布尺寸（px，onAreaChange 量到） */
+  /** 速度图画布尺寸（vp，onAreaChange 量到；Canvas 2D 坐标同为 vp，字段名沿用 Px 后缀） */
   @State chartWidthPx: number = 0;
   @State chartHeightPx: number = 0;
   /** 提音频转码进度 */
@@ -127,7 +127,29 @@ export struct TaskDetails {
     if (task.isM3u8) {
       const prog = HlsDownloader.getInstance().getSegmentProgress(task.id);
       if (prog && prog.total > 0) {
-        return Math.floor((prog.done / prog.total) * 100);
+        // r389：原按已写分片数取整——一批分片拉取期（十几秒）done 不动、条冻结，
+        // 写盘时整批跳一截；改按字节插值：落盘字节算平均分片大小，在途字节
+        // （downloadedSize 含在途）折算成小数分片，条随字节走；done=0 或落盘
+        // 字节未知时回落分片比。引擎与落盘真值未动。
+        // r393：暂停态只按落盘分片比显示——downloadedSize 含在途批次字节，
+        // 暂停后百分比还涨会像没停住；在途字节落盘前被杀会丢弃，不算已下载
+        if (task.status === TaskStatus.PAUSED) {
+          return (prog.done / prog.total) * 100;
+        }
+        const live: DownloadTaskInfo | undefined = this.engine.getTask(task.id);
+        const written: number = live ? live.hlsBytesDone : 0;
+        if (prog.done > 0 && written > 0) {
+          const avgSeg: number = written / prog.done;
+          const partial: number = Math.min(Math.max(0, task.downloadedSize - written) / avgSeg, prog.total - prog.done);
+          return ((prog.done + partial) / prog.total) * 100;
+        }
+        return (prog.done / prog.total) * 100;
+      }
+      // r392：内存分片表不存在时（重启后、还没点继续）用落库的已下/总数兜底，
+      // 暂停态进度不再是 0；无落库总数（没解析过清单）才回落 0/100
+      if (task.hlsTotalSegments > 0) {
+        const pct: number = (task.hlsDoneSegments / task.hlsTotalSegments) * 100;
+        return Math.min(100, Math.max(0, pct));
       }
       return task.status === TaskStatus.COMPLETED ? 100 : 0;
     }
@@ -135,6 +157,25 @@ export struct TaskDetails {
       return Math.floor((task.downloadedSize / task.totalSize) * 100);
     }
     return task.status === TaskStatus.COMPLETED ? 100 : 0;
+  }
+
+  /** r393：详情页「已下载」显示字节——与首页同口径：暂停态的 HLS 任务只算
+   * 落盘字节（hlsBytesDone）；downloadedSize 含在途批次字节、暂停后还会涨，
+   * 在途字节落盘前若应用被杀会丢弃，不算已下载。下载中/已完成不变 */
+  private displayDownloadedBytes(): number {
+    const task: DownloadTaskInfo | null = this.task;
+    if (!task) {
+      return 0;
+    }
+    if (task.isM3u8 && task.status === TaskStatus.PAUSED) {
+      const live: DownloadTaskInfo | undefined = this.engine.getTask(task.id);
+      const written: number = live ? live.hlsBytesDone : task.hlsBytesDone;
+      const doneSegs: number = live ? live.hlsDoneSegments : task.hlsDoneSegments;
+      if (written > 0 || doneSegs > 0) {
+        return written;
+      }
+    }
+    return task.downloadedSize;
   }
 
   /** r342：用引擎的速度历史播种图表（B/s → MB/s，与 pushSpeedSample 同换算）；
@@ -191,6 +232,23 @@ export struct TaskDetails {
 
   // ---------------- 分块 ----------------
 
+  /** r391：HLS 任务的分片总数（实时进度优先，r392 起无实时进度时用落库总数兜底）；
+   * 非 HLS 或两者都没有时返回 0。
+   * HLS 清单不带总字节数（totalSize 恒 -1），分块格子原来只能显示未知；
+   * 改用分片总数画格子，与分片进度同源、是真实状态。 */
+  private hlsGridTotal(): number {
+    const task: DownloadTaskInfo | null = this.task;
+    if (!task || !task.isM3u8) {
+      return 0;
+    }
+    const prog = HlsDownloader.getInstance().getSegmentProgress(task.id);
+    if (prog && prog.total > 0) {
+      return prog.total;
+    }
+    // r392：内存分片表不存在时（重启后暂停态）用落库的分片总数，分块图照样画得出
+    return task.hlsTotalSegments > 0 ? task.hlsTotalSegments : 0;
+  }
+
   /** 分块大小：原版参考值——542.85 MB 的文件分块 1 MB、3.58 MB 的文件分块 512 KB */
   private chunkSize(): number {
     const task: DownloadTaskInfo | null = this.task;
@@ -211,6 +269,11 @@ export struct TaskDetails {
 
   /** 网格显示的格子数（最多 120 格，按比例缩放显示） */
   private gridCellCount(): number {
+    // r391：HLS 有实时分片进度时按分片数画格子；完成任务分片进度已清、仍走 totalSize 字节路径
+    const hlsTotal: number = this.hlsGridTotal();
+    if (hlsTotal > 0) {
+      return Math.min(hlsTotal, 120);
+    }
     return Math.min(this.chunkCount(), 120);
   }
 
@@ -234,6 +297,79 @@ export struct TaskDetails {
 
   // ---------------- 速度折线图 ----------------
 
+  /** 显示平滑：居中移动平均（窗口 5，边缘用可用邻居），只影响绘图、不改原始采样 */
+  private smoothSpeedSamples(samples: number[]): number[] {
+    const n: number = samples.length;
+    const out: number[] = [];
+    for (let i = 0; i < n; i++) {
+      let sum: number = 0;
+      let cnt: number = 0;
+      for (let j = i - 2; j <= i + 2; j++) {
+        if (j >= 0 && j < n) {
+          sum += samples[j];
+          cnt++;
+        }
+      }
+      out.push(cnt > 0 ? sum / cnt : 0);
+    }
+    return out;
+  }
+
+  /** 纵轴刻度间隔：取 ≥ peak/5 的最小「好看」值（{0.1,0.2,0.25,0.5,1,2,2.5,5,10}×10^k），
+   * 轴顶 = 间隔×5，共 5 段 6 个刻度（与奇妙下载一致）；peak ≤ 0 时返回 0.25（轴顶 1.25） */
+  private niceChartInterval(peak: number): number {
+    if (peak <= 0) {
+      return 0.25;
+    }
+    const steps: number[] = [0.1, 0.2, 0.25, 0.5, 1, 2, 2.5, 5, 10];
+    const target: number = peak / 5;
+    let best: number = Number.MAX_VALUE;
+    for (let k = -3; k <= 6; k++) {
+      const scale: number = Math.pow(10, k);
+      for (const s of steps) {
+        const cand: number = s * scale;
+        if (cand >= target && cand < best) {
+          best = cand;
+        }
+      }
+    }
+    return best === Number.MAX_VALUE ? 0.25 : best;
+  }
+
+  /** 刻度标签：最多 2 位小数，去掉末尾的 0 和小数点（如 0、0.25、0.5、2） */
+  private formatChartTick(v: number): string {
+    let s: string = v.toFixed(2);
+    if (s.indexOf('.') >= 0) {
+      s = s.replace(/0+$/, '');
+      if (s.endsWith('.')) {
+        s = s.substring(0, s.length - 1);
+      }
+    }
+    return s;
+  }
+
+  /** 沿点列描一条平滑曲线路径（Catmull-Rom → 三次贝塞尔，1/6 因子）；只 beginPath+描线，不填充/描边 */
+  private traceSmoothCurve(ctx: CanvasRenderingContext2D, xs: number[], ys: number[]): void {
+    const n: number = xs.length;
+    ctx.beginPath();
+    ctx.moveTo(xs[0], ys[0]);
+    for (let i = 0; i < n - 1; i++) {
+      const p0x: number = xs[Math.max(0, i - 1)];
+      const p0y: number = ys[Math.max(0, i - 1)];
+      const p1x: number = xs[i];
+      const p1y: number = ys[i];
+      const p2x: number = xs[i + 1];
+      const p2y: number = ys[i + 1];
+      const p3x: number = xs[Math.min(n - 1, i + 2)];
+      const p3y: number = ys[Math.min(n - 1, i + 2)];
+      const c1x: number = p1x + (p2x - p0x) / 6;
+      const c1y: number = p1y + (p2y - p0y) / 6;
+      const c2x: number = p2x - (p3x - p1x) / 6;
+      const c2y: number = p2y - (p3y - p1y) / 6;
+      ctx.bezierCurveTo(c1x, c1y, c2x, c2y, p2x, p2y);
+    }
+  }
+
   private drawSpeedChart(): void {
     if (this.chartWidthPx <= 0 || this.chartHeightPx <= 0) {
       return;
@@ -241,54 +377,80 @@ export struct TaskDetails {
     const ctx: CanvasRenderingContext2D = this.chartCtx;
     const w: number = this.chartWidthPx;
     const h: number = this.chartHeightPx;
-    const padLeft: number = 8;
+    // r385：Canvas 2D 坐标单位是 vp（SDK canvas.d.ts 各绘图参数 Default unit: vp），
+    // 画布尺寸与内边距都直接用 vp 数，不再 vp2px（此前按 px 换算把图形放大了密度倍、
+    // 大半画到画布外被裁掉，只剩顶部两条网格线）。
+    const padLeft: number = 34;
     const padRight: number = 8;
-    const padTop: number = 12;
-    const padBottom: number = 8;
+    const padTop: number = 6;
+    const padBottom: number = 6;
     ctx.clearRect(0, 0, w, h);
     const samples: number[] = this.speedSamples;
     if (samples.length < 2) {
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'alphabetic';
       ctx.fillStyle = '#8E8E93';
-      ctx.font = '12px sans-serif';
+      ctx.font = '12vp sans-serif';
       ctx.fillText(samples.length === 0 ? '暂无速度记录（打开本页后开始采样）' : '采集中…', padLeft, h / 2);
       return;
     }
-    let maxV: number = 0;
-    for (const v of samples) {
-      if (v > maxV) {
-        maxV = v;
+    const smooth: number[] = this.smoothSpeedSamples(samples);
+    let peak: number = 0;
+    for (const v of smooth) {
+      if (v > peak) {
+        peak = v;
       }
     }
-    if (maxV <= 0) {
-      maxV = 1;
+    const interval: number = this.niceChartInterval(peak);
+    const ceiling: number = interval * 5;
+    const plotW: number = w - padLeft - padRight;
+    const plotH: number = h - padTop - padBottom;
+    const baseY: number = padTop + plotH;
+    // 横向网格线 + 纵轴刻度标签（0 刻度线即基线，略深）
+    ctx.font = '10vp sans-serif';
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'middle';
+    for (let t = 0; t <= 5; t++) {
+      const val: number = interval * t;
+      const y: number = baseY - (plotH * val) / ceiling;
+      ctx.strokeStyle = t === 0 ? 'rgba(128, 128, 128, 0.45)' : 'rgba(128, 128, 128, 0.25)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(padLeft, y);
+      ctx.lineTo(w - padRight, y);
+      ctx.stroke();
+      ctx.fillStyle = '#8E8E93';
+      ctx.fillText(this.formatChartTick(val), padLeft - 4, y);
     }
-    // 基线
-    ctx.strokeStyle = 'rgba(128, 128, 128, 0.3)';
+    // r385：纵轴竖线（与基线同色，参考图左侧有这条轴线）
+    ctx.strokeStyle = 'rgba(128, 128, 128, 0.45)';
     ctx.lineWidth = 1;
     ctx.beginPath();
-    ctx.moveTo(padLeft, h - padBottom);
-    ctx.lineTo(w - padRight, h - padBottom);
+    ctx.moveTo(padLeft, padTop);
+    ctx.lineTo(padLeft, baseY);
     ctx.stroke();
-    // 折线
-    const innerW: number = w - padLeft - padRight;
-    const innerH: number = h - padTop - padBottom;
+    // 点列（平滑后的数值映射到绘图区）
+    const xs: number[] = [];
+    const ys: number[] = [];
+    for (let i = 0; i < smooth.length; i++) {
+      xs.push(padLeft + (plotW * i) / (smooth.length - 1));
+      ys.push(baseY - (plotH * smooth[i]) / ceiling);
+    }
+    // 曲线下渐变填充（顶部淡、底部浓，与参考图一致）
+    const grad: CanvasGradient = ctx.createLinearGradient(0, padTop, 0, baseY);
+    grad.addColorStop(0, 'rgba(0, 122, 255, 0.05)');
+    grad.addColorStop(1, 'rgba(0, 122, 255, 0.85)');
+    this.traceSmoothCurve(ctx, xs, ys);
+    ctx.lineTo(padLeft + plotW, baseY);
+    ctx.lineTo(padLeft, baseY);
+    ctx.closePath();
+    ctx.fillStyle = grad;
+    ctx.fill();
+    // 平滑曲线本体
+    this.traceSmoothCurve(ctx, xs, ys);
     ctx.strokeStyle = '#007AFF';
     ctx.lineWidth = 2;
-    ctx.beginPath();
-    for (let i = 0; i < samples.length; i++) {
-      const x: number = padLeft + (innerW * i) / (samples.length - 1);
-      const y: number = padTop + innerH * (1 - samples[i] / maxV);
-      if (i === 0) {
-        ctx.moveTo(x, y);
-      } else {
-        ctx.lineTo(x, y);
-      }
-    }
     ctx.stroke();
-    // 峰值标注
-    ctx.fillStyle = '#8E8E93';
-    ctx.font = '11px sans-serif';
-    ctx.fillText(`峰值 ${maxV.toFixed(2)} MB/s`, padLeft, padTop - 2);
   }
 
   // ---------------- 操作 ----------------
@@ -591,12 +753,17 @@ export struct TaskDetails {
               this.infoRowWide('文件名', this.task!.fileName)
               this.infoRow('状态', statusText(this.task!.status))
               this.infoRow('文件大小', this.task!.totalSize > 0 ? formatSize(this.task!.totalSize) : '未知')
-              this.infoRow('已下载', `${formatSize(this.task!.downloadedSize)}（${this.progressPercent()}%）`)
+              this.infoRow('已下载', `${formatSize(this.displayDownloadedBytes())}（${this.progressPercent()}%）`)
               this.infoRow('下载速度', this.task!.status === TaskStatus.DOWNLOADING && this.task!.speed > 0
                 ? `${formatSize(this.task!.speed)}/s` : '—')
               this.infoRow('预计剩余', this.etaText())
-              this.infoRow('分块大小', this.chunkSize() > 0 ? formatSize(this.chunkSize()) : '—')
-              this.infoRow('分块数', this.chunkCount() > 0 ? `${this.chunkCount()} 块` : '—')
+              this.infoRow('分块大小', this.hlsGridTotal() > 0
+                ? (this.task!.hlsDoneSegments > 0 && this.task!.hlsBytesDone > 0
+                  ? formatSize(Math.round(this.task!.hlsBytesDone / this.task!.hlsDoneSegments)) : '—')
+                : (this.chunkSize() > 0 ? formatSize(this.chunkSize()) : '—'))
+              this.infoRow('分块数', this.hlsGridTotal() > 0
+                ? `${this.hlsGridTotal()} 片`
+                : (this.chunkCount() > 0 ? `${this.chunkCount()} 块` : '—'))
               this.infoRow('连接数', `${SettingsStore.getInstance().aria2MaxConnectionPerServer}`)
               this.infoRowWide('保存路径', this.task!.filePath)
               this.infoRowWide('下载链接', maskUrlPassword(this.task!.url))
@@ -630,22 +797,25 @@ export struct TaskDetails {
               Row() {
                 Text('下载速度').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text())
                   .layoutWeight(1)
-                Text(`单位 MB/s · 记录 ${this.speedSamples.length} 条`).fontSize(12).fontColor(Theme.muted())
               }.width('100%')
               Canvas(this.chartCtx)
-                .width('100%').height(160)
+                .width('100%').height(180)
                 .onReady(() => {
                   this.drawSpeedChart();
                 })
                 .onAreaChange((oldArea: Area, newArea: Area) => {
-                  const w: number = vp2px(newArea.width as number);
-                  const h: number = vp2px(newArea.height as number);
+                  // r385：Area 的宽高单位是 vp（SDK units.d.ts），Canvas 2D 坐标也是 vp，
+                  // 直接用原值；此前 vp2px 再乘一次密度，图形被放大、画到画布外被裁掉。
+                  const w: number = newArea.width as number;
+                  const h: number = newArea.height as number;
                   if (w !== this.chartWidthPx || h !== this.chartHeightPx) {
                     this.chartWidthPx = w;
                     this.chartHeightPx = h;
                     this.drawSpeedChart();
                   }
                 })
+              Text(`单位： MB/s · 记录数： ${this.speedSamples.length}`).fontSize(12).fontColor(Theme.muted())
+                .alignSelf(ItemAlign.Start).margin({ top: 8 })
             }.padding(16).width('100%')
             .backgroundColor(Theme.surface()).borderRadius(12)
 
@@ -654,8 +824,10 @@ export struct TaskDetails {
               Row() {
                 Text('下载分块').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text())
                   .layoutWeight(1)
-                Text(this.chunkCount() > 0
-                  ? `共 ${this.chunkCount()} 块 · 已完成约 ${this.progressPercent()}%`
+                Text(this.gridCellCount() > 0
+                  ? (this.hlsGridTotal() > 0
+                    ? `共 ${this.hlsGridTotal()} 个分片 · 已完成约 ${this.progressPercent()}%`
+                    : `共 ${this.chunkCount()} 块 · 已完成约 ${this.progressPercent()}%`)
                   : '未知大小').fontSize(12).fontColor(Theme.muted())
               }.width('100%')
               if (this.gridCellCount() > 0) {
@@ -672,7 +844,9 @@ export struct TaskDetails {
                 Text('文件大小未知，无法显示分块').fontSize(13).fontColor(Theme.muted())
                   .margin({ top: 8 })
               }
-              Text('分块按已下载比例填充（Aria2 不上报逐块状态，近似显示）')
+              Text(this.hlsGridTotal() > 0
+                ? '分块按分片显示（蓝=已下载分片，真实状态）'
+                : '分块按已下载比例填充（Aria2 不上报逐块状态，近似显示）')
                 .fontSize(12).fontColor(Theme.muted()).margin({ top: 8 })
             }.padding(16).width('100%')
             .backgroundColor(Theme.surface()).borderRadius(12)

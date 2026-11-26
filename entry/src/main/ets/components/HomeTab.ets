@@ -20,6 +20,7 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import { LengthMetrics, ColorMetrics } from '@ohos.arkui.node';
 import uniformTypeDescriptor from '@ohos.data.uniformTypeDescriptor';
 import { NavStore } from '../services/NavStore';
+import EntryAbility from '../entryability/EntryAbility';
 import { PlayerQueue, PlayerQueueItem } from '../services/PlayerQueue';
 import { ImageQueue, ImageQueueItem } from '../services/ImageQueue';
 import { DownloadEngine } from '../services/DownloadEngine';
@@ -164,6 +165,12 @@ interface MenuOffset {
   dy: number;
 }
 
+/** r384：HLS 显示速度的事件采样点（进度事件到达时刻 + 当时已下载字节） */
+interface HlsSpeedSample {
+  t: number;
+  bytes: number;
+}
+
 @Component
 export struct HomeTab {
   /** 顶部安全区高度（vp）：沉浸式下顶栏避让状态栏用，照抄 BrowserLite 同款写法 */
@@ -194,8 +201,12 @@ export struct HomeTab {
   @State searching: boolean = false;
   @State searchKeyword: string = '';
   /** r355：tasks 变更版本号——本页改 tasks 的路径是封闭集（三个引擎监听 +
-   * themeListener + aboutToAppear），每处改完自增，供 visibleTasks / 计数缓存判失效 */
-  private tasksVersion: number = 0;
+   * themeListener + aboutToAppear），每处改完自增，供 visibleTasks / 计数缓存判失效。
+   * r384：改 @State——原普通字段不被细粒度渲染追踪：监听确实 splice 了 @State
+   * tasks（用户点分段切换即见新数据可证），但调 visibleTasks() 的构建器重跑要靠
+   * 它读过的 @State 变化触发，memo 命中路径只比对本字段、不读 tasks，于是无人
+   * 重跑、卡片冻在旧快照；改 @State 后每次自增即触发重算（与 r370 themeTick 同理） */
+  @State tasksVersion: number = 0;
   /** r355：visibleTasks() 结果缓存（签名 = 版本号 + 分段 + 关键词）；原实现在
    * build 里被多处调用、每次 slice+sort+filter 全量重算，进度推送高频触发
    * build 时主线程被反复排序占满，分段点按的渲染被排队拖延 */
@@ -222,6 +233,18 @@ export struct HomeTab {
   @StorageProp('homeMoreMenuSignal') @Watch('onHomeMoreMenuSignal') homeMoreMenuSignal: number = 0;
   @StorageProp('homeSelectAllSignal') @Watch('onHomeSelectAllSignal') homeSelectAllSignal: number = 0;
   @StorageProp('homeSegmentRequestSignal') @Watch('onHomeSegmentRequestSignal') homeSegmentRequestSignal: number = 0;
+  /** r379：Home 重新可见信号（MainTabs 在 Home 目标页 onShown 与切回首页页签时
+   * 自增 'homeShownTick'）——本页收到后重挂引擎/主题监听并与引擎全量对齐：
+   * 目标页被压栈页（如日志页）盖住时 aboutToDisappear 摘掉全部监听、返回时
+   * aboutToAppear 不重跑，监听就此丢失、卡片冻在加载快照上（r378 真机实证：
+   * 引擎在后台照常下载，卡片一直停在已暂停 + 旧字节数、无分片数） */
+  @StorageProp('homeShownTick') @Watch('onHomeShown') homeShownTick: number = 0;
+  /** r382：通知点击动作桥（EntryAbility.captureNotifyAction 在点完成/失败通知时
+   * 写 'notifyOpenAction'）——本页 Watch 收到非空值就消费一次（开文件/进详情，
+   * 见 consumePendingNotifyAction）；冷启动时 Watch 不补发，靠 aboutToAppear 里
+   * 读 EntryAbility 静态字段兜底，两路共用同一消费方法、先清后做只消费一次 */
+  @StorageProp('notifyOpenAction') @Watch('onNotifyOpenSignal') notifyOpenAction: string = '';
+  private lastHomeShownTick: number = 0;
   private lastSearchSignal: number = 0;
   private lastMultiSignal: number = 0;
   private lastMoreSignal: number = 0;
@@ -250,10 +273,27 @@ export struct HomeTab {
   private autoResumed: boolean = false;
 
   private engine: DownloadEngine = DownloadEngine.getInstance();
+  /** r384：HLS 卡片显示速度的事件采样（每任务一组 {时刻, 已下载字节}，只留近
+   * 30 秒、上限 40 点）——引擎的 2 秒滑动窗口速度对 HLS 恒为 0（进度事件按分片
+   * 批次簇发、间隔 >2 秒，窗口永远采不到字节增量），卡片改用事件时间戳算尾部
+   * 平均速度（见 hlsDisplaySpeed）。纯数据收集，与渲染修复无关 */
+  private hlsSpeedSamples: Map<string, HlsSpeedSample[]> = new Map<string, HlsSpeedSample[]>();
   private progressListener: (e: ProgressEvent) => void = (e: ProgressEvent) => {
     const idx: number = this.tasks.findIndex((t: DownloadTaskInfo) => t.id === e.taskId);
     if (idx < 0) {
       return;
+    }
+    if (this.tasks[idx].isM3u8) {
+      const now: number = Date.now();
+      let samples: HlsSpeedSample[] | undefined = this.hlsSpeedSamples.get(e.taskId);
+      if (samples === undefined) {
+        samples = [];
+        this.hlsSpeedSamples.set(e.taskId, samples);
+      }
+      samples.push({ t: now, bytes: e.downloadedSize });
+      while (samples.length > 0 && (now - samples[0].t > 30000 || samples.length > 40)) {
+        samples.shift();
+      }
     }
     const updated: DownloadTaskInfo = this.tasks[idx].clone();
     updated.downloadedSize = e.downloadedSize;
@@ -263,6 +303,11 @@ export struct HomeTab {
     this.tasks.splice(idx, 1, updated);
     this.tasksVersion++;
     this.syncSegmentButton();
+    // r386：r384 的计数器自增在真机上不触发列表重绘（16:31 日志+截图实证：
+    // 卡片停在 resync 快照上、切分段才刷新）；resync 之所以有效是因为它整体
+    // 赋值了新数组——监听改完数据后同样补一次整体赋值（slice 浅拷贝，任务
+    // 对象本身已是替换过的克隆），与 resync 走同一条触发路径。
+    this.tasks = this.tasks.slice();
   };
   private statusListener: (task: DownloadTaskInfo) => void = (task: DownloadTaskInfo) => {
     const idx: number = this.tasks.findIndex((t: DownloadTaskInfo) => t.id === task.id);
@@ -273,13 +318,18 @@ export struct HomeTab {
     }
     this.tasksVersion++;
     this.syncSegmentButton();
+    // r386：同 progressListener——改完数据后整体赋值一次，触发列表重绘
+    this.tasks = this.tasks.slice();
   };
   private removeListener: (taskId: string) => void = (taskId: string) => {
+    this.hlsSpeedSamples.delete(taskId);
     const idx: number = this.tasks.findIndex((t: DownloadTaskInfo) => t.id === taskId);
     if (idx >= 0) {
       this.tasks.splice(idx, 1);
       this.tasksVersion++;
       this.syncSegmentButton();
+      // r386：同 progressListener——改完数据后整体赋值一次，触发列表重绘
+      this.tasks = this.tasks.slice();
     }
   };
   /** 主题变化监听：光感切主题时刷新任务列表，页面跟着变色。
@@ -392,13 +442,19 @@ export struct HomeTab {
   }
 
   /** r364：标题栏分段点按——下标经 'homeSegmentRequestIndex' 带来，本页落到
-   * segment 状态本体后把下标回发布 'homeBarSegmentIndex' 供标题栏对齐选中态 */
+   * segment 状态本体后把下标回发布 'homeBarSegmentIndex' 供标题栏对齐选中态。
+   * r396：水位比较改直读 AppStorage 当前值而非 @StorageProp 字段——分段
+   * 请求可能在本页被压栈页盖住时写入（如浏览器派发下载跳首页），@Watch
+   * 消费不可靠（同 MainTabs 的 goHomeDownloadsSignal 教训）；@Watch 保留
+   * 作可见时的快路，onHomeShown 里再补调一次本方法兜底消费 */
   private onHomeSegmentRequestSignal(): void {
-    if (this.homeSegmentRequestSignal === this.lastSegmentSignal) {
+    const sig: number = AppStorage.get<number>('homeSegmentRequestSignal') ?? 0;
+    if (sig === this.lastSegmentSignal) {
       return;
     }
-    this.lastSegmentSignal = this.homeSegmentRequestSignal;
+    this.lastSegmentSignal = sig;
     const index: number = AppStorage.get<number>('homeSegmentRequestIndex') ?? 0;
+    logInfo(`GoHome segment consume index=${index}`);
     this.segment = index === 1 ? 'completed' : 'downloading';
     this.publishBarNumber('homeBarSegmentIndex', index === 1 ? 1 : 0);
   }
@@ -442,18 +498,90 @@ export struct HomeTab {
     logInfo(`MaterialProbe supported=${supported} hdsTypes=${hdsTypes} globalLevel=${globalLevel} immersiveWas=${immersiveWas} style=${style}`);
   }
 
+  /** r379：引擎/主题监听的幂等挂载——先全摘再全挂，调几次都恰好一份。
+   * aboutToAppear 与 onHomeShown 共用：目标页被压栈页盖住再回来时
+   * aboutToDisappear 已摘监听而 aboutToAppear 不重跑，靠重挂复活。 */
+  private attachEngineListeners(): void {
+    this.engine.removeProgressListener(this.progressListener);
+    this.engine.removeStatusListener(this.statusListener);
+    this.engine.removeRemoveListener(this.removeListener);
+    Theme.offThemeChanged(this.themeListener);
+    this.engine.addProgressListener(this.progressListener);
+    this.engine.addStatusListener(this.statusListener);
+    this.engine.addRemoveListener(this.removeListener);
+    Theme.onThemeChanged(this.themeListener);
+  }
+
+  /** r379：与引擎全量对齐（任务整表重取 + 版本自增 + 分段计数回发布） */
+  private resyncFromEngine(): void {
+    this.tasks = this.engine.getAllTasks();
+    this.tasksVersion++;
+    this.syncSegmentButton();
+  }
+
+  /** r379：Home 重新可见（目标页 onShown / 切回首页页签，MainTabs 自增
+   * 'homeShownTick'）——重挂监听 + 全量对齐。不碰自动续传（只在
+   * aboutToAppear 里由 autoResumed 守卫跑一次），不主动起任何任务。 */
+  private onHomeShown(): void {
+    if (this.homeShownTick === this.lastHomeShownTick) {
+      return;
+    }
+    this.lastHomeShownTick = this.homeShownTick;
+    this.attachEngineListeners();
+    this.resyncFromEngine();
+    // r396：补消费被盖住期间写入的分段请求（方法内直读 AppStorage 水位，
+    // 无待处理请求时同值直接返回）——浏览器派发下载跳首页时请求切到
+    // 「下载中」，靠这一路在 Home 重新可见时落定
+    this.onHomeSegmentRequestSignal();
+  }
+
+  /** r382：通知点击动作到达（AppStorage 'notifyOpenAction' 被 EntryAbility 写入） */
+  private onNotifyOpenSignal(): void {
+    this.consumePendingNotifyAction();
+  }
+
+  /**
+   * r382：消费通知点击（只消费一次）：先把静态字段与 AppStorage 两处暂存全清
+   * （清 AppStorage 会再触发一次 Watch，届时静态已空、守卫直接返回），再按动作走
+   * 与点卡片完全相同的路——openFile 走 onTaskCardTap（已完成且文件在 → 直开文件：
+   * 视频内置播放器/图片查看器/其余系统打开；文件没了或未完成 → 自动落详情），
+   * openDetails 走 openTaskDetails。任务已删/不存在就忽略。打开动作都是 NavStore
+   * 压栈页（盖在整个页签宿主之上），用户当前停在哪个页签都能直接打开，不需切页签。
+   */
+  private consumePendingNotifyAction(): void {
+    const action: string = EntryAbility.pendingNotifyAction;
+    const taskId: string = EntryAbility.pendingNotifyTaskId;
+    if (action.length === 0 || taskId.length === 0) {
+      return;
+    }
+    EntryAbility.pendingNotifyAction = '';
+    EntryAbility.pendingNotifyTaskId = '';
+    AppStorage.setOrCreate<string>('notifyOpenAction', '');
+    AppStorage.setOrCreate<string>('notifyOpenTaskId', '');
+    const task: DownloadTaskInfo | undefined =
+      this.engine.getAllTasks().find((t: DownloadTaskInfo) => t.id === taskId) ??
+      this.tasks.find((t: DownloadTaskInfo) => t.id === taskId);
+    if (!task) {
+      logWarn(`通知点击的任务已不存在: action=${action} taskId=${taskId}`);
+      return;
+    }
+    if (action === 'openFile') {
+      this.onTaskCardTap(task);
+    } else if (action === 'openDetails') {
+      this.openTaskDetails(task);
+    }
+  }
+
   aboutToAppear(): void {
     this.logMaterialProbe();
     AppStorage.setOrCreate<boolean>('homeMultiSelect', this.multiSelect);
     // r364：标题栏分段初始选中态（本页 segment 是唯一状态源，启动即发布对齐）
     this.publishBarNumber('homeBarSegmentIndex', this.segment === 'completed' ? 1 : 0);
-    this.tasks = this.engine.getAllTasks();
-    this.tasksVersion++;
-    this.syncSegmentButton();
-    this.engine.addProgressListener(this.progressListener);
-    this.engine.addStatusListener(this.statusListener);
-    this.engine.addRemoveListener(this.removeListener);
-    Theme.onThemeChanged(this.themeListener);
+    this.resyncFromEngine();
+    this.attachEngineListeners();
+    // r382：冷启动点通知进来时动作只暂存在 EntryAbility 静态字段里（AppStorage
+    // 的 Watch 在挂载前写入不补发），在这里捡一次；热启动走 Watch，两路不重复
+    this.consumePendingNotifyAction();
     this.loading = false;
     // 启动时：自动继续未完成的下载（设置开启时，只续传已下载了一部分的；整个应用生命周期只跑一次，
     // 否则每次回到列表页都会把用户手动暂停的任务又续传起来）
@@ -569,7 +697,29 @@ export struct HomeTab {
     if (task.isM3u8) {
       const prog = HlsDownloader.getInstance().getSegmentProgress(task.id);
       if (prog && prog.total > 0) {
-        return Math.floor((prog.done / prog.total) * 100);
+        // r389：原按已写分片数取整——一批分片拉取期（十几秒）done 不动、条冻结，
+        // 写盘时整批跳一截；改按字节插值：落盘字节算平均分片大小，在途字节
+        // （downloadedSize 含在途）折算成小数分片，条随字节走；done=0 或落盘
+        // 字节未知时回落分片比。引擎与落盘真值未动。
+        // r393：暂停态只按落盘分片比显示——downloadedSize 含在途批次字节，
+        // 暂停后百分比还涨会像没停住；在途字节落盘前被杀会丢弃，不算已下载
+        if (task.status === TaskStatus.PAUSED) {
+          return (prog.done / prog.total) * 100;
+        }
+        const live: DownloadTaskInfo | undefined = this.engine.getTask(task.id);
+        const written: number = live ? live.hlsBytesDone : 0;
+        if (prog.done > 0 && written > 0) {
+          const avgSeg: number = written / prog.done;
+          const partial: number = Math.min(Math.max(0, task.downloadedSize - written) / avgSeg, prog.total - prog.done);
+          return ((prog.done + partial) / prog.total) * 100;
+        }
+        return (prog.done / prog.total) * 100;
+      }
+      // r392：内存分片表不存在时（重启后、还没点继续）用落库的已下/总数兜底，
+      // 暂停态的卡片进度条不再是空条；无落库总数（没解析过清单）才回落 0/100
+      if (task.hlsTotalSegments > 0) {
+        const pct: number = (task.hlsDoneSegments / task.hlsTotalSegments) * 100;
+        return Math.min(100, Math.max(0, pct));
       }
       return task.status === TaskStatus.COMPLETED ? 100 : 0;
     }
@@ -579,15 +729,31 @@ export struct HomeTab {
     return task.status === TaskStatus.COMPLETED ? 100 : 0;
   }
 
+  /** r393：卡片「已下载」显示字节——暂停态的 HLS 任务只算落盘字节
+   * （hlsBytesDone）：downloadedSize 含在途批次字节、暂停后还会涨，看着像
+   * 没停住；在途字节落盘前若应用被杀会丢弃，本就不该算已下载。落盘字节与
+   * 已下分片都为 0（从没下过）时回落 downloadedSize（同为 0）。下载中不变 */
+  private displayDownloadedBytes(task: DownloadTaskInfo): number {
+    if (task.isM3u8 && task.status === TaskStatus.PAUSED) {
+      const live: DownloadTaskInfo | undefined = this.engine.getTask(task.id);
+      const written: number = live ? live.hlsBytesDone : task.hlsBytesDone;
+      const doneSegs: number = live ? live.hlsDoneSegments : task.hlsDoneSegments;
+      if (written > 0 || doneSegs > 0) {
+        return written;
+      }
+    }
+    return task.downloadedSize;
+  }
+
   /** 进度文案：m3u8 显示“分片 x/y · 已下载 X”，其它显示“已下载 X / 总计 Y”；下载中追加实时网速 */
   private progressText(task: DownloadTaskInfo): string {
     let base = '';
     if (task.isM3u8) {
       const prog = HlsDownloader.getInstance().getSegmentProgress(task.id);
       if (prog) {
-        base = `分片 ${prog.done}/${prog.total} · 已下载 ${formatSize(task.downloadedSize)}`;
+        base = `分片 ${prog.done}/${prog.total} · 已下载 ${formatSize(this.displayDownloadedBytes(task))}`;
       } else {
-        base = `HLS 流 · 已下载 ${formatSize(task.downloadedSize)}`;
+        base = `HLS 流 · 已下载 ${formatSize(this.displayDownloadedBytes(task))}`;
       }
     } else if (task.totalSize > 0) {
       base = `已下载 ${formatSize(task.downloadedSize)} / 总计 ${formatSize(task.totalSize)}`;
@@ -612,12 +778,60 @@ export struct HomeTab {
     return `${s}秒`;
   }
 
+  /** r384：HLS 卡片显示速度（字节/秒）——用进度事件采样算尾部平均：近 30 秒
+   * 窗口内首末两点间隔 ≥3 秒且字节有增长时取 (Δ字节×1000/Δ毫秒)；样本不足时
+   * 回落 task.speed（引擎 2 秒窗口速度，HLS 下通常为 0，即不显示速度段） */
+  private hlsDisplaySpeed(task: DownloadTaskInfo): number {
+    const samples: HlsSpeedSample[] | undefined = this.hlsSpeedSamples.get(task.id);
+    if (samples === undefined || samples.length === 0) {
+      return task.speed;
+    }
+    const now: number = Date.now();
+    while (samples.length > 0 && now - samples[0].t > 30000) {
+      samples.shift();
+    }
+    if (samples.length >= 2) {
+      const first: HlsSpeedSample = samples[0];
+      const last: HlsSpeedSample = samples[samples.length - 1];
+      if (last.t - first.t >= 3000 && last.bytes > first.bytes) {
+        return Math.floor((last.bytes - first.bytes) * 1000 / (last.t - first.t));
+      }
+    }
+    return task.speed;
+  }
+
   /** 卡片副文案：总大小 · 剩余时间 速度（原版样式） */
   private taskMetaText(task: DownloadTaskInfo): string {
     if (task.status === TaskStatus.COMPLETED) {
       return task.totalSize > 0
         ? `总大小 ${formatSize(task.totalSize)} · 已完成`
         : `已下载 ${formatSize(task.downloadedSize)} · 已完成`;
+    }
+    // r384：HLS 下载中专属文案——引擎窗口速度对 HLS 恒 0、总大小恒未知，下面
+    // 的总大小分支进不去、原先只能落 progressText 的无速度无剩余文案；这里用
+    // 事件尾部平均速度，并按分片比例估算总字节与剩余时间
+    if (task.isM3u8 && task.status === TaskStatus.DOWNLOADING) {
+      const prog = HlsDownloader.getInstance().getSegmentProgress(task.id);
+      const speed: number = this.hlsDisplaySpeed(task);
+      if (prog) {
+        let base: string = `分片 ${prog.done}/${prog.total} · 已下载 ${formatSize(task.downloadedSize)}`;
+        if (speed > 0) {
+          base += ` · ${formatSize(speed)}/s`;
+          if (prog.done >= 3 && prog.total > prog.done) {
+            const estTotal: number = task.downloadedSize / prog.done * prog.total;
+            const eta: number = (estTotal - task.downloadedSize) / speed;
+            if (eta > 0) {
+              base += ` · 剩余 ${this.formatEta(eta)}`;
+            }
+          }
+        }
+        return base;
+      }
+      let base: string = `HLS 流 · 已下载 ${formatSize(task.downloadedSize)}`;
+      if (speed > 0) {
+        base += ` · ${formatSize(speed)}/s`;
+      }
+      return base;
     }
     if (task.status === TaskStatus.DOWNLOADING && task.speed > 0 && task.totalSize > 0) {
       const remain: number = task.totalSize - task.downloadedSize;
@@ -2102,10 +2316,13 @@ export struct HomeTab {
           .padding({ left: 24, right: 24 })
         } else {
           List({ space: 8 }) {
-            // r355：显式传稳定 key（任务 id）——原缺省 key 是下标 + 整对象
-            // JSON.stringify，进度推送每换一个克隆对象就变 key、整卡被销毁重建，
-            // 且每次渲染全量 stringify；稳定 key 后推送只原地更新变化的那张卡，
-            // 分段切换也按 id diff，不再整表重建
+            // r355 改稳定 id key 是误判——数据对象是普通类（非 @Observed）时，
+            // V1 ForEach 对同 key 的项直接复用、item builder 不重跑，新克隆对象
+            // 永远进不了卡片，进度事件再勤卡片也不动（r387 诊断日志实证：监听
+            // 与 visibleTasks 重算全程正常，唯独卡片不刷新；切分段能刷新只是
+            // 因为项被卸载重挂）。r388 改复合 key：id+状态+已下载+速度+总大小
+            // ——这些值不变的任务 key 不变、不重建；下载中的任务每个进度事件
+            // 换 key 重建该卡（引擎事件已节流到 500ms，开销可控）
             ForEach(this.visibleTasks(), (task: DownloadTaskInfo) => {
               // r348：列表行改回 ArkUI ListItem（撤 r284 的 HdsListItem，原因见
               // taskSwipeEndActions 注）：卡片内容仍走 taskCard，左滑走
@@ -2123,7 +2340,7 @@ export struct HomeTab {
                   h: this.areaNum(newArea.height)
                 });
               })
-            }, (task: DownloadTaskInfo) => task.id)
+            }, (task: DownloadTaskInfo) => `${task.id}|${task.status}|${task.downloadedSize}|${task.speed}|${task.totalSize}`)
           }.layoutWeight(1).padding({ left: 16, right: 16 })
           // r347：弹性越界手感（照奇妙下载录屏：卡片跟手滑出边界、松手弹回）——
           // Spring 本是 List 默认边缘效果，但 alwaysEnabled 默认 false、内容不足

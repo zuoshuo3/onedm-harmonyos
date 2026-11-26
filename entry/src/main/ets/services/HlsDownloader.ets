@@ -297,12 +297,11 @@ export class HlsDownloader {
   async start(task: DownloadTaskInfo, hooks: HlsHooks): Promise<void> {
     const store: DownloadStore = DownloadStore.getInstance();
     this.resetFlags(task.id);
-    // r228：先试 FFmpeg 拉整条 HLS（OpenSSL 指纹常见，CDN 放行；清单+分片+解密+转 MP4
-    // 一次完成，成品直接是 .mp4）。成功直接收尾；失败落回原有分段流程（行为不变）。
-    // 只用于 HLS，不动其他下载路径。
-    if (await this.tryFfmpegHls(task, hooks)) {
-      return;
-    }
+    // r390：按用户决定去掉 r228 的 FFmpeg 整流预检——该路线在实际站点上必失败
+    //（网络输入补完 extradata 后无法 seek 回开头，且另见 4XX/数据无效），每次
+    // 起步/续传白耗约 20 秒；起步直接走分段流程（成品经本地重封装转 MP4，与原
+    // 路线一致）。tryFfmpegHls 本体一并删除，FfmpegBridge.downloadHls 保留未动、
+    // 随时可恢复。
     // r89：不断点续传了。每次重跑不再无条件截断：先解析清单，再看库里记的
     // hlsDoneSegments——有已完成分片且文件还在，就跳过已下分片、续写文件；
     // 否则才从头写。挂后台回来、应用被杀、断网重连都不再丢已下的几十 MB。
@@ -423,6 +422,12 @@ export class HlsDownloader {
         await store.updateTask(task);
       }
       this.segmentProgress.set(task.id, { done: resumeFrom, total: segments.length });
+      // r392（用户授权的定点例外）：分片总数落库——内存进度表重启即失，
+      // 进度条/分块图靠它兜底（已下 ÷ 总数），暂停态重启后不再显示空条
+      if (task.hlsTotalSegments !== segments.length) {
+        task.hlsTotalSegments = segments.length;
+        await store.updateTask(task);
+      }
       const file: fs.File = fs.openSync(task.filePath,
         resumeFrom > 0
           ? (fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.APPEND)
@@ -488,6 +493,12 @@ export class HlsDownloader {
             // 慢速模式：每批之间歇一下，给 CDN 的限速留出恢复窗口
             await HlsDownloader.sleep(600);
           }
+          // r385：本批已拉到内存的总字节（原始缓冲长度）；写盘时逐片从 unwritten
+          // 扣减、把计数从「未写」挪到「已写」，见循环内的 downloadedSize 说明。
+          let unwritten: number = 0;
+          for (const b of bufs) {
+            unwritten += b.byteLength;
+          }
           for (let j = 0; j < batch.length; j++) {
             const seg: HlsSegment = batch[j];
             let data: Uint8Array = new Uint8Array(bufs[j]);
@@ -505,6 +516,13 @@ export class HlsDownloader {
             done++;
             task.hlsDoneSegments = done;
             task.hlsBytesDone = written;
+            // r385：下载计数 = 已落盘 written + 本批已拉到但还没写盘的 unwritten，全程单调
+            // 不回跳（各拉取路线在拉取期已按到达字节累加过一遍，写盘期只是把计数从「未写」
+            // 挪到「已写」，总数不变）；落盘真值仍是 written（hlsBytesDone 与
+            // updateHlsProgress 不变）。unwritten 按原始缓冲长度扣减、written 按解密后
+            // 长度累加，几字节的差由完成时按 stat 大小重新锚定。
+            unwritten -= bufs[j].byteLength;
+            task.downloadedSize = written + unwritten;
             this.segmentProgress.set(task.id, { done, total: segments.length });
             hooks.onProgress(task, done, segments.length);
             // 每写完一个分片就落库一次（只更新分片数 / 落盘字节 / 已下载，不带清单正文）：
@@ -577,117 +595,6 @@ export class HlsDownloader {
   }
 
   /** 拉一个 m3u8 清单的正文：原生先拉（带任务存的会话），403 再走 WebView。 */
-  /**
-   * r228：FFmpeg 直接拉整条 HLS（OpenSSL 指纹常见，CDN 放行；清单+分片+解密+转 MP4
-   * 一次完成，成品直接是 .mp4）。成功返回 true（任务已收尾）；失败返回 false，
-   * 调用方落回原有分段流程。只用于 HLS，不动其他下载路径。
-   * 进度：FFmpeg 在后台线程跑，ArkTS 侧每 500ms 轮询输出文件大小更新进度。
-   * 取消/暂停在 FFmpeg 本次调用里不生效（一次拉完，无法中途打断）；FFmpeg 成功则
-   * 任务直接完成，失败后由分段流程的取消/暂停标志接管。
-   */
-  private async tryFfmpegHls(task: DownloadTaskInfo, hooks: HlsHooks): Promise<boolean> {
-    // 成品 .mp4 路径（照 fMP4 的改名逻辑，同名查重）
-    let mp4Name: string = task.fileName;
-    let mp4Path: string = task.filePath;
-    if (task.filePath.toLowerCase().endsWith('.ts')) {
-      mp4Name = task.fileName.substring(0, task.fileName.length - 3) + '.mp4';
-      mp4Path = task.filePath.substring(0, task.filePath.length - 3) + '.mp4';
-      const dir: string = task.filePath.substring(0, task.filePath.lastIndexOf('/'));
-      const base: string = mp4Name.substring(0, mp4Name.length - 4);
-      let n: number = 1;
-      while (HlsDownloader.fileExists(mp4Path) && mp4Path !== task.filePath && n <= 999) {
-        mp4Name = `${base} (${n}).mp4`;
-        mp4Path = `${dir}/${mp4Name}`;
-        n++;
-      }
-    } else if (!task.filePath.toLowerCase().endsWith('.mp4')) {
-      mp4Name = task.fileName + '.mp4';
-      mp4Path = task.filePath + '.mp4';
-    }
-    // 请求头：浏览器同款 UA/Referer/Cookie（清单和分片都靠同一套会话）
-    const merged: Record<string, string> = {};
-    const defaults: Record<string, string> = HttpClient.defaultHeaders;
-    for (const k of Object.keys(defaults)) {
-      merged[k] = defaults[k];
-    }
-    const sess: Record<string, string> = this.headersFor(task, task.url);
-    for (const k of Object.keys(sess)) {
-      merged[k] = sess[k];
-    }
-    let headersStr: string = '';
-    for (const k of Object.keys(merged)) {
-      headersStr += `${k}: ${merged[k]}\r\n`;
-    }
-    let bridge: typeof import('./FfmpegBridge') | null = null;
-    try {
-      bridge = await import('./FfmpegBridge');
-    } catch (e) {
-      logWarn(`HLS：FFmpeg 桥接加载失败，落回分段流程: ${(e as Error).message}`);
-      return false;
-    }
-    if (!bridge) {
-      return false;
-    }
-    logInfo(`HLS：先试 FFmpeg 拉整条流: ${task.url}`);
-    let settled: boolean = false;
-    let failed: Error | null = null;
-    const p: Promise<void> = bridge.downloadHls(task.url, mp4Path, headersStr);
-    p.then(() => {
-      settled = true;
-    }, (e: Error) => {
-      failed = e;
-      settled = true;
-    });
-    while (!settled) {
-      await HlsDownloader.sleep(500);
-      try {
-        const sz: number = fs.statSync(mp4Path).size;
-        if (sz > 0) {
-          task.downloadedSize = sz;
-          hooks.onProgress(task, 0, 0);
-        }
-      } catch (e) {
-        // 文件还没建出来，继续等
-      }
-    }
-    if (failed) {
-      logWarn(`HLS：FFmpeg 拉流失败，落回分段流程: ${(failed as Error).message}`);
-      try {
-        fs.unlinkSync(mp4Path);
-      } catch (e) {
-        // 残留文件删不掉也不阻塞
-      }
-      return false;
-    }
-    // 成功：确认成品存在且非空，改名收尾（autoTranscodeToMp4 会跳过 .mp4）
-    let size: number = 0;
-    try {
-      size = fs.statSync(mp4Path).size;
-    } catch (e) {
-      logWarn('HLS：FFmpeg 完成但成品不存在，落回分段流程');
-      return false;
-    }
-    if (size <= 0) {
-      logWarn('HLS：FFmpeg 成品是空文件，落回分段流程');
-      try {
-        fs.unlinkSync(mp4Path);
-      } catch (e) {
-        // 忽略
-      }
-      return false;
-    }
-    const store: DownloadStore = DownloadStore.getInstance();
-    task.fileName = mp4Name;
-    task.filePath = mp4Path;
-    task.downloadedSize = size;
-    task.totalSize = size;
-    task.hlsDoneSegments = 0;
-    task.hlsBytesDone = size;
-    await store.updateTask(task);
-    logInfo(`HLS：FFmpeg 拉流成功，成品 ${mp4Path}（${size} B）`);
-    return true;
-  }
-
   private async fetchPlaylistText(playlistUrl: string, task: DownloadTaskInfo): Promise<string> {
     const headers: Record<string, string> = this.headersFor(task, playlistUrl);
     // r247：先试 Aria2（实测能过 CDN 的传输；失败就落回原有链路，不改下面任何逻辑）。
