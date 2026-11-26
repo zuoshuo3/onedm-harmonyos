@@ -34,12 +34,12 @@ export struct About {
       Scroll() {
         Column() {
           Text('1DM（鸿蒙移植版）').fontSize(20).fontWeight(FontWeight.Bold).fontColor(Theme.text())
-          Text('版本 3.1.398（versionCode 398）').fontSize(14).fontColor(Theme.muted())
+          Text('版本 3.1.399（versionCode 399）').fontSize(14).fontColor(Theme.muted())
           Text('目标：HarmonyOS 7.0（API 26）').fontSize(14).fontColor(Theme.muted())
           Text('原版：1DM+ 18.2（除 BitTorrent 外，核心功能 1:1 还原）').fontSize(14).fontColor(Theme.text()).margin({ top: 12 })
 
           Text('检查更新').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text()).margin({ top: 16 })
-          Text('本移植版没有内置更新服务器。当前已是最新构建（3.1.398）。新版本由助手提供，拿到新 .hap 后重新签名安装即可覆盖升级。').fontSize(14).fontColor(Theme.text())
+          Text('本移植版没有内置更新服务器。当前已是最新构建（3.1.399）。新版本由助手提供，拿到新 .hap 后重新签名安装即可覆盖升级。').fontSize(14).fontColor(Theme.text())
 
           Text('沉浸式诊断').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text()).margin({ top: 16 })
           Text(`开关：${SettingsStore.getInstance().immersive ? '开' : '关'}；状态栏 ${Math.round(Immersive.statusBarHeightVp)}vp`).fontSize(14).fontColor(Theme.text())

@@ -33,6 +33,8 @@ export class ShareCandidate {
   referer: string = '';
   /** r398：实况照片的视频地址（仅抖音图文 cleanapi 命中时填，其余平台/流程恒空） */
   liveVideoUrl: string = '';
+  /** r399pre2：实况照片展开出的静图行与视频行都为 true（结果弹窗分组用），其余候选恒 false */
+  isLive: boolean = false;
 }
 
 /** r340：YouTube 字幕轨道（来自 player 响应的 captions 段；抖音/小红书不用） */

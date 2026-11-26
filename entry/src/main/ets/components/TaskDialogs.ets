@@ -631,6 +631,10 @@ class CleanApiOutcome {
   sub: number = 0;
   /** r398：与 winners 平行的实况视频地址（命中的 detail 图是实况照片才非空，其余恒空串） */
   liveUrls: string[] = [];
+  /** r399：detail 图数多于 DOM 赢家时按 detail 顺序构建的全量图地址（url_list 首条），否则为空 */
+  fullUrls: string[] = [];
+  /** r399：与 fullUrls 平行的实况视频地址 */
+  fullLiveUrls: string[] = [];
   /** detail JSON 的 status_code，读不到为 -1 */
   code: number = -1;
   /** detail images 张数（status_code=0 且 images 是数组时才记），否则 -1 */
@@ -720,6 +724,17 @@ function spCleanApiApply(winners: string[], root: Object | null): CleanApiOutcom
     }
     candLive.push(live);
   }
+  // r399：detail 图比 DOM 赢家多（分享页只渲染首图滑页、其余图没进 DOM 赢家时）——
+  // 按 detail 顺序备一份全量候选（url_list 首条为图、实况地址平行），调用方据此
+  // 整体替换候选列表；张数不占优时保持空、走逐张换图的老口径。
+  if (images.length > winners.length) {
+    for (let j: number = 0; j < candFirst.length; j++) {
+      if (candFirst[j].startsWith('http')) {
+        out.fullUrls.push(candFirst[j]);
+        out.fullLiveUrls.push(candLive[j]);
+      }
+    }
+  }
   for (let i: number = 0; i < winners.length; i++) {
     const wid: string = spCleanObjectId(winners[i]);
     let cand: string = '';
@@ -745,6 +760,73 @@ function spCleanApiApply(winners: string[], root: Object | null): CleanApiOutcom
       out.urls[i] = cand;
       out.sub++;
     }
+  }
+  return out;
+}
+
+/**
+ * r399：把模板文件名（如「作品名_1.jpg」）尾部的序号换成 idx，得到同系列的
+ * 第 idx 个文件名；尾部不是「_数字」时直接在扩展名前补 _idx。全量替换候选时
+ * 给超出 DOM 赢家数的新候选起名用（基名与扩展名都沿用赢家口径）。
+ */
+function spFullListFileName(template: string, idx: number): string {
+  const dot: number = template.lastIndexOf('.');
+  const ext: string = dot >= 0 ? template.substring(dot + 1) : 'jpg';
+  let stem: string = dot >= 0 ? template.substring(0, dot) : template;
+  const us: number = stem.lastIndexOf('_');
+  if (us >= 0) {
+    const tail: string = stem.substring(us + 1);
+    let allDigits: boolean = tail.length > 0;
+    for (let k: number = 0; k < tail.length; k++) {
+      const ch: string = tail.charAt(k);
+      if (ch < '0' || ch > '9') {
+        allDigits = false;
+        break;
+      }
+    }
+    if (allDigits) {
+      stem = stem.substring(0, us);
+    }
+  }
+  return `${stem}_${idx}.${ext}`;
+}
+
+/**
+ * r399pre2：实况展开——cleanapi 定稿后的候选里，带 liveVideoUrl 的图片候选
+ * 拆成两行：静图行（清掉 liveVideoUrl、标 isLive，标签仍是「图片 N」）紧跟
+ * 一行视频候选（kind='video'、标签「视频 N」、文件名同主名换 .mp4、平台与
+ * Referer 沿用静图行、标 isLive），让用户在结果弹窗里分开选下哪个；无实况
+ * 地址的候选原样透传，整体无实况时输出与输入等价。序号按 kind==='image'
+ * 的出现顺序计，与既有「图片 N」编号一致。展开后图片候选的 liveVideoUrl
+ * 恒为空，HomeTab 的 r398 自动连带派发不会再被弹窗路径触发。
+ */
+function spExpandLiveCandidates(candidates: ShareCandidate[]): ShareCandidate[] {
+  const out: ShareCandidate[] = [];
+  let imageNo: number = 0;
+  for (const c of candidates) {
+    if (c.kind === 'image') {
+      imageNo++;
+    }
+    if (c.liveVideoUrl.length === 0) {
+      out.push(c);
+      continue;
+    }
+    const liveUrl: string = c.liveVideoUrl;
+    c.liveVideoUrl = '';
+    c.isLive = true;
+    out.push(c);
+    const v: ShareCandidate = new ShareCandidate();
+    v.kind = 'video';
+    v.url = liveUrl;
+    v.label = `视频 ${imageNo}`;
+    const dot: number = c.fileName.lastIndexOf('.');
+    const stem: string = dot > 0 ? c.fileName.substring(0, dot) : c.fileName;
+    v.fileName = `${stem}.mp4`;
+    v.platform = c.platform;
+    v.referer = c.referer;
+    v.liveVideoUrl = '';
+    v.isLive = true;
+    out.push(v);
   }
   return out;
 }
@@ -1136,6 +1218,7 @@ export struct ShareParseDialog {
     let imgsText: string = '-';
     let subText: string = '-';
     let liveText: string = '-';
+    let fullText: string = '0';
     const request: http.HttpRequest = http.createHttp();
     try {
       const options: http.HttpRequestOptions = {
@@ -1165,12 +1248,41 @@ export struct ShareParseDialog {
       let applied: number = 0;
       let liveCount: number = 0;
       if (response.responseCode === 200 && outcome.ok) {
-        for (let i: number = 0; i < result.candidates.length; i++) {
-          result.candidates[i].url = outcome.urls[i];
-          // r398：实况视频地址平行落到候选（无实况时为空串，不影响原有流程）
-          result.candidates[i].liveVideoUrl = outcome.liveUrls[i] ?? '';
-          if (result.candidates[i].liveVideoUrl.length > 0) {
-            liveCount++;
+        if (outcome.fullUrls.length > 0 && result.candidates.length > 0) {
+          // r399：detail 图数多于 DOM 赢家——候选整体换成 detail 全量（按 detail
+          // 顺序）。与赢家重合的前段沿用赢家的标签/文件名（detail 首图即 DOM 首图，
+          // 同一对象），超出部分以首个赢家为模板补齐；平台/Referer 亦沿用赢家口径。
+          const rebuilt: ShareCandidate[] = [];
+          const tpl: ShareCandidate = result.candidates[0];
+          for (let j: number = 0; j < outcome.fullUrls.length; j++) {
+            let c: ShareCandidate;
+            if (j < result.candidates.length) {
+              c = result.candidates[j];
+            } else {
+              c = new ShareCandidate();
+              c.kind = tpl.kind;
+              c.label = `图片 ${j + 1}`;
+              c.fileName = spFullListFileName(tpl.fileName, j + 1);
+              c.platform = tpl.platform;
+              c.referer = tpl.referer;
+            }
+            c.url = outcome.fullUrls[j];
+            c.liveVideoUrl = outcome.fullLiveUrls[j] ?? '';
+            if (c.liveVideoUrl.length > 0) {
+              liveCount++;
+            }
+            rebuilt.push(c);
+          }
+          result.candidates = rebuilt;
+          fullText = `${rebuilt.length}`;
+        } else {
+          for (let i: number = 0; i < result.candidates.length; i++) {
+            result.candidates[i].url = outcome.urls[i];
+            // r398：实况视频地址平行落到候选（无实况时为空串，不影响原有流程）
+            result.candidates[i].liveVideoUrl = outcome.liveUrls[i] ?? '';
+            if (result.candidates[i].liveVideoUrl.length > 0) {
+              liveCount++;
+            }
           }
         }
         applied = outcome.sub;
@@ -1186,7 +1298,10 @@ export struct ShareParseDialog {
     } finally {
       request.destroy();
     }
-    logInfo(`ShareParse cleanapi status=${statusText} code=${codeText} imgs=${imgsText} sub=${subText} live=${liveText}`);
+    logInfo(`ShareParse cleanapi status=${statusText} code=${codeText} imgs=${imgsText} sub=${subText} live=${liveText} full=${fullText}`);
+    // r399pre2：定稿后统一展开实况（换图分支与全量分支都经此处），静图与
+    // 视频拆成独立候选行供用户在弹窗里分开选；无实况时原样透传。
+    result.candidates = spExpandLiveCandidates(result.candidates);
     deliver();
   }
 
@@ -1596,6 +1711,61 @@ export struct ShareResultDialog {
     this.onDismiss();
   }
 
+  /** r399pre2：候选里有没有实况行（有才分组显示） */
+  private hasLiveCandidates(): boolean {
+    for (const c of this.result.candidates) {
+      if (c.isLive) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** r399pre2：静态图片区——非实况候选在 result.candidates 里的原始下标 */
+  private staticIndices(): number[] {
+    const out: number[] = [];
+    for (let i: number = 0; i < this.result.candidates.length; i++) {
+      if (!this.result.candidates[i].isLive) {
+        out.push(i);
+      }
+    }
+    return out;
+  }
+
+  /** r399pre2：实况区——实况候选（静图行+视频行）在 result.candidates 里的原始下标 */
+  private liveIndices(): number[] {
+    const out: number[] = [];
+    for (let i: number = 0; i < this.result.candidates.length; i++) {
+      if (this.result.candidates[i].isLive) {
+        out.push(i);
+      }
+    }
+    return out;
+  }
+
+  /** r399pre2：候选行（按原始下标渲染，下载/已添加记账都走原始下标） */
+  @Builder
+  candidateRow(i: number) {
+    Row({ space: 8 }) {
+      Text(this.result.candidates[i].label).fontSize(15).fontColor(Theme.text()).layoutWeight(1)
+        .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+      Button(this.added[i] ? '已添加' : '下载').border({ width: 1, color: Theme.controlBorder() })
+        .systemMaterial(Theme.material()).padding({ left: 14, right: 14 }).height(34).borderRadius(17).fontSize(14)
+        .backgroundColor('rgba(128, 128, 128, 0.18)').fontColor($r('sys.color.font_primary'))
+        .enabled(!this.added[i])
+        .onClick(() => {
+          const ok: boolean = this.onDownloadOne(i);
+          if (ok) {
+            const next: boolean[] = this.added.slice();
+            next[i] = true;
+            this.added = next;
+            // r317/r322：已派发就关弹窗，toast「已添加下载」照旧由调用方在后台弹
+            this.controller?.close();
+          }
+        })
+    }.width('100%').padding({ left: 4, right: 4, top: 6, bottom: 6 })
+  }
+
   /**
    * r340：下载一条字幕轨道成 SRT 落盘（弹窗不关，用户可接着下别的轨道/视频）。
    * timedtext 地址自带 fmt=srv3——直接追加 fmt=json3 会被服务器忽略、回的还是
@@ -1675,33 +1845,47 @@ export struct ShareResultDialog {
             })
         }
       }
-      List({ space: 6 }) {
-        ForEach(this.result.candidates, (c: ShareCandidate, i: number) => {
-          ListItem() {
-            Row({ space: 8 }) {
-              Text(c.label).fontSize(15).fontColor(Theme.text()).layoutWeight(1)
-                .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-              Button(this.added[i] ? '已添加' : '下载').border({ width: 1, color: Theme.controlBorder() })
-                .systemMaterial(Theme.material()).padding({ left: 14, right: 14 }).height(34).borderRadius(17).fontSize(14)
-                .backgroundColor('rgba(128, 128, 128, 0.18)').fontColor($r('sys.color.font_primary'))
-                .enabled(!this.added[i])
-                .onClick(() => {
-                  const ok: boolean = this.onDownloadOne(i);
-                  if (ok) {
-                    const next: boolean[] = this.added.slice();
-                    next[i] = true;
-                    this.added = next;
-                    // r317/r322：已派发就关弹窗，toast「已添加下载」照旧由调用方在后台弹
-                    this.controller?.close();
-                  }
-                })
-            }.width('100%').padding({ left: 4, right: 4, top: 6, bottom: 6 })
+      if (this.hasLiveCandidates()) {
+        // r399pre2：有实况时分两区——静态图片在前、实况（静图行+视频行）在后，
+        // 行记账仍走候选原始下标；某区无行时整区（标题+列表）不渲染
+        if (this.staticIndices().length > 0) {
+          Text('静态图片').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text()).width('100%')
+          List({ space: 6 }) {
+            ForEach(this.staticIndices(), (idx: number) => {
+              ListItem() {
+                this.candidateRow(idx)
+              }
+            }, (idx: number) => `${idx}`)
           }
-        }, (c: ShareCandidate, i: number) => `${i}`)
+          .width('100%')
+          .height(Math.min(this.staticIndices().length * 52, 260))
+          .scrollBar(BarState.Auto)
+        }
+        if (this.liveIndices().length > 0) {
+          Text('实况').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text()).width('100%')
+          List({ space: 6 }) {
+            ForEach(this.liveIndices(), (idx: number) => {
+              ListItem() {
+                this.candidateRow(idx)
+              }
+            }, (idx: number) => `${idx}`)
+          }
+          .width('100%')
+          .height(Math.min(this.liveIndices().length * 52, 260))
+          .scrollBar(BarState.Auto)
+        }
+      } else {
+        List({ space: 6 }) {
+          ForEach(this.result.candidates, (c: ShareCandidate, i: number) => {
+            ListItem() {
+              this.candidateRow(i)
+            }
+          }, (c: ShareCandidate, i: number) => `${i}`)
+        }
+        .width('100%')
+        .height(Math.min(this.result.candidates.length * 52, 300))
+        .scrollBar(BarState.Auto)
       }
-      .width('100%')
-      .height(Math.min(this.result.candidates.length * 52, 300))
-      .scrollBar(BarState.Auto)
       if (this.result.captions.length > 0) {
         Text('字幕').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text()).width('100%')
         List({ space: 6 }) {
