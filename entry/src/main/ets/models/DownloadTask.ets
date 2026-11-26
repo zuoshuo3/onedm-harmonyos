@@ -1,0 +1,189 @@
+/**
+ * 下载任务数据模型（原创实现）
+ * 对应原 1DM 的 downloads / threads 两张表，按鸿蒙 relationalStore 重新设计。
+ */
+
+/** 任务状态 */
+export enum TaskStatus {
+  /** 已入队，等待开始 */
+  QUEUED = 0,
+  /** 下载中 */
+  DOWNLOADING = 1,
+  /** 已暂停 */
+  PAUSED = 2,
+  /** 已完成 */
+  COMPLETED = 3,
+  /** 失败（可重试） */
+  FAILED = 4,
+  /** 已取消 */
+  CANCELED = 5
+}
+
+/** 单个分段的状态 */
+export enum SegmentStatus {
+  PENDING = 0,
+  DOWNLOADING = 1,
+  DONE = 2,
+  FAILED = 3
+}
+
+/** 分段信息：一段连续字节区间 */
+export class SegmentInfo {
+  index: number = 0;
+  /** 区间起始字节（含） */
+  start: number = 0;
+  /** 区间结束字节（含） */
+  end: number = 0;
+  /** 该段已下载字节数 */
+  downloaded: number = 0;
+  status: SegmentStatus = SegmentStatus.PENDING;
+  /** 连续失败次数 */
+  failCount: number = 0;
+
+  constructor(index: number, start: number, end: number) {
+    this.index = index;
+    this.start = start;
+    this.end = end;
+  }
+
+  /** 该段总长度 */
+  get size(): number {
+    return this.end - this.start + 1;
+  }
+
+  /** 该段剩余未下载字节数 */
+  get remaining(): number {
+    return this.size - this.downloaded;
+  }
+}
+
+/** 下载任务 */
+export class DownloadTaskInfo {
+  /** 任务 id（时间戳 + 随机后缀） */
+  id: string = '';
+  url: string = '';
+  fileName: string = '';
+  /** 本地保存的完整路径 */
+  filePath: string = '';
+  /** 文件总大小（字节），-1 表示未知 */
+  totalSize: number = -1;
+  /** 已下载字节数 */
+  downloadedSize: number = 0;
+  status: TaskStatus = TaskStatus.QUEUED;
+  /** 当前速度（字节/秒） */
+  speed: number = 0;
+  /** 创建时间（毫秒时间戳） */
+  createdAt: number = 0;
+  /** 失败原因 */
+  errorMessage: string = '';
+  /** 转码失败原因（空 = 没失败过）：下载完成后自动/手动转 MP4 失败时写在这里，任务卡片上红字显示 */
+  transcodeError: string = '';
+  /** 转码进度（0-99，-1 = 没在转码）；运行时字段，不落库 */
+  transcodeProgress: number = -1;
+  /** 是否为 HLS（m3u8）任务 */
+  isM3u8: boolean = false;
+  /** HLS 是否加密 */
+  isM3u8Encrypted: boolean = false;
+  /** HLS 解密密钥（十六进制字符串，任务完成后可清除） */
+  m3u8KeyHex: string = '';
+  /** HLS 解密 IV（十六进制字符串） */
+  m3u8IvHex: string = '';
+  /** 抓取来源页地址（下载时作为 Referer 发给 CDN，很多视频站防盗链，没它会 403） */
+  referer: string = '';
+  /** 浏览器里该地址的 Cookie（下载时带上，1DM 的做法；很多 CDN 靠它认是不是浏览器在拉流） */
+  cookies: string = '';
+  /** 页面请求该地址时用的原请求头（JSON 字符串，1DM 的做法：下载时原样带上） */
+  additionalHeaders: string = '';
+  /**
+   * 嗅探时浏览器自己拉到的 m3u8 清单正文（1DM 的做法：JS hook 把响应正文传给原生）。
+   * 有它就不用重新拉清单——清单那一跳最容易被 CDN 403，直接用浏览器拉到的正文最稳。
+   */
+  playlistText: string = '';
+  /** 远端版本标识（ETag / Last-Modified）：续传时用 If-Range 校验，防止远端换文件后新旧内容拼接 */
+  etag: string = '';
+  lastModified: string = '';
+  /** HLS 已完成的分片数（断点续传用）：重启/挂后台回来后跳过已下的分片、续写文件，不再从头截断 */
+  hlsDoneSegments: number = 0;
+  /**
+   * HLS 续传用的清单指纹（分片数 + 首/尾分片地址 + 加密密钥地址的哈希）。
+   * 清单换了内容（换变体、换 CDN、插广告分片）指纹就变，续传必须整任务重来，
+   * 否则会把另一条流的数据追加到旧文件后面，产出花屏文件却显示“完成”。
+   */
+  hlsPlaylistKey: string = '';
+  /**
+   * HLS 续传用的“已落盘字节数”（不是下载进度，是真实写进文件的字节）。
+   * 分片是整段写盘的，若在 writeSync 与落库之间被杀，文件末尾会有半截分片；
+   * 续传前按这个值把文件截断，保证“文件内容”和“已完成分片数”严格对齐。
+   */
+  hlsBytesDone: number = 0;
+  /** 清单正文是否已从库里加载（启动时为了省内存不读 playlist_text，用到再查） */
+  playlistLoaded: boolean = false;
+  /** 分段列表（普通下载用；HLS 任务为空） */
+  segments: SegmentInfo[] = [];
+  /** 连续失败次数（整任务） */
+  failCount: number = 0;
+  /**
+   * 启动时被“打断”的任务：上次退出时它还处于 下载中/排队 状态（不是用户点的暂停）。
+   * 只在内存里用，不落库——用来区分“用户主动暂停”和“被关掉应用打断”，
+   * 前者下次启动绝不能自动续传。初始化时由 DownloadEngine 置 true。
+   */
+  interruptedByRestart: boolean = false;
+  /**
+   * r231：因应用切到后台导致 WebView 不可用而暂停的任务（只在内存里用，不落库）。
+   * 回到前台时由 EntryAbility.onForeground 自动续传；用户手动暂停的任务绝不会带这个标记。
+   */
+  pausedByWebView: boolean = false;
+
+  /** 浅拷贝（分段数组复制一份，段对象共用），供列表页刷新 UI 用 */
+  clone(): DownloadTaskInfo {
+    const c: DownloadTaskInfo = new DownloadTaskInfo();
+    c.id = this.id;
+    c.url = this.url;
+    c.fileName = this.fileName;
+    c.filePath = this.filePath;
+    c.totalSize = this.totalSize;
+    c.downloadedSize = this.downloadedSize;
+    c.status = this.status;
+    c.speed = this.speed;
+    c.createdAt = this.createdAt;
+    c.errorMessage = this.errorMessage;
+    c.transcodeError = this.transcodeError;
+    c.transcodeProgress = this.transcodeProgress;
+    c.isM3u8 = this.isM3u8;
+    c.isM3u8Encrypted = this.isM3u8Encrypted;
+    c.m3u8KeyHex = this.m3u8KeyHex;
+    c.m3u8IvHex = this.m3u8IvHex;
+    c.referer = this.referer;
+    c.cookies = this.cookies;
+    c.additionalHeaders = this.additionalHeaders;
+    c.playlistText = this.playlistText;
+    c.playlistLoaded = this.playlistLoaded;
+    c.interruptedByRestart = this.interruptedByRestart;
+    c.pausedByWebView = this.pausedByWebView;
+    c.etag = this.etag;
+    c.lastModified = this.lastModified;
+    c.hlsDoneSegments = this.hlsDoneSegments;
+    c.hlsPlaylistKey = this.hlsPlaylistKey;
+    c.hlsBytesDone = this.hlsBytesDone;
+    c.segments = this.segments.slice();
+    c.failCount = this.failCount;
+    return c;
+  }
+}
+
+/** 进度回调事件 */
+export class ProgressEvent {
+  taskId: string = '';
+  downloadedSize: number = 0;
+  totalSize: number = -1;
+  speed: number = 0;
+  status: TaskStatus = TaskStatus.DOWNLOADING;
+
+  constructor(taskId: string, downloadedSize: number, totalSize: number, speed: number, status: TaskStatus) {
+    this.taskId = taskId;
+    this.downloadedSize = downloadedSize;
+    this.totalSize = totalSize;
+    this.speed = speed;
+    this.status = status;
+  }
+}

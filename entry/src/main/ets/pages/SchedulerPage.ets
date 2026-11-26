@@ -1,0 +1,141 @@
+/**
+ * 定时下载管理页（原创实现）
+ * 对应原 1DM 的定时任务：到指定时间自动开始下载（一次 / 每天重复）。
+ * 从下载列表移到设置里，入口在 设置 → 其他 → 定时下载。
+ * 注意：鸿蒙无 AlarmManager 等价物，定时靠应用在前台时每分钟轮询 + 启动时检查；
+ * 应用被彻底杀掉后，到点不会自动执行，打开应用后会补执行。
+ */
+import promptAction from '@ohos.promptAction';
+import { Scheduler, ScheduledTask } from '../services/Scheduler';
+import { Theme } from '../services/Theme';
+import { Immersive } from '../services/Immersive';
+
+@Component
+export struct SchedulerPage {
+  @State url: string = '';
+  @State fileName: string = '';
+  @State timeText: string = '';
+  @State repeatDaily: boolean = false;
+  @State tasks: ScheduledTask[] = [];
+
+  aboutToAppear(): void {
+    this.refresh();
+  }
+
+  private refresh(): void {
+    this.tasks = Scheduler.getInstance().getAllTasks();
+  }
+
+
+
+
+  build(): void {
+    Stack() {
+      Column() {
+
+        Column() {
+          TextInput({ placeholder: '下载链接（http/https 开头）', text: this.url })
+            .onChange((value: string) => {
+              this.url = value;
+            })
+          TextInput({ placeholder: '文件名（空 = 自动）', text: this.fileName })
+            .onChange((value: string) => {
+              this.fileName = value;
+            })
+          Row({ space: 8 }) {
+            TextInput({ placeholder: '时间，如 22:30', text: this.timeText })
+              .layoutWeight(1)
+              .height(40)
+              .onChange((value: string) => {
+                this.timeText = value;
+              })
+            Button(this.repeatDaily ? '每天重复' : '仅一次').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40).onClick(() => {
+              this.repeatDaily = !this.repeatDaily;
+            }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
+        Button('添加定时任务').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40).onClick(() => {
+              this.addTask();
+            }).systemMaterial(Theme.material())
+          }
+          Text('到点自动开始下载。应用在前台时每分钟检查一次；被杀掉后不会自动执行，打开应用后补执行。')
+            .fontSize(12)
+            .fontColor(Theme.muted())
+        }.padding(12).backgroundColor(Theme.surface()).borderRadius(8)
+        .margin({ left: 16, right: 16, bottom: 8 }).alignItems(HorizontalAlign.Start)
+
+        if (this.tasks.length === 0) {
+          Text('暂无定时任务').padding(16).fontColor(Theme.text()).layoutWeight(1)
+        } else {
+          List({ space: 8 }) {
+            ForEach(this.tasks, (task: ScheduledTask) => {
+              ListItem() {
+                Column() {
+                  Text(new Date(task.runAt).toLocaleString())
+                    .fontSize(14)
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor(Theme.text())
+                  Text(task.url)
+                    .fontSize(12)
+                    .fontColor(Theme.muted())
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  Row() {
+                    Text(task.repeat === 'daily' ? '每天重复' : '仅一次')
+                      .fontSize(12)
+                      .fontColor(Theme.muted())
+                    Blank()
+                    Toggle({ type: ToggleType.Switch, isOn: task.enabled })
+                      .onChange(async (v: boolean) => {
+                        await Scheduler.getInstance().setEnabled(task.id, v);
+                        this.refresh();
+                      })
+                    Button('删除').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(32).fontSize(13).onClick(async () => {
+                      await Scheduler.getInstance().removeTask(task.id);
+                      this.refresh();
+                    }).systemMaterial(Theme.material())
+                  }
+                }.padding(12).backgroundColor(Theme.surface()).borderRadius(8)
+                .alignItems(HorizontalAlign.Start)
+              }
+            })
+          }.layoutWeight(1).padding({ left: 16, right: 16 })
+        }
+      }
+    }.padding({ bottom: Immersive.navBarHeightVp }).backgroundColor(Theme.background())
+  }
+
+  /** 新建定时任务：今天指定时间（已过就明天），到点自动开始下载 */
+  private async addTask(): Promise<void> {
+    const url: string = this.url.trim();
+    if (url.length === 0 || (!url.startsWith('http://') && !url.startsWith('https://'))) {
+      promptAction.showToast({ message: '请输入 http(s) 开头的下载链接' });
+      return;
+    }
+    const m: RegExpExecArray | null = /^(\d{1,2}):(\d{2})$/.exec(this.timeText.trim());
+    if (!m) {
+      promptAction.showToast({ message: '时间格式不对，如 22:30' });
+      return;
+    }
+    const hour: number = parseInt(m[1], 10);
+    const minute: number = parseInt(m[2], 10);
+    if (hour > 23 || minute > 59) {
+      promptAction.showToast({ message: '时间不对' });
+      return;
+    }
+    const now: Date = new Date();
+    const target: Date = new Date(now.getFullYear(), now.getMonth(), now.getDate(), hour, minute, 0);
+    if (target.getTime() <= now.getTime()) {
+      target.setDate(target.getDate() + 1);
+    }
+    try {
+      await Scheduler.getInstance().addTask(url, this.fileName.trim(), target.getTime(),
+        this.repeatDaily ? 'daily' : 'once');
+      promptAction.showToast({ message: `已安排 ${target.toLocaleString()} 开始下载` });
+      this.url = '';
+      this.fileName = '';
+      this.timeText = '';
+      this.refresh();
+    } catch (e) {
+      promptAction.showToast({ message: `定时失败: ${(e as Error).message}` });
+    }
+  }
+}

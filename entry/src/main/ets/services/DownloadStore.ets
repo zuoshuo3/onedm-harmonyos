@@ -1,0 +1,336 @@
+/**
+ * 下载任务持久化（原创实现）
+ * 基于 @ohos.data.relationalStore（SQLite），复刻原 1DM 的 downloads / threads 两张表结构，
+ * 按鸿蒙 API 重新设计。任务与分段信息全部落库，应用重启后可恢复断点。
+ * 任务除了 URL/文件名，还存 Referer、Cookie、原请求头、清单正文（1DM 的做法），
+ * 下载时这套身份信息一起发给 CDN。
+ *
+ * 3.1.80 起：
+ * - 新增 etag / last_modified 列，续传时做 If-Range 一致性校验；
+ * - getAllTasks 默认不读 playlist_text（清单正文可能几百 KB/条，几十条任务就是几十 MB），
+ *   需要时用 getTaskById 单独查，DownloadEngine 在启动 HLS 任务前会按需补读。
+ */
+import relationalStore from '@ohos.data.relationalStore';
+import { DownloadTaskInfo, SegmentInfo, SegmentStatus, TaskStatus } from '../models/DownloadTask';
+import { logError, logInfo } from '../utils/Logger';
+
+const DB_NAME = 'onedm_lite.db';
+const TABLE_TASK = 'downloads';
+const TABLE_SEGMENT = 'segments';
+
+const CREATE_TASK_TABLE: string =
+  'CREATE TABLE IF NOT EXISTS downloads (' +
+  'id TEXT PRIMARY KEY, url TEXT, file_name TEXT, file_path TEXT, ' +
+  'total_size INTEGER, downloaded_size INTEGER, status INTEGER, speed INTEGER, ' +
+  'created_at INTEGER, error_message TEXT, is_m3u8 INTEGER, is_m3u8_encrypted INTEGER, ' +
+  'm3u8_key_hex TEXT, m3u8_iv_hex TEXT, fail_count INTEGER, referer TEXT, ' +
+  'cookies TEXT, additional_headers TEXT, playlist_text TEXT, transcode_error TEXT, ' +
+  'etag TEXT, last_modified TEXT, hls_done_segments INTEGER, ' +
+  'hls_playlist_key TEXT, hls_bytes_done INTEGER)';
+
+const CREATE_SEGMENT_TABLE: string =
+  'CREATE TABLE IF NOT EXISTS segments (' +
+  'task_id TEXT, seg_index INTEGER, start_pos INTEGER, end_pos INTEGER, ' +
+  'downloaded INTEGER, status INTEGER, fail_count INTEGER, ' +
+  'PRIMARY KEY (task_id, seg_index))';
+
+/** 分段表按 task_id 查得最多，补一条索引（老库上重复执行会报错，忽略即可） */
+const CREATE_SEGMENT_INDEX: string =
+  'CREATE INDEX IF NOT EXISTS idx_segments_task ON segments (task_id)';
+
+/**
+ * 列顺序即映射顺序。playlist_text 故意放在最后：
+ * 列表查询用 LITE 列表（不含它），前 21 列下标完全一致，映射代码只差一个开关。
+ */
+const TASK_COLUMNS: string[] = ['id', 'url', 'file_name', 'file_path', 'total_size',
+  'downloaded_size', 'status', 'speed', 'created_at', 'error_message',
+  'is_m3u8', 'is_m3u8_encrypted', 'm3u8_key_hex', 'm3u8_iv_hex', 'fail_count', 'referer',
+  'cookies', 'additional_headers', 'transcode_error', 'etag', 'last_modified',
+  'hls_done_segments', 'hls_playlist_key', 'hls_bytes_done', 'playlist_text'];
+
+const TASK_COLUMNS_LITE: string[] = ['id', 'url', 'file_name', 'file_path', 'total_size',
+  'downloaded_size', 'status', 'speed', 'created_at', 'error_message',
+  'is_m3u8', 'is_m3u8_encrypted', 'm3u8_key_hex', 'm3u8_iv_hex', 'fail_count', 'referer',
+  'cookies', 'additional_headers', 'transcode_error', 'etag', 'last_modified',
+  'hls_done_segments', 'hls_playlist_key', 'hls_bytes_done'];
+
+export class DownloadStore {
+  private static instance: DownloadStore | null = null;
+  private rdbStore: relationalStore.RdbStore | null = null;
+
+  static getInstance(): DownloadStore {
+    if (!DownloadStore.instance) {
+      DownloadStore.instance = new DownloadStore();
+    }
+    return DownloadStore.instance;
+  }
+
+  /** 初始化数据库（应用启动时调用一次） */
+  async init(context: Context): Promise<void> {
+    if (this.rdbStore) {
+      return;
+    }
+    const config: relationalStore.StoreConfig = {
+      name: DB_NAME,
+      securityLevel: relationalStore.SecurityLevel.S1
+    };
+    this.rdbStore = await relationalStore.getRdbStore(context, config);
+    await this.rdbStore.executeSql(CREATE_TASK_TABLE);
+    await this.rdbStore.executeSql(CREATE_SEGMENT_TABLE);
+    // 老库升级：给已有 downloads 表补列（列已存在时会报错，忽略）
+    const addedColumns: string[] = ['referer TEXT', 'cookies TEXT', 'additional_headers TEXT',
+      'playlist_text TEXT', 'transcode_error TEXT', 'etag TEXT', 'last_modified TEXT',
+      'hls_done_segments INTEGER', 'hls_playlist_key TEXT', 'hls_bytes_done INTEGER'];
+    for (const col of addedColumns) {
+      try {
+        await this.rdbStore.executeSql(`ALTER TABLE downloads ADD COLUMN ${col}`);
+      } catch (e) {
+        // 列已存在，忽略
+      }
+    }
+    try {
+      await this.rdbStore.executeSql(CREATE_SEGMENT_INDEX);
+    } catch (e) {
+      // 索引已存在，忽略
+    }
+    logInfo('DownloadStore 初始化完成');
+  }
+
+  private checkInit(): relationalStore.RdbStore {
+    if (!this.rdbStore) {
+      throw new Error('DownloadStore 未初始化，请先调用 init()');
+    }
+    return this.rdbStore;
+  }
+
+  // ---------------- 任务 ----------------
+
+  private static taskValues(task: DownloadTaskInfo, includePlaylist: boolean): relationalStore.ValuesBucket {
+    const values: relationalStore.ValuesBucket = {
+      file_name: task.fileName,
+      file_path: task.filePath,
+      total_size: task.totalSize,
+      downloaded_size: task.downloadedSize,
+      status: task.status,
+      speed: task.speed,
+      error_message: task.errorMessage,
+      is_m3u8: task.isM3u8 ? 1 : 0,
+      is_m3u8_encrypted: task.isM3u8Encrypted ? 1 : 0,
+      m3u8_key_hex: task.m3u8KeyHex,
+      m3u8_iv_hex: task.m3u8IvHex,
+      fail_count: task.failCount,
+      referer: task.referer,
+      cookies: task.cookies,
+      additional_headers: task.additionalHeaders,
+      transcode_error: task.transcodeError,
+      etag: task.etag,
+      last_modified: task.lastModified,
+      hls_done_segments: task.hlsDoneSegments,
+      hls_playlist_key: task.hlsPlaylistKey,
+      hls_bytes_done: task.hlsBytesDone
+    };
+    // 清单正文只在确实持有它时才写，避免用空串覆盖库里已有的值
+    if (includePlaylist) {
+      values['playlist_text'] = task.playlistText;
+    }
+    return values;
+  }
+
+  async insertTask(task: DownloadTaskInfo): Promise<void> {
+    const store: relationalStore.RdbStore = this.checkInit();
+    const values: relationalStore.ValuesBucket = DownloadStore.taskValues(task, true);
+    values['id'] = task.id;
+    values['url'] = task.url;
+    values['created_at'] = task.createdAt;
+    await store.insert(TABLE_TASK, values);
+  }
+
+  async updateTask(task: DownloadTaskInfo): Promise<void> {
+    const store: relationalStore.RdbStore = this.checkInit();
+    // 清单正文未从库里加载过时不要用空串覆盖掉原有的值
+    const includePlaylist: boolean = task.playlistLoaded || task.playlistText.length > 0;
+    const values: relationalStore.ValuesBucket = DownloadStore.taskValues(task, includePlaylist);
+    const predicates: relationalStore.RdbPredicates = new relationalStore.RdbPredicates(TABLE_TASK);
+    predicates.equalTo('id', task.id);
+    await store.update(values, predicates);
+  }
+
+  /**
+   * HLS 分片级进度落库：只写“已完成分片数 / 已落盘字节 / 已下载字节”。
+   * 不走 updateTask：那条会把 playlist_text 一起重写，清单几百 KB 时每个分片都重写一遍是纯浪费。
+   * downloaded_size 写真实落盘字节，续传时以它为准。
+   */
+  async updateHlsProgress(taskId: string, doneSegments: number, bytesDone: number): Promise<void> {
+    const store: relationalStore.RdbStore = this.checkInit();
+    const values: relationalStore.ValuesBucket = {
+      hls_done_segments: doneSegments,
+      hls_bytes_done: bytesDone,
+      downloaded_size: bytesDone
+    };
+    const predicates: relationalStore.RdbPredicates = new relationalStore.RdbPredicates(TABLE_TASK);
+    predicates.equalTo('id', taskId);
+    await store.update(values, predicates);
+  }
+
+  async deleteTask(taskId: string): Promise<void> {
+    const store: relationalStore.RdbStore = this.checkInit();
+    const taskPredicates: relationalStore.RdbPredicates = new relationalStore.RdbPredicates(TABLE_TASK);
+    taskPredicates.equalTo('id', taskId);
+    await store.delete(taskPredicates);
+    const segPredicates: relationalStore.RdbPredicates = new relationalStore.RdbPredicates(TABLE_SEGMENT);
+    segPredicates.equalTo('task_id', taskId);
+    await store.delete(segPredicates);
+  }
+
+  /** 按 id 取单个任务（含清单正文，HLS 启动前按需补读用） */
+  async getTaskById(taskId: string): Promise<DownloadTaskInfo | null> {
+    const store: relationalStore.RdbStore = this.checkInit();
+    const predicates: relationalStore.RdbPredicates = new relationalStore.RdbPredicates(TABLE_TASK);
+    predicates.equalTo('id', taskId);
+    const resultSet: relationalStore.ResultSet =
+      await store.query(predicates, TASK_COLUMNS);
+    try {
+      if (!resultSet.goToFirstRow()) {
+        return null;
+      }
+      return DownloadStore.taskFromRow(resultSet, true);
+    } finally {
+      resultSet.close();
+    }
+  }
+
+  /**
+   * 取全部任务。
+   * @param includePlaylistText 是否连清单正文一起读（默认 false：启动时省内存）
+   */
+  async getAllTasks(includePlaylistText: boolean = false): Promise<DownloadTaskInfo[]> {
+    const store: relationalStore.RdbStore = this.checkInit();
+    const predicates: relationalStore.RdbPredicates = new relationalStore.RdbPredicates(TABLE_TASK);
+    predicates.orderByDesc('created_at');
+    const columns: string[] = includePlaylistText ? TASK_COLUMNS : TASK_COLUMNS_LITE;
+    const resultSet: relationalStore.ResultSet = await store.query(predicates, columns);
+    const tasks: DownloadTaskInfo[] = [];
+    try {
+      if (resultSet.goToFirstRow()) {
+        do {
+          tasks.push(DownloadStore.taskFromRow(resultSet, includePlaylistText));
+        } while (resultSet.goToNextRow());
+      }
+      return tasks;
+    } finally {
+      resultSet.close();
+    }
+  }
+
+  // ---------------- 分段 ----------------
+
+  /** 批量写分段（一个事务里写完，16 段不用 16 次单独提交） */
+  async saveSegments(taskId: string, segments: SegmentInfo[]): Promise<void> {
+    const store: relationalStore.RdbStore = this.checkInit();
+    store.beginTransaction();
+    try {
+      for (const seg of segments) {
+        const values: relationalStore.ValuesBucket = {
+          task_id: taskId,
+          seg_index: seg.index,
+          start_pos: seg.start,
+          end_pos: seg.end,
+          downloaded: seg.downloaded,
+          status: seg.status,
+          fail_count: seg.failCount
+        };
+        await store.insert(TABLE_SEGMENT, values);
+      }
+      store.commit();
+    } catch (e) {
+      store.rollBack();
+      throw e instanceof Error ? e : new Error('写分段失败');
+    }
+  }
+
+  async updateSegment(taskId: string, seg: SegmentInfo): Promise<void> {
+    const store: relationalStore.RdbStore = this.checkInit();
+    const values: relationalStore.ValuesBucket = {
+      downloaded: seg.downloaded,
+      status: seg.status,
+      fail_count: seg.failCount
+    };
+    const predicates: relationalStore.RdbPredicates = new relationalStore.RdbPredicates(TABLE_SEGMENT);
+    predicates.equalTo('task_id', taskId);
+    predicates.equalTo('seg_index', seg.index);
+    await store.update(values, predicates);
+  }
+
+  /** 整任务的分段重置（远端文件变化后重下用） */
+  async resetSegments(taskId: string, segments: SegmentInfo[]): Promise<void> {
+    const store: relationalStore.RdbStore = this.checkInit();
+    const segPredicates: relationalStore.RdbPredicates = new relationalStore.RdbPredicates(TABLE_SEGMENT);
+    segPredicates.equalTo('task_id', taskId);
+    await store.delete(segPredicates);
+    await this.saveSegments(taskId, segments);
+  }
+
+  async getSegments(taskId: string): Promise<SegmentInfo[]> {
+    const store: relationalStore.RdbStore = this.checkInit();
+    const predicates: relationalStore.RdbPredicates = new relationalStore.RdbPredicates(TABLE_SEGMENT);
+    predicates.equalTo('task_id', taskId);
+    predicates.orderByAsc('seg_index');
+    const resultSet: relationalStore.ResultSet = await store.query(
+      predicates, ['seg_index', 'start_pos', 'end_pos', 'downloaded', 'status', 'fail_count']);
+    const segments: SegmentInfo[] = [];
+    try {
+      if (resultSet.goToFirstRow()) {
+        do {
+          const seg: SegmentInfo = new SegmentInfo(
+            resultSet.getLong(0), resultSet.getLong(1), resultSet.getLong(2));
+          seg.downloaded = resultSet.getLong(3);
+          seg.status = resultSet.getLong(4) as SegmentStatus;
+          seg.failCount = resultSet.getLong(5);
+          segments.push(seg);
+        } while (resultSet.goToNextRow());
+      }
+      return segments;
+    } finally {
+      resultSet.close();
+    }
+  }
+
+  // ---------------- 行映射 ----------------
+
+  private static taskFromRow(resultSet: relationalStore.ResultSet, withPlaylist: boolean): DownloadTaskInfo {
+    const task: DownloadTaskInfo = new DownloadTaskInfo();
+    task.id = resultSet.getString(0);
+    task.url = resultSet.getString(1);
+    task.fileName = resultSet.getString(2);
+    task.filePath = resultSet.getString(3);
+    task.totalSize = resultSet.getLong(4);
+    task.downloadedSize = resultSet.getLong(5);
+    task.status = resultSet.getLong(6) as TaskStatus;
+    task.speed = resultSet.getLong(7);
+    task.createdAt = resultSet.getLong(8);
+    task.errorMessage = resultSet.getString(9) ?? '';
+    task.isM3u8 = resultSet.getLong(10) === 1;
+    task.isM3u8Encrypted = resultSet.getLong(11) === 1;
+    task.m3u8KeyHex = resultSet.getString(12) ?? '';
+    task.m3u8IvHex = resultSet.getString(13) ?? '';
+    task.failCount = resultSet.getLong(14);
+    task.referer = resultSet.getString(15) ?? '';
+    task.cookies = resultSet.getString(16) ?? '';
+    task.additionalHeaders = resultSet.getString(17) ?? '';
+    task.transcodeError = resultSet.getString(18) ?? '';
+    task.etag = resultSet.getString(19) ?? '';
+    task.lastModified = resultSet.getString(20) ?? '';
+    task.hlsDoneSegments = resultSet.getLong(21);
+    task.hlsPlaylistKey = resultSet.getString(22) ?? '';
+    task.hlsBytesDone = resultSet.getLong(23);
+    if (withPlaylist) {
+      task.playlistText = resultSet.getString(24) ?? '';
+      task.playlistLoaded = true;
+    }
+    return task;
+  }
+}
+
+export function logStoreError(e: Error): void {
+  logError(`DownloadStore 错误: ${e.message}`);
+}

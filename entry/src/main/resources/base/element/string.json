@@ -1,0 +1,28 @@
+{
+  "string": [
+    {
+      "name": "app_name",
+      "value": "OneDM"
+    },
+    {
+      "name": "module_desc",
+      "value": "精简版下载器"
+    },
+    {
+      "name": "perm_background_reason",
+      "value": "下载任务在后台继续运行"
+    },
+    {
+      "name": "perm_download_dir_reason",
+      "value": "用于把文件保存到系统“下载”文件夹"
+    },
+    {
+      "name": "perm_file_persist_reason",
+      "value": "用于记住系统“下载”目录的位置，下次不用重新选"
+    },
+    {
+      "name": "perm_gallery_reason",
+      "value": "用于把下载好的视频保存到相册"
+    }
+  ]
+}

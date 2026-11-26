@@ -1,0 +1,5672 @@
+/**
+ * 简化浏览器（原创实现）
+ * 复刻原 1DM 内置浏览器的核心：地址栏 + 标签页 + 视频嗅探 + 抓取下载。
+ *
+ * 关键教训（v1 血泪史，写死在这里别再犯）：
+ * - Web 的 src 必须直接读独立的 @State 字符串 currentUrl，绝不能读一个可能返回
+ *   undefined 的 getter（currentTab.url 在挂载求值时崩过，TypeError 杀死进程）。
+ * - 所有按 currentTabId 查 tab 的地方都要 findIndex + guard idx < 0。
+ * - JS 桥回调可能不在 UI 线程，直接改 @State 会闪退，先记到普通字段再 setTimeout 推到主线程。
+ *
+ * 嗅探（1DM 的做法）：JS hook 不只传 URL，还传页面原请求头和响应正文——
+ * XHR 在 load 时把 responseText（m3u8 清单正文）传给原生，fetch 包住 response.text() 拿正文；
+ * 原生拿到清单正文后下载时直接用，不用重新拉清单（清单那一跳最容易被 CDN 403）。
+ * 再加 onInterceptRequest 网络层拦截（原生 HLS 不走 XHR/fetch）和 video 标签复查。
+ */
+import { uiMaterial } from '@kit.ArkUI';
+import webview from '@ohos.web.webview';
+import window from '@ohos.window';
+import promptAction from '@ohos.promptAction';
+import pasteboard from '@ohos.pasteboard';
+import preferences from '@ohos.data.preferences';
+import fs from '@ohos.file.fs';
+import common from '@ohos.app.ability.common';
+import { Grabber, GrabbedLink } from '../services/Grabber';
+import { SettingsStore, SEARCH_ENGINES, SearchEngine } from '../services/SettingsStore';
+import { AdBlocker } from '../services/AdBlocker';
+import { FilterMatch, ResourceType } from '../services/FilterEngine';
+import { FilterSourceStore } from '../services/FilterSourceStore';
+import { PasswordStore } from '../services/PasswordStore';
+import { CapturedLinksStore } from '../services/CapturedLinksStore';
+import { HistoryStore } from '../services/HistoryStore';
+import { SiteSettingsStore, SiteSettings } from '../services/SiteSettingsStore';
+import { UrlAppMappingStore, UrlAppMapping } from '../services/UrlAppMappingStore';
+import { ShortcutStore, ShortcutItem } from '../services/ShortcutStore';
+import { BookmarkStore } from '../services/BookmarkStore';
+import { MediaHelper } from '../services/MediaHelper';
+import { Theme } from '../services/Theme';
+import { NavStore } from '../services/NavStore';
+import { HttpClient } from '../utils/HttpClient';
+import { WebViewFetcher } from '../services/WebViewFetcher';
+import { NavWebFetcher } from '../services/NavWebFetcher';
+import { formatSize, isHashLikeName, isGenericMediaName, fallbackMediaName, guessFileName, hostOf, registrableDomain, redirectorTarget, sameUrl, isMediaContentType, isM3u8ContentType, encodeUrlForLoad } from '../utils/UrlUtils';
+import { logInfo, logWarn } from '../utils/Logger';
+import { MountTrace } from '../utils/MountTrace';
+import { Immersive, AvoidAreaSize } from '../services/Immersive';
+
+/** 安全 DNS（DoH）服务器：阿里公共 DoH，国内可达、无需账号 */
+const DOH_SERVER: string = 'https://dns.alidns.com/dns-query';
+
+/**
+ * 注入页面的嗅探脚本：hook XHR/fetch + 扫描 video 标签。
+ * 1DM 的做法：包住 setRequestHeader，把页面给视频请求加的头记下来；
+ * 响应回来时把 m3u8 清单正文（responseText / response.text()）也传给原生，
+ * 这样下载时直接用浏览器拉到的清单，不用重新拉（最容易 403 的那一跳就省了）。
+ * fetch 的 init.headers 也记下来，一起传给原生，下载时原样带上。
+ */
+interface PageProbeVideo {
+  d: number;
+  w: number;
+  h: number;
+  s: string;
+  /** readyState：0=没有数据，1=有元数据，2=能播放当前帧…（一直 0 就是数据/清单没拿到） */
+  r: number;
+  /** MediaError.code：1=中止 2=网络错 3=解码错 4=格式/源不支持（4 多为编解码或 CORS） */
+  e: number;
+}
+
+interface PageProbeInfo {
+  t: string;
+  b: string;
+  u: string[];
+  v: PageProbeVideo[];
+}
+
+const SNIFF_SCRIPT: string = `(function () {
+  if (window.__onedmHooked) return;
+  // r88：Cloudflare 验证页不装钩子。验证要靠原生 fetch/XHR 把结果发回服务端，
+  // 改过的函数会被机器人检测认出来，验证发不出去就一直卡在“验证成功、等响应”。
+  // 验证页本来也没有视频可嗅。注意：不设 __onedmHooked，这样验证通过后
+  // 若是同文档切回正片内容、脚本被重新注入时还能再装钩子。
+  try {
+    var _ct = document.title || '';
+    var _cb = '';
+    try { _cb = (document.body && document.body.innerText) || ''; } catch (e) {}
+    if (!_cb) { try { _cb = (document.documentElement && document.documentElement.innerText) || ''; } catch (e2) {} }
+    var _isCf = _ct.indexOf('Cloudflare') >= 0 || _ct.indexOf('安全验证') >= 0 ||
+      _ct.indexOf('Just a moment') >= 0 || _ct.indexOf('Attention Required') >= 0 ||
+      _cb.indexOf('Cloudflare') >= 0 || _cb.indexOf('正在进行安全验证') >= 0 ||
+      _cb.indexOf('Ray ID') >= 0 || _cb.indexOf('Checking your browser') >= 0 ||
+      _cb.indexOf('验证您不是自动程序') >= 0;
+    if (_isCf) return;
+  } catch (e) {}
+  window.__onedmHooked = true;
+  // 报一次浏览器真实 UA 给下载器（备份：onPageEnd 的 runJavaScript 万一抓不到，这里还有一道）
+  try { if (navigator.userAgent) { JSInterface.onUserAgent(navigator.userAgent); } } catch (e) {}
+  var reported = {};
+  function headersToJson(h) {
+    try {
+      if (!h) return '';
+      if (typeof h === 'string') return h;
+      if (typeof Headers !== 'undefined' && h instanceof Headers) {
+        var o = {};
+        h.forEach(function (v, k) { o[k] = v; });
+        return JSON.stringify(o);
+      }
+      if (Array.isArray(h)) {
+        var o2 = {};
+        h.forEach(function (pair) { if (pair && pair.length >= 2) o2[pair[0]] = pair[1]; });
+        return JSON.stringify(o2);
+      }
+      return JSON.stringify(h);
+    } catch (e) { return ''; }
+  }
+  function isMediaUrl(url) {
+    return typeof url === 'string' && /\\.(m3u8|mp4|webm|mov)(\\?|#|$)/i.test(url);
+  }
+  function report(url, headersJson, playlistText) {
+    // 正文是 #EXTM3U 清单就是 HLS，哪怕地址里不带 .m3u8 后缀也要认：
+    // 有些站的流地址是无后缀的干净地址（带签名的动态地址），只看后缀会把正片漏掉，
+    // 只嗅到带后缀的预览片。没正文时仍按后缀认，避免把所有请求都报上来。
+    var isPlaylist = typeof playlistText === 'string' && playlistText.trim().indexOf('#EXTM3U') === 0;
+    if (!isMediaUrl(url) && !isPlaylist) return;
+    headersJson = headersJson || '';
+    playlistText = playlistText || '';
+    var prev = reported[url];
+    if (prev) {
+      // 已上报过：只有新带了请求头或清单正文（且之前没记过）时才再报一次
+      var needUpdate = false;
+      if (headersJson.length > 0 && prev.h.length === 0) { prev.h = headersJson; needUpdate = true; }
+      if (playlistText.length > 0 && prev.p.length === 0) { prev.p = playlistText; needUpdate = true; }
+      if (!needUpdate) return;
+      headersJson = prev.h;
+      playlistText = prev.p;
+    } else {
+      reported[url] = { h: headersJson, p: playlistText };
+    }
+    try {
+      var type = (url.indexOf('.m3u8') >= 0 || (typeof playlistText === 'string' && playlistText.trim().indexOf('#EXTM3U') === 0)) ? 'm3u8' : 'video';
+      JSInterface.onMediaFound(url, type, headersJson, playlistText);
+    } catch (e) {}
+  }
+  // video 标签的 src 直接报给原生，不走 report() 的后缀检查：原生 HLS 的流地址
+  // 可能无后缀，report() 没正文会直接丢掉。blob:/data: 不是可下载地址，跳过。
+  // 报上去后抓取时再拉正文认是不是清单（r81 的 needPlaylist 已含无后缀候选）。
+  // 小尺寸的 video（广告缩略图，如页面下方并排的 LIVE）不报：主播放器接近满宽，
+  // 缩略图只有一两百宽；报上来会把广告当主视频抓下来。
+  function reportVideoSrc(url, el) {
+    if (!url || url.indexOf('blob:') === 0 || url.indexOf('data:') === 0) return;
+    try {
+      if (el) {
+        var w = 0;
+        try { w = el.getBoundingClientRect ? el.getBoundingClientRect().width : (el.clientWidth || 0); } catch (e) {}
+        if (w > 0 && window.innerWidth > 0 && w < window.innerWidth * 0.33) return;
+      }
+    } catch (e) {}
+    try { JSInterface.onMediaFound(url, 'video', '', ''); } catch (e) {}
+  }
+  // r86 原版 1DM 的做法：响应一到就按 Content-Type 认媒体，不等 body 被读成 text。
+  // 播放器用 arrayBuffer() 读清单时 text() 不会被调，无后缀地址靠正文认不到；
+  // 但响应的 Content-Type（application/vnd.apple.mpegurl、video/* 等）一到就能认。
+  // 直接报给原生（带 contentType），不走 report() 的后缀/正文检查。
+  function isMediaContentType(ct) {
+    if (!ct) return false;
+    var c = String(ct).split(';')[0].trim().toLowerCase();
+    if (c.indexOf('video/') === 0 || c.indexOf('audio/') === 0) return true;
+    return c === 'application/vnd.apple.mpegurl' || c === 'application/x-mpegurl' ||
+      c === 'application/vnd.apple.mpegurl.audio' || c === 'video/x-mpegurl' ||
+      c === 'audio/x-mpegurl' || c === 'audio/mpegurl' || c === 'application/mpegurl' ||
+      c === 'application/octet-stream-m3u8' || c === 'application/dash+xml' ||
+      c === 'video/vnd.mpeg.dash.mpd' || c === 'audio/vnd.mpeg.dash.mpd' ||
+      c === 'video/vnd.3gpp.mpd' || c === 'audio/vnd.3gpp.mpd';
+  }
+  function reportMedia(url, contentType, headersJson) {
+    if (!url || !isMediaContentType(contentType)) return;
+    try {
+      var t = String(contentType).toLowerCase().indexOf('mpegurl') >= 0 || url.indexOf('.m3u8') >= 0 ? 'm3u8' : 'video';
+      JSInterface.onMediaFound(url, t, headersJson || '', '', contentType);
+    } catch (e) {}
+  }
+  function scanVideos() {
+    try {
+      document.querySelectorAll('video source, video').forEach(function (el) {
+        var s = el.currentSrc || el.src;
+        if (s) reportVideoSrc(s, el);
+      });
+    } catch (e) {}
+  }
+  try {
+    var origSetHeader = XMLHttpRequest.prototype.setRequestHeader;
+    XMLHttpRequest.prototype.setRequestHeader = function (header, value) {
+      try {
+        if (!this.headers) this.headers = {};
+        this.headers[header] = value;
+      } catch (e) {}
+      return origSetHeader.apply(this, arguments);
+    };
+    var origOpen = XMLHttpRequest.prototype.open;
+    XMLHttpRequest.prototype.open = function (method, url) {
+      try {
+        var self = this;
+        var u0 = typeof url === 'string' ? url : String(url);
+        report(u0, '', '');
+        // 响应回来时请求头已齐全，还能拿到清单正文，再报一次
+        this.addEventListener('load', function () {
+          try {
+            var h = self.headers ? JSON.stringify(self.headers) : '';
+            var text = '';
+            try {
+              var rt = self.responseText;
+              if (typeof rt === 'string' && rt.trim().indexOf('#EXTM3U') === 0) {
+                text = rt;
+              }
+            } catch (e2) {}
+            // responseText 拿不到（播放器用 arraybuffer 读清单）：从 response 的头里认 #EXTM3U 再解码
+            if (!text) {
+              try {
+                var resp = self.response;
+                if (resp && resp instanceof ArrayBuffer && resp.byteLength >= 7) {
+                  var headBytes = new Uint8Array(resp, 0, 7);
+                  var head = '';
+                  for (var i = 0; i < 7; i++) { head += String.fromCharCode(headBytes[i]); }
+                  if (head === '#EXTM3U') {
+                    text = new TextDecoder().decode(resp);
+                  }
+                }
+              } catch (e3) {}
+            }
+            report(u0, h, text);
+            // r86：响应一到就按 Content-Type 报（不等正文），无后缀清单靠它认
+            try {
+              var ct0 = '';
+              try { ct0 = self.getResponseHeader('content-type') || ''; } catch (e4) {}
+              if (ct0) reportMedia(u0, ct0, h);
+            } catch (e5) {}
+          } catch (e) {}
+        });
+      } catch (e) {}
+      return origOpen.apply(this, arguments);
+    };
+    var origFetch = window.fetch;
+    window.__onedmOrigFetch = origFetch;
+    window.fetch = async function (resource, init) {
+      var u = '';
+      var h = '';
+      try {
+        u = typeof resource === 'string' ? resource : (resource && resource.url ? resource.url : '');
+        if (init && init.headers) { h = headersToJson(init.headers); }
+        report(u, h, '');
+      } catch (e) {}
+      var response = await origFetch.apply(this, arguments);
+      // r86：响应一到就按 Content-Type 报（不等 body 被读），无后缀清单靠它认
+      try {
+        if (response && response.headers && response.headers.get) {
+          var ctf = response.headers.get('content-type') || '';
+          if (ctf) reportMedia(u, ctf, h);
+        }
+      } catch (e3) {}
+      try {
+        if (response && !response._onedmWrapped) {
+          var origText = response.text.bind(response);
+          response.text = async function () {
+            var textData = await origText();
+            try {
+              if (typeof textData === 'string' && textData.trim().indexOf('#EXTM3U') === 0) {
+                report(u, h, textData);
+              }
+            } catch (e2) {}
+            return textData;
+          };
+          // 播放器用 arrayBuffer() 读清单时 text() 不会被调，正文就拿不到：也包上 arrayBuffer()
+          var origArrayBuffer = response.arrayBuffer.bind(response);
+          response.arrayBuffer = async function () {
+            var buf = await origArrayBuffer();
+            try {
+              if (buf && buf.byteLength >= 7) {
+                var headBytes = new Uint8Array(buf, 0, 7);
+                var head = '';
+                for (var i = 0; i < 7; i++) { head += String.fromCharCode(headBytes[i]); }
+                if (head === '#EXTM3U') {
+                  report(u, h, new TextDecoder().decode(buf));
+                }
+              }
+            } catch (e2) {}
+            return buf;
+          };
+          Object.defineProperty(response, '_onedmWrapped', { value: true });
+        }
+      } catch (e2) {}
+      return response;
+    };
+    scanVideos();
+    // 播放器可能在注入之后才设置 video.src，定时复查；播放开始时也立即查一次。
+    // 5 秒（原来是 2 秒）并且页面不可见时跳过：视频页上这个定时器会一直陪着耗电，
+    // 而真正需要“立刻发现”的场景已经由 play 事件和 onInterceptRequest 覆盖了。
+    setInterval(function () {
+      try {
+        if (document.hidden) return;
+        scanVideos();
+      } catch (e) {}
+    }, 5000);
+    document.addEventListener('play', function (e) {
+      try {
+        var t = e.target;
+        if (t && t.tagName === 'VIDEO') {
+          var s = t.currentSrc || t.src;
+          if (s) reportVideoSrc(s, t);
+        }
+      } catch (err) {}
+    }, true);
+    // WebView 拉流：原生 HttpClient 被 CDN 按 TLS 指纹拦（403）时，改走浏览器自己的 fetch。
+    // 用未被包装过的原生 fetch，ArrayBuffer 转 base64，约 43KB 一截经 JSInterface.onWebFetchChunk 推回原生；出错走 onWebFetchError。
+    // 注意：这里用 origFetch（未包装），不走上面包过的 window.fetch，避免 report() 把分片地址重复上报。
+    // credentials 用 same-origin（默认）：跨站不带 Cookie——播放器本身就是裸拉签名地址；写 include 会要求
+    // CDN 回 Access-Control-Allow-Credentials，视频 CDN 一般不回，浏览器直接以 CORS 失败拒掉（Failed to fetch）。
+    // 带头拉失败时再裸拉一次（自定义头可能触发 CORS 预检被拒，裸拉没有预检）。
+    window.__onedmWebFetch = function (id, url, headersJson) {
+      var headers = {};
+      try { headers = JSON.parse(headersJson); } catch (e) {}
+      var doFetch = window.__onedmOrigFetch || window.fetch;
+      function tryFetch(hdrs) {
+        return doFetch(url, { headers: hdrs, credentials: 'same-origin' });
+      }
+      tryFetch(headers)
+        .catch(function (e) {
+          return tryFetch({});
+        })
+        .then(function (r) {
+          if (!r.ok) { throw new Error('HTTP ' + r.status); }
+          return r.arrayBuffer();
+        })
+        .then(function (buf) {
+          var bytes = new Uint8Array(buf);
+          var CHUNK = 32768;
+          if (bytes.length === 0) {
+            try { JSInterface.onWebFetchChunk(id, '', true); } catch (e) {}
+            return;
+          }
+          // base64 编码：分块 String.fromCharCode.apply 一次转一截，别逐字节拼字符串
+          // （逐字节拼几 MB 要几百万次字符串拼接，是之前最慢的一环）。
+          for (var i = 0; i < bytes.length; i += CHUNK) {
+            var end = Math.min(i + CHUNK, bytes.length);
+            var slice = bytes.subarray(i, end);
+            var binary = '';
+            var APPLY = 0x8000;
+            for (var k = 0; k < slice.length; k += APPLY) {
+              binary += String.fromCharCode.apply(null, slice.subarray(k, Math.min(k + APPLY, slice.length)));
+            }
+            var b64 = btoa(binary);
+            try { JSInterface.onWebFetchChunk(id, b64, end >= bytes.length); } catch (e) {}
+          }
+        })
+        .catch(function (e) {
+          try { JSInterface.onWebFetchError(id, (e && e.message) ? e.message : String(e)); } catch (e2) {}
+        });
+    };
+  } catch (e) {}
+})();`;
+
+/** 密码检测脚本：监听表单提交，抓到账号密码后通过 JS 桥问用户是否保存 */
+const PASSWORD_SCRIPT: string = `(function () {
+  if (window.__onedmPwdHooked) return;
+  window.__onedmPwdHooked = true;
+  document.addEventListener('submit', function (e) {
+    try {
+      var form = e.target;
+      if (!form || form.tagName !== 'FORM') return;
+      var pwd = form.querySelector('input[type="password"]');
+      if (!pwd || !pwd.value) return;
+      var user = form.querySelector('input[type="text"], input[type="email"], input[name*="user" i], input[name*="email" i], input[name*="account" i]');
+      var username = user ? user.value : '';
+      if (username.length === 0) return;
+      JSInterface.onLoginForm(location.hostname, username, pwd.value);
+    } catch (err) {}
+  }, true);
+})();`;
+
+/** r179 M-14：页内查找 JS。__onedmFind(q) 清旧高亮、找全部匹配并用 <mark> 高亮，返回总数；
+ * __onedmFindNav(dir) 上一个/下一个（当前项橙色、其余黄色，滚动到中间），返回“当前/总数”；
+ * __onedmFindClear() 清除全部高亮。每次操作前重新注入一次定义（页面跳转后函数会丢），
+ * 所以 runJavaScript 时把“定义 + 调用”拼成一段发过去。 */
+const FIND_SCRIPT: string = `(function () {
+  function __onedmClearFind() {
+    var marks = document.querySelectorAll('mark.__onedm-find');
+    for (var i = 0; i < marks.length; i++) {
+      var m = marks[i];
+      var parent = m.parentNode;
+      if (parent) {
+        parent.replaceChild(document.createTextNode(m.textContent), m);
+        parent.normalize();
+      }
+    }
+  }
+  window.__onedmFind = function (q) {
+    __onedmClearFind();
+    window.__onedmFindTotal = 0;
+    window.__onedmFindCurrent = -1;
+    if (!q) return 0;
+    var query = String(q).toLowerCase();
+    var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, {
+      acceptNode: function (node) {
+        if (!node.nodeValue) return NodeFilter.FILTER_REJECT;
+        var p = node.parentNode;
+        if (p && (p.tagName === 'SCRIPT' || p.tagName === 'STYLE' || p.tagName === 'TEXTAREA' || p.tagName === 'INPUT')) return NodeFilter.FILTER_REJECT;
+        if (node.nodeValue.toLowerCase().indexOf(query) === -1) return NodeFilter.FILTER_REJECT;
+        return NodeFilter.FILTER_ACCEPT;
+      }
+    });
+    var nodes = [];
+    var n;
+    while ((n = walker.nextNode())) nodes.push(n);
+    var count = 0;
+    for (var i = nodes.length - 1; i >= 0; i--) {
+      var node = nodes[i];
+      var text = node.nodeValue;
+      var lower = text.toLowerCase();
+      var idx = lower.lastIndexOf(query);
+      while (idx !== -1) {
+        var mark = document.createElement('mark');
+        mark.className = '__onedm-find';
+        mark.style.backgroundColor = '#FFEB3B';
+        mark.style.color = '#000000';
+        var mid = node.splitText(idx);
+        var rest = mid.splitText(query.length);
+        mid.parentNode.replaceChild(mark, mid);
+        mark.appendChild(mid);
+        count++;
+        idx = lower.lastIndexOf(query, idx - 1);
+      }
+    }
+    window.__onedmFindTotal = count;
+    if (count > 0) {
+      window.__onedmFindCurrent = 0;
+      var marks = document.querySelectorAll('mark.__onedm-find');
+      if (marks.length > 0) {
+        marks[0].style.backgroundColor = '#FF9800';
+        marks[0].scrollIntoView({ block: 'center' });
+      }
+    }
+    return count;
+  };
+  window.__onedmFindNav = function (dir) {
+    var marks = document.querySelectorAll('mark.__onedm-find');
+    if (marks.length === 0) return '0/0';
+    var cur = window.__onedmFindCurrent;
+    if (typeof cur !== 'number' || cur < 0) cur = 0;
+    cur = (cur + dir + marks.length) % marks.length;
+    window.__onedmFindCurrent = cur;
+    for (var i = 0; i < marks.length; i++) marks[i].style.backgroundColor = '#FFEB3B';
+    var el = marks[cur];
+    el.style.backgroundColor = '#FF9800';
+    el.scrollIntoView({ block: 'center' });
+    return (cur + 1) + '/' + marks.length;
+  };
+  window.__onedmFindClear = function () {
+    __onedmClearFind();
+    window.__onedmFindTotal = 0;
+    window.__onedmFindCurrent = -1;
+  };
+})();`;
+
+/** r180 M-06：化妆品过滤器内置规则——常见广告元素的 CSS 选择器（通用规则，全站生效）。
+ * 注入后生成一条 `选择器1,选择器2,...{display:none !important;}` 的 <style>，
+ * 后加载的广告元素也会被 CSS 藏掉。用户自定义规则（SettingsStore.customCosmeticRules）追加在后面。 */
+const COSMETIC_BUILTIN_SELECTORS: string[] = [
+  '[id*="google_ads"]',
+  '[id*="advertisement"]',
+  '[class*="advertisement"]',
+  '[id*="adsbygoogle"]',
+  '[class*="adsbygoogle"]',
+  '[id*="ad-container"]',
+  '[class*="ad-container"]',
+  '[id*="ad-banner"]',
+  '[class*="ad-banner"]',
+  '[id*="banner-ad"]',
+  '[class*="banner-ad"]',
+  '[id*="ad-wrapper"]',
+  '[class*="ad-wrapper"]',
+  '[id*="ad-slot"]',
+  '[class*="ad-slot"]',
+  '[id*="sponsored"]',
+  '[class*="sponsored"]',
+  '[id*="advert"]',
+  '[class*="advert"]',
+  '[id*="popup-ad"]',
+  '[class*="popup-ad"]',
+  '[id*="ad-unit"]',
+  '[class*="ad-unit"]',
+  '[id*="adbox"]',
+  '[class*="adbox"]',
+  'iframe[src*="doubleclick"]',
+  'iframe[src*="googlesyndication"]'
+];
+
+/** r182 M-24：允许复制粘贴选择（全局）。强制允许文字选择与右键菜单：
+ * 注一个 <style> 把 user-select 全改成 text，再把页面禁用的 onselectstart/oncontextmenu/oncopy/oncut/onpaste 钩子清掉。
+ * 只在设置开着时注入（页面加载完调一次）。 */
+const SELECTION_SCRIPT: string = `(function () {
+  if (window.__onedmSelectionHooked) return;
+  window.__onedmSelectionHooked = true;
+  var st = document.createElement('style');
+  st.id = '__onedm-selection';
+  st.textContent = '*{-webkit-user-select:text !important;user-select:text !important;-webkit-touch-callout:default !important;}';
+  (document.head || document.documentElement).appendChild(st);
+  document.onselectstart = null;
+  document.oncontextmenu = null;
+  document.oncopy = null;
+  document.oncut = null;
+  document.onpaste = null;
+  document.addEventListener('selectstart', function (e) { e.stopPropagation(); }, true);
+  document.addEventListener('contextmenu', function (e) { e.stopPropagation(); }, true);
+  document.addEventListener('copy', function (e) { e.stopPropagation(); }, true);
+})();`;
+
+/** 抓取项：链接 + 是否勾选 + 探测到的元信息 */
+class GrabItem {
+  link: GrabbedLink;
+  selected: boolean = false;
+  /** 第二行显示的元信息，如“MP4 视频 · 12.5 MB”或“查询中…” */
+  meta: string = '查询中…';
+
+  constructor(link: GrabbedLink, selected: boolean = false) {
+    this.link = link;
+    this.selected = selected;
+    // r226：格式从 URL 当场就能定（MP4/HLS…），不用等探测完才显示——
+    // 之前一律先写“查询中…”，标题又全都一样，用户根本分不出哪条是 MP4。
+    // 只有 URL 上看不出格式的（返回“文件”）才留“查询中…”，等探测定类型。
+    const t: string = typeLabelOf(link.url, '');
+    if (t !== '文件') {
+      this.meta = t;
+    }
+  }
+
+  /** 从 URL 解析清晰度，如 720P */
+  get qualityLabel(): string {
+    const m: RegExpExecArray | null = /(\d{3,4})[pP]/.exec(this.link.url);
+    return m ? `${m[1]}P` : '';
+  }
+
+  /** 第二行文案：主视频标 ★；m3u8 显示清晰度（清单本身的大小没意义），其它显示类型·大小 */
+  metaLabel(isPrimary: boolean): string {
+    const star: string = isPrimary ? '★ 主视频 · ' : '';
+    if (this.link.isM3u8) {
+      const q: string = this.qualityLabel;
+      const dur: string = this.link.durationSec > 0 ? ` · ${this.link.durationSec} 秒` : '';
+      const ad: string = this.link.adLike ? '广告/预览 · ' : '';
+      return `${star}${ad}HLS 视频${q.length > 0 ? ` · ${q}` : ''}${dur}`;
+    }
+    const ad: string = this.link.adLike ? '广告/预览 · ' : '';
+    return `${star}${ad}${this.meta}`;
+  }
+}
+
+/** 等主线程处理的嗅探结果：单条 pending 会丢——正片和预览前后脚报上来，后到的会覆盖先到的。 */
+interface PendingMedia {
+  url: string;
+  type: string;
+  headers: string;
+  playlist: string;
+  contentType: string;
+  /** r253：来自 DOM 的 <video> 源地址（播放器正在用的主视频） */
+  domVideo: boolean;
+}
+
+/** JS 桥：页面 JS 通过 JSInterface 回调到 ArkTS */
+class JsBridge {
+  handler: ((url: string, type: string, headersJson: string, playlistText: string, contentType: string) => void) | null = null;
+  loginHandler: ((host: string, username: string, password: string) => void) | null = null;
+  themeHandler: ((isDark: boolean, bgCss: string) => void) | null = null;
+  linkClickHandler: ((href: string) => void) | null = null;
+  userAgentHandler: ((ua: string) => void) | null = null;
+  webFetchChunkHandler: ((id: number, b64: string, isLast: boolean) => void) | null = null;
+  webFetchErrorHandler: ((id: number, msg: string) => void) | null = null;
+  widthReportHandler: ((json: string) => void) | null = null;
+
+  onMediaFound(url: string, type: string, headersJson?: string, playlistText?: string, contentType?: string): void {
+    if (this.handler) {
+      this.handler(url, type, headersJson ?? '', playlistText ?? '', contentType ?? '');
+    }
+  }
+
+  onLoginForm(host: string, username: string, password: string): void {
+    if (this.loginHandler) {
+      this.loginHandler(host, username, password);
+    }
+  }
+
+  onPageThemeDetected(isDark: boolean, bgCss: string): void {
+    if (this.themeHandler) {
+      this.themeHandler(isDark, bgCss);
+    }
+  }
+
+  onLinkClick(href: string): void {
+    if (this.linkClickHandler) {
+      this.linkClickHandler(href);
+    }
+  }
+
+  onUserAgent(ua: string): void {
+    if (this.userAgentHandler) {
+      this.userAgentHandler(ua);
+    }
+  }
+
+  onWebFetchChunk(id: number, b64: string, isLast: boolean): void {
+    if (this.webFetchChunkHandler) {
+      this.webFetchChunkHandler(id, b64, isLast);
+    }
+  }
+
+  onWebFetchError(id: number, msg: string): void {
+    if (this.webFetchErrorHandler) {
+      this.webFetchErrorHandler(id, msg);
+    }
+  }
+
+  onWidthReport(json: string): void {
+    if (this.widthReportHandler) {
+      this.widthReportHandler(json);
+    }
+  }
+}
+
+/** 标签页 */
+class TabInfo {
+  id: number = 0;
+  url: string = '';
+  title: string = '';
+  // 本标签的返回栈：每进一个新地址，把旧地址压进来。Web 原生 accessBackward()
+  // 在 MissAV 这类跳转/单页导航上经常认不出有历史，侧滑就直接退到下载列表，
+  // 用这个栈兜底，侧滑先回上一个网页。
+  history: string[] = [];
+
+  constructor(id: number, url: string) {
+    this.id = id;
+    this.url = url;
+    this.title = url;
+  }
+}
+/** 落盘的标签页：当前地址 + 返回栈。r217 之前只存地址，重启后返回栈是空的，
+ * 侧滑直接回下载列表（百度 → 维基百科 → 划掉重开 → 侧滑应该回百度，却回了下载列表）。 */
+interface SavedTab {
+  url: string;
+  history: string[];
+}
+
+
+/**
+ * 已知的广告/弹窗联盟域名（实机日志里抓到的：LIVE 广告位、smartpop、banner 都是这些域）。
+ * 它们也会发真 m3u8，光靠“时长/清晰度”分不出主视频，按域名直接判广告最省事。
+ */
+const AD_MEDIA_HOSTS: string[] = [
+  // sabtpledge / myavlive / mayzaent / greentrafsa / gasipedibexide：LIVE 广告位与 smartpop
+  'sabtpledge.com', 'myavlive.com', 'mayzaent.com', 'greentrafsa.com', 'gasipedibexide.com',
+  'whitetrafsa.com', 'magsrv.com', 'tsyndicate.com', 'recombee.com', 'strpst.com',
+  'stripchat.mov', 'doppiocdn.com', 'dopiocdn.com', 'doppiostreams.com', 'snaptrckr.fun',
+  // 第二轮日志新增（这些也在发 m3u8，之前漏了 → 抓取结果里冒出 21 条“视频”）
+  'growcdnssedge.com', 'es344.com', 'rallytrck.website', 'topcams.tv',
+  'exoclick.com', 'juicyads.com', 'trafficjunky.com', 'adsterra.com', 'propellerads.com', 'popads.net',
+  // r221 广告视频 CDN（实机日志里成批的广告 mp4，走这些域；主视频 CDN 不在此列）
+  'bkcdn.net', 'bxcdn.net'
+];
+
+/** 这个地址是不是已知广告域 */
+function isKnownAdHost(url: string): boolean {
+  const lower: string = (url ?? '').toLowerCase();
+  for (const d of AD_MEDIA_HOSTS) {
+    if (lower.includes(`//${d}/`) || lower.includes(`.${d}/`) || lower.includes(`//${d}.`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** 是否为视频链接（m3u8 或视频扩展名） */
+function isVideoLink(link: GrabbedLink): boolean {
+  if (link.isM3u8) {
+    return true;
+  }
+  // r86：响应 Content-Type 是 video/audio/m3u8/DASH 也算视频（原版 1DM 的做法），
+  // 无后缀流地址靠它才进抓取列表。
+  if (isMediaContentType(link.contentType)) {
+    return true;
+  }
+  return /\.(mp4|webm|mov|mkv|avi|m4v)(\?|#|$)/i.test(link.url);
+}
+
+/** r192 M-53：是否为字幕文件（.vtt/.srt/.ass） */
+function isSubtitleLink(link: GrabbedLink): boolean {
+  return /\.(vtt|srt|ass)(\?|#|$)/i.test(link.url);
+}
+
+/** r192 M-53：字幕文件的扩展名（.vtt/.srt/.ass，带点；认不出来返回 ''） */
+function subtitleExtOf(url: string): string {
+  const m: RegExpExecArray | null = /\.(vtt|srt|ass)(\?|#|$)/i.exec(url);
+  return m ? `.${m[1].toLowerCase()}` : '';
+}
+
+/** 是否为 HLS 初始化分片：init-*.mp4 / init.mp4（fMP4 清单的初始化分片，只含编码器信息，几 KB），
+ *  不是能播的视频，抓取结果里不要出现它。 */
+function isHlsInitSegment(link: GrabbedLink): boolean {
+  const path: string = link.url.split('?')[0].split('#')[0];
+  const slash: number = path.lastIndexOf('/');
+  const base: string = slash >= 0 ? path.substring(slash + 1) : path;
+  return /^init(-|\.|$)/i.test(base);
+}
+
+/** 同一视频的归一 key：取路径里最后一段纯数字（≥5 位，如视频 ID），没有就取文件名开头的数字，再没有就用 URL 本身 */
+/**
+ * HLS 清单总时长（秒）：把所有 #EXTINF:<秒>, 加起来。主清单（#EXT-X-STREAM-INF）
+ * 没有 #EXTINF，返回 0——主清单靠 master 加分，不靠时长。
+ */
+function playlistDurationSeconds(playlistText: string): number {
+  if (!playlistText || playlistText.length === 0) {
+    return 0;
+  }
+  let total = 0;
+  const re: RegExp = /#EXTINF:([0-9]+(?:\.[0-9]+)?)/g;
+  let m: RegExpExecArray | null = null;
+  while ((m = re.exec(playlistText)) !== null) {
+    const v: number = parseFloat(m[1]);
+    if (!isNaN(v) && v > 0) {
+      total += v;
+    }
+  }
+  return Math.round(total);
+}
+
+function grabVideoKey(url: string): string {
+  try {
+    const path: string = url.split('?')[0].split('#')[0];
+    const parts: string[] = path.split('/').filter((p: string) => p.length > 0);
+    // 路径里有 UUID 的（surrit.com/<uuid>/playlist.m3u8 与 <uuid>/640x360/video.m3u8）
+    // 视为同一个视频的主清单与变体：归成一组，只留最优那条（主清单优先），
+    // 否则两条会各占一个候选、还互相压分。
+    for (const part of parts) {
+      if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(part)) {
+        return part;
+      }
+    }
+    for (let i = parts.length - 1; i >= 0; i--) {
+      if (/^\d{5,}$/.test(parts[i])) {
+        return parts[i];
+      }
+    }
+    const name: string = parts.length > 0 ? parts[parts.length - 1] : '';
+    const m: RegExpExecArray | null = /^(\d{5,})/.exec(name);
+    if (m) {
+      return m[1];
+    }
+  } catch (e) {
+    // 忽略
+  }
+  return url;
+}
+
+/** 视频链接的优劣分：master 清单最优，其次最高清晰度，m3u8 优先于 mp4 */
+function grabVideoScore(link: GrabbedLink): number {
+  let score = 0;
+  const lower: string = link.url.toLowerCase();
+  // 主清单：master.m3u8 之外，master_720p.m3u8、master-720.m3u8 也算（以前只认 'master.m3u8'
+  // 整个子串，带清晰度后缀的主清单拿不到 10 万分，就被 30 秒短片 MP4 挤到后面，★ 主视频标错地方）；
+  // index.m3u8（恰好叫 index 的主清单）也算，但 index-v1-a1.m3u8 是变体清单不算。
+  const isMaster: boolean = /(^|\/)master[^\/]*\.m3u8/i.test(lower) || /(^|\/)master[^\/]*\.mpd/i.test(lower) ||
+    /(^|\/)index\.m3u8/i.test(lower) || /(^|\/)playlist\.m3u8/i.test(lower) ||
+    link.playlistText.includes('#EXT-X-STREAM-INF');
+  if (isMaster) {
+    // master 加分从 10 万降到 5 万：以前 10 万太大，30 秒预览只要地址里带 master
+    // 就能压过 2 小时主视频；时长（秒 x1000）现在才是主因子
+    score += 50000;
+  }
+  const m: RegExpExecArray | null = /(\d{3,4})[pP]/.exec(link.url);
+  if (m) {
+    score += parseInt(m[1], 10);
+  }
+  if (link.isM3u8) {
+    score += 500;
+  }
+  // 时长当主因子：r60 要的是“时间最长的那个”，以前只看 URL 猜，30 秒预览只要
+  // 地址里带 master 或清晰度高就能把主视频挤掉。清单里有 #EXTINF 就按实际秒数 x1000 加分
+  // （2 小时主视频 +7200000，30 秒预览 +30000）。主清单没 #EXTINF，时长算 0，
+  // 但主清单就是主视频，按 1 小时（3600 秒）算兜底，不然会被几分钟的预告片压过。
+  let dur: number = playlistDurationSeconds(link.playlistText);
+  if (isMaster && dur === 0) {
+    dur = 3600;
+  }
+  score += dur * 1000;
+  return score;
+}
+
+/** 清理抓取显示的文件名：去掉 CDN 地址开头的 (m=...)(mh=...) 参数段 */
+function cleanGrabDisplayName(name: string): string {
+  let cleaned: string = name;
+  while (cleaned.startsWith('(')) {
+    const end: number = cleaned.indexOf(')');
+    if (end < 0) {
+      break;
+    }
+    cleaned = cleaned.substring(end + 1);
+  }
+  return cleaned.length > 0 ? cleaned : name;
+}
+
+/** 按扩展名/类型给抓取项定类型文案：格式要写具体（MP4/HLS/WebM…），不能只写“视频”——
+ * r226：用户反馈抓取列表里所有条目标题都一样、根本分不出哪条是 MP4 哪条是 HLS。
+ * 标题是页面标题截出来的，全都相同；只有第二行的类型能区分，所以必须把格式写明。 */
+function typeLabelOf(url: string, contentType: string): string {
+  const lower: string = url.split('?')[0].toLowerCase();
+  if (lower.endsWith('.m3u8')) {
+    return 'HLS 视频';
+  }
+  if (lower.endsWith('.mp4')) {
+    return 'MP4 视频';
+  }
+  if (lower.endsWith('.webm')) {
+    return 'WebM 视频';
+  }
+  if (lower.endsWith('.mov')) {
+    return 'MOV 视频';
+  }
+  if (lower.endsWith('.mkv')) {
+    return 'MKV 视频';
+  }
+  if (lower.endsWith('.avi')) {
+    return 'AVI 视频';
+  }
+  if (lower.endsWith('.m4v')) {
+    return 'M4V 视频';
+  }
+  if (/\.(mp3|m4a|wav|flac|aac)$/.test(lower)) {
+    return '音频';
+  }
+  if (/\.(jpg|jpeg|png|gif|webp|bmp|svg|ico)$/.test(lower)) {
+    return '图片';
+  }
+  const ct: string = contentType.toLowerCase();
+  if (ct.startsWith('video/')) {
+    return '视频';
+  }
+  if (ct.startsWith('audio/')) {
+    return '音频';
+  }
+  if (ct.startsWith('image/')) {
+    return '图片';
+  }
+  return '文件';
+}
+
+@CustomDialog
+struct SearchEngineDialog {
+  controller?: CustomDialogController;
+  current: string = 'Google';
+  onPick: (name: string) => void = () => {};
+  onDismiss: () => void = () => {};
+  @State local: string = 'Google';
+
+  aboutToAppear(): void {
+    this.local = this.current;
+  }
+
+  aboutToDisappear(): void {
+    this.onDismiss();
+  }
+
+  build() {
+    Column({ space: 10 }) {
+      Text('搜索引擎').fontSize(16).fontWeight(FontWeight.Bold).fontColor($r('sys.color.font_primary'))
+      Flex({ wrap: FlexWrap.Wrap }) {
+        ForEach(SEARCH_ENGINES, (engine: SearchEngine) => {
+          Button(engine.name).border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 })
+            .height(34)
+            .fontSize(13)
+            .margin({ right: 8, bottom: 8 })
+            .padding({ left: 14, right: 14 })
+            .borderRadius(17)
+            .backgroundColor(this.local === engine.name ? Theme.glass() : 'rgba(128, 128, 128, 0.18)')
+            .fontColor(this.local === engine.name ? '#007AFF' : $r('sys.color.font_primary'))
+            .onClick(() => {
+              this.local = engine.name;
+              this.onPick(engine.name);
+            })
+            .systemMaterial(Theme.material(this.local === engine.name ? Theme.glass() : '')).backgroundBlurStyle(BlurStyle.Thin)
+        })
+      }
+      Text('切换后立即生效：在输入框里输文字就按这个引擎搜，输网址则直接打开。')
+        .fontSize(11)
+        .fontColor(Theme.muted())
+    }.padding(16).alignItems(HorizontalAlign.Start)
+  }
+}
+
+/** “更多”菜单——真正的系统弹窗（CustomDialogController）。
+ * 沉浸光感配在 Controller 的 systemMaterial 字段上（不是内容 Column 上）；
+ * 内容外层 Column 保持透明，宽/圆角由 Controller 的 width/cornerRadius 控，材质边界和面板严格对齐。
+ * 按钮去掉实心品牌蓝，改用低透明度玻璃色块，透出底层光感。 */
+@CustomDialog
+struct MoreMenuDialog {
+  controller?: CustomDialogController;
+  incognito: boolean = false;
+  tabsCount: number = 0;
+  /** r254：当前页是否已收藏（点开菜单时算一次的快照） */
+  bookmarked: boolean = false;
+  onPrivacy: () => void = () => {};
+  onTabs: () => void = () => {};
+  onHistory: () => void = () => {};
+  onSiteSettings: () => void = () => {};
+  onSavePage: () => void = () => {};
+  onCaptured: () => void = () => {};
+  onFind: () => void = () => {};
+  onSettings: () => void = () => {};
+  onBookmark: () => void = () => {};
+  onCopyLink: () => void = () => {};
+  onRefresh: () => void = () => {};
+  onDismiss: () => void = () => {};
+
+  aboutToDisappear(): void {
+    this.onDismiss();
+  }
+
+
+  /** r254：底部菜单网格的一格：图标 + 文字；选中态（已收藏）为蓝色 */
+  @Builder
+  private gridCell(icon: Resource, label: string, active: boolean, action: () => void) {
+    Column({ space: 6 }) {
+      SymbolGlyph(icon).fontSize(26).fontColor([active ? '#007AFF' : $r('sys.color.font_primary')])
+      Text(label).fontSize(12).fontColor(active ? '#007AFF' : $r('sys.color.font_primary'))
+    }.layoutWeight(1).padding({ top: 10, bottom: 10 })
+    .onClick(() => {
+      this.controller?.close();
+      action();
+    })
+  }
+
+  /**
+   * r256：SVG 图片版菜单格（与 gridCell 同尺寸同取色）。
+   * 实心填充 SVG：刷新（fillColor 换色，取色逻辑与 SymbolGlyph 完全一致；
+   * fillColor 会替换 SVG 内全部填充色，透明底 rect 不受影响）。
+   */
+  @Builder
+  private gridCellImage(icon: Resource, label: string, active: boolean, action: () => void, tint: boolean = true) {
+    Column({ space: 6 }) {
+      if (tint) {
+        Image(icon).width(26).height(26)
+          .fillColor(active ? '#007AFF' : $r('sys.color.font_primary'))
+      } else {
+        Image(icon).width(26).height(26)
+      }
+      Text(label).fontSize(12).fontColor(active ? '#007AFF' : $r('sys.color.font_primary'))
+    }.layoutWeight(1).padding({ top: 10, bottom: 10 })
+    .onClick(() => {
+      this.controller?.close();
+      action();
+    })
+  }
+
+  build() {
+    Column({ space: 8 }) {
+      // r263：底部菜单只剩一行 4 个操作（历史/收藏/复制/刷新）；无图/分享/外置已按用户要求删除。
+      // “桌面”（添加到系统桌面）本 SDK 没有对应能力，按“不留假按钮”的要求不放进菜单。
+      Row({ space: 0 }) {
+        this.gridCell($r('sys.symbol.clock_fill'), '历史', false, this.onHistory)
+        this.gridCell($r('sys.symbol.star_fill'), this.bookmarked ? '已收藏' : '收藏', this.bookmarked, this.onBookmark)
+        this.gridCell($r('sys.symbol.doc_plaintext_fill'), '复制', false, this.onCopyLink)
+        // r256：刷新改官方填充 SVG（fillColor 换色）
+        this.gridCellImage($r('app.media.ic_refresh'), '刷新', false, this.onRefresh)
+      }.width('100%')
+
+      // r265：下方 7 项（隐私/标签/本站设置/已捕获/查找页内/设置/保存网页）改成与上方一致的图标+文字格，
+      // 图标为 Material Design Icons（Templarian/MaterialDesign，Apache 2.0）实心 SVG，fillColor 换色。
+      Row({ space: 0 }) {
+        this.gridCellImage($r('app.media.ic_privacy'), this.incognito ? '隐私●' : '隐私', this.incognito, this.onPrivacy)
+        this.gridCellImage($r('app.media.ic_tabs'), `标签（${this.tabsCount}）`, false, this.onTabs)
+        this.gridCellImage($r('app.media.ic_site_settings'), '本站设置', false, this.onSiteSettings)
+        this.gridCellImage($r('app.media.ic_captured'), '已捕获', false, this.onCaptured)
+      }.width('100%')
+
+      Row({ space: 0 }) {
+        this.gridCellImage($r('app.media.ic_find_in_page'), '查找页内', false, this.onFind)
+        this.gridCellImage($r('app.media.ic_settings'), '设置', false, this.onSettings)
+        this.gridCellImage($r('app.media.ic_save_page'), '保存网页', false, this.onSavePage)
+      }.width('100%')
+    }
+    .padding(16)
+    .width('100%')
+    // 注意：外层 Column 保持透明，不要再写 .systemMaterial 和 .width('72%')
+  }
+}
+
+/**
+ * 抓取结果弹窗。
+ *
+ * 为什么必须是 CustomDialog 而不是 Stack 里的自绘层：官方文档写明沉浸光感的生效范围只有
+ * 「Navigation/NavDestination 标题栏」和「底部 Tabs 栏」，普通内容区拿不到材质；
+ * 而**弹窗类组件**从 API 26 起可以在选项里带 `systemMaterial` —— 所以弹窗要用 CustomDialog 承载。
+ *
+ * 注意（r14 崩溃的教训）：不要把页面的 @Builder 传进弹窗，弹窗里 `this` 会变成弹窗自己；
+ * 这里改成「数据快照 + 回调」：勾选状态由弹窗自己维护，确认时把选中的 URL 数组回传给页面。
+ */
+@CustomDialog
+struct GrabListDialog {
+  controller?: CustomDialogController;
+  // 用 @Prop + @Watch：抓取结果回来时父组件只是替换了 grabItems，弹窗自动跟着刷新，
+  // 不需要“关掉再打开”——之前那样会先弹一个空列表、一秒后又弹一次（真机反馈很难看）。
+  @Prop @Watch('onItemsChanged') items: GrabItem[] = [];
+  @Prop hint: string = '';
+  @Prop loading: boolean = false;
+  /** 确认：回传选中的链接对象（带请求头/清单正文/文件名）。以前只传 URL、页面再按 URL 回查 grabItems，
+   * 后台抓回来一旦换了新签名地址就对不上、查不到报“没有选中任何链接”。直接传对象就不存在回查。 */
+  onDownload: (links: GrabbedLink[]) => void = () => {};
+  /** r181 M-09：预览视频（只对非 HLS 的直链视频显示，Video 组件不支持 m3u8） */
+  onPreview: (link: GrabbedLink) => void = () => {};
+  /** r181 M-09：是否显示预览按钮（跟设置里的 previewVideo 开关） */
+  previewEnabled: boolean = true;
+  /** r192 M-51：导出链接清单（把当前抓取结果的全部链接存成 txt） */
+  onExport: () => void = () => {};
+  onDismiss: () => void = () => {};
+  @State localItems: GrabItem[] = [];
+
+  aboutToAppear(): void {
+    this.localItems = this.items.slice();
+  }
+
+  /** items 变化时触发（@Watch 挂在变量上，回调方法名写在括号里） */
+  onItemsChanged(): void {
+    // 列表数据换了：保留用户已勾选的 URL，其余按新数据重置
+    const keep: string[] = this.localItems.filter((it: GrabItem) => it.selected).map((it: GrabItem) => it.link.url);
+    this.localItems = this.items.map((it: GrabItem) => {
+      const n: GrabItem = new GrabItem(it.link, keep.length === 0 ? it.selected : keep.includes(it.link.url));
+      n.meta = it.meta;
+      return n;
+    });
+  }
+
+  aboutToDisappear(): void {
+    this.onDismiss();
+  }
+
+  /** 显示名：还是哈希名就现场生成一个（防止旧数据/漏判） */
+  private displayName(item: GrabItem): string {
+    const n: string = item.link.fileName;
+    if (isHashLikeName(n) || isGenericMediaName(n)) {
+      return fallbackMediaName(item.link.url, item.link.isM3u8);
+    }
+    return cleanGrabDisplayName(n);
+  }
+
+  /** 主视频判定：排第一的视频，或 DOM 里播放器正在用的那个 <video> 源（非广告）。
+   * r253：以前只认排第一的，HLS 分高时主视频 MP4 拿不到星标，用户以为 MP4 都是广告/预览。 */
+  private isPrimary(item: GrabItem, index: number): boolean {
+    if (index === 0 && isVideoLink(item.link)) {
+      return true;
+    }
+    return item.link.domVideo && !item.link.adLike;
+  }
+
+  private selectedUrls(): string[] {
+    return this.localItems.filter((it: GrabItem) => it.selected).map((it: GrabItem) => it.link.url);
+  }
+
+  private setAll(selected: boolean): void {
+    this.localItems = this.localItems.map((it: GrabItem) => {
+      const n: GrabItem = new GrabItem(it.link, selected);
+      n.meta = it.meta;
+      return n;
+    });
+  }
+
+  private toggle(index: number, selected: boolean): void {
+    const it: GrabItem | undefined = this.localItems[index];
+    if (!it) {
+      return;
+    }
+    const n: GrabItem = new GrabItem(it.link, selected);
+    n.meta = it.meta;
+    this.localItems.splice(index, 1, n);
+  }
+
+  build() {
+    Column() {
+      Row({ space: 8 }) {
+        Text('抓取结果').fontSize(18).fontWeight(FontWeight.Bold).fontColor($r('sys.color.font_primary'))
+        Blank()
+        Button('全选').border({ width: 1, color: Theme.controlBorder() }).systemMaterial(Theme.material()).padding({ left: 18, right: 18 }).height(32).fontSize(13)
+          .backgroundColor('rgba(128, 128, 128, 0.18)').fontColor($r('sys.color.font_primary')).borderRadius(20)
+          .onClick(() => {
+            this.setAll(true);
+          })
+        Button('全不选').border({ width: 1, color: Theme.controlBorder() }).systemMaterial(Theme.material()).padding({ left: 18, right: 18 }).height(32).fontSize(13)
+          .backgroundColor('rgba(128, 128, 128, 0.18)').fontColor($r('sys.color.font_primary')).borderRadius(20)
+          .onClick(() => {
+            this.setAll(false);
+          })
+        Text(`已选 ${this.selectedUrls().length} 个`).fontColor($r('sys.color.font_primary'))
+      }.padding({ left: 16, right: 16, top: 12, bottom: 12 })
+
+      if (this.loading || this.hint.length > 0) {
+        Row({ space: 8 }) {
+          if (this.loading) {
+            LoadingProgress().width(18).height(18)
+          }
+          Text(this.hint.length > 0 ? this.hint : '正在抓取…')
+            .fontSize(12)
+            .fontColor($r('sys.color.font_primary'))
+            .opacity(0.7)
+            .layoutWeight(1)
+            .maxLines(3)
+        }.width('100%').padding({ left: 16, right: 16, bottom: 8 })
+      }
+
+      List({ space: 4 }) {
+        ForEach(this.localItems, (item: GrabItem, index: number) => {
+          ListItem() {
+            Row() {
+              Checkbox({ group: 'grab' })
+                .select(item.selected)
+                .onChange((value: boolean) => {
+                  this.toggle(index, value);
+                })
+              Column() {
+                Text(this.displayName(item))
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .fontColor($r('sys.color.font_primary'))
+                Text(item.metaLabel(this.isPrimary(item, index)))
+                  .fontSize(12)
+                  .fontColor($r('sys.color.font_primary'))
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+              }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+              // r181 M-09：预览按钮（只给非 HLS 的视频，Video 组件不支持 m3u8）；
+              // r253：主视频那行不显示（星标已经说明它是主视频，“预览”按钮会让人以为它是预览片），广告/预览照旧
+              if (this.previewEnabled && isVideoLink(item.link) && !item.link.isM3u8 && !this.isPrimary(item, index)) {
+                Button('预览').border({ width: 1, color: Theme.controlBorder() }).systemMaterial(Theme.material()).padding({ left: 12, right: 12 }).height(32).fontSize(13)
+                  .backgroundColor('rgba(128, 128, 128, 0.18)').fontColor($r('sys.color.font_primary')).borderRadius(16)
+                  .onClick(() => {
+                    this.controller?.close();
+                    this.onPreview(item.link);
+                  })
+              }
+            }.padding(8)
+          }
+        })
+      }.layoutWeight(1).padding({ left: 16, right: 16 })
+      Row({ space: 8 }) {
+        Button(`下载选中（${this.selectedUrls().length}）`).border({ width: 1, color: Theme.controlBorder() }).systemMaterial(Theme.material()).padding({ left: 18, right: 18 }).height(40).fontSize(15)
+          .backgroundColor('rgba(128, 128, 128, 0.18)').fontColor($r('sys.color.font_primary')).borderRadius(20)
+          .onClick(() => {
+            this.onDownload(this.localItems.filter((it: GrabItem) => it.selected).map((it: GrabItem) => it.link));
+          })
+        Button('全部加入').border({ width: 1, color: Theme.controlBorder() }).systemMaterial(Theme.material()).padding({ left: 18, right: 18 }).height(40).fontSize(15)
+          .backgroundColor('rgba(128, 128, 128, 0.18)').fontColor($r('sys.color.font_primary')).borderRadius(20)
+          .onClick(() => {
+            this.onDownload(this.localItems.map((it: GrabItem) => it.link));
+          })
+        // r192 M-51：导出链接清单（全部链接存成 txt，不关弹窗）
+        Button('导出').border({ width: 1, color: Theme.controlBorder() }).systemMaterial(Theme.material()).padding({ left: 18, right: 18 }).height(40).fontSize(15)
+          .backgroundColor('rgba(128, 128, 128, 0.18)').fontColor($r('sys.color.font_primary')).borderRadius(20)
+          .onClick(() => {
+            this.onExport();
+          })
+      }.padding({ left: 16, right: 16, top: 12, bottom: 12 })
+    }
+    .width('100%')
+    .height(520)
+  }
+}
+
+/** 保存密码弹窗（独立结构 + 回调，r49）：旧的 @BuilderParam 写法里内容读到的 this 是弹窗自己，
+ * 不是浏览器页，保存按了没反应。host/username 走 props，保存走 onSave 回调。 */
+@CustomDialog
+struct SavePasswordDialog {
+  controller?: CustomDialogController;
+  host: string = '';
+  username: string = '';
+  onSave: () => void = () => {};
+  onCancel: () => void = () => {};
+  onDismiss: () => void = () => {};
+
+  aboutToDisappear(): void {
+    this.onDismiss();
+  }
+
+  build() {
+    Column() {
+      Text(`保存 ${this.host} 的密码？`).fontSize(16).fontWeight(FontWeight.Bold).fontColor($r('sys.color.font_primary'))
+      Text(`账号：${this.username}`).fontSize(14).fontColor($r('sys.color.font_primary'))
+      Row({ space: 8 }) {
+        Button('保存').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40).fontSize(15)
+          .backgroundColor('rgba(128, 128, 128, 0.18)').fontColor($r('sys.color.font_primary')).borderRadius(20)
+          .onClick(() => {
+            this.onSave();
+          }).systemMaterial(Theme.material())
+        // r290：「取消」按钮已按用户要求删除；取消走点弹窗外/侧滑（宿主 autoCancel: true，
+        // 关闭后 aboutToDisappear 照常走 onDismiss；原 onCancel 仅关弹窗、无其他副作用）
+      }.padding({ top: 12 })
+    }
+    .width('80%')
+    .padding(16)
+  }
+}
+
+/** 标签页管理弹窗（独立结构 + 回调，r49）：旧的 @BuilderParam 写法里 this.tabs 是 undefined，
+ * 一渲染读 .length 就闪退（23:20 崩溃日志 BrowserLite.ets:895）。标签列表走 @Prop + @Watch，
+ * 页里关/移标签后要重赋 this.tabs（slice 一份新的）才触发 @Watch；切换/新建走回调，关弹窗由页里做。 */
+@CustomDialog
+struct TabsManagerDialog {
+  controller?: CustomDialogController;
+  @Prop @Watch('onTabsChanged') tabs: TabInfo[] = [];
+  @Prop @Watch('onTabsChanged') currentTabId: number = 0;
+  onSwitch: (tabId: number) => void = () => {};
+  onCloseTab: (index: number) => void = () => {};
+  // r178 M-01：标签拖拽排序后，把新顺序回传给页面（页面写回 this.tabs 并保存）
+  onReorder: (tabs: TabInfo[]) => void = () => {};
+  onNew: () => void = () => {};
+  onCopyAll: () => void = () => {};
+  onClose: () => void = () => {};
+  onDismiss: () => void = () => {};
+  @State localTabs: TabInfo[] = [];
+  @State localCurrentTabId: number = 0;
+
+  aboutToAppear(): void {
+    this.localTabs = this.tabs.slice();
+    this.localCurrentTabId = this.currentTabId;
+  }
+
+  onTabsChanged(): void {
+    this.localTabs = this.tabs.slice();
+    this.localCurrentTabId = this.currentTabId;
+  }
+
+  // r178 M-05：当前标签在列表里的序号（0 起，找不到时按 0 算）
+  private currentTabIndex(): number {
+    const idx: number = this.localTabs.findIndex((t: TabInfo) => t.id === this.localCurrentTabId);
+    return idx < 0 ? 0 : idx;
+  }
+
+  aboutToDisappear(): void {
+    this.onDismiss();
+  }
+
+  build() {
+    Column() {
+      Row() {
+        // r178 M-05：标题栏显示“当前序号/总数”，如“标签页（2/5）”
+        Text(`标签页（${this.localTabs.length > 0 ? this.currentTabIndex() + 1 : 0}/${this.localTabs.length}）`).fontSize(18).fontWeight(FontWeight.Bold).fontColor($r('sys.color.font_primary'))
+        // r290：「关闭」按钮已按用户要求删除（与「取消」同属关闭类；宿主 onClose 仅关弹窗），
+        // 关弹窗走点外侧/侧滑（宿主 autoCancel: true）
+      }.padding({ left: 16, right: 16, top: 12, bottom: 12 })
+      List({ space: 4 }) {
+        ForEach(this.localTabs, (tab: TabInfo, index: number) => {
+          // r178 M-01：长按拖动这一行可重排标签顺序
+          ListItem() {
+            Row({ space: 8 }) {
+              // r178 M-05：每行前面显示序号（1 起）
+              Text(`${index + 1}`)
+                .fontSize(13)
+                .fontColor($r('sys.color.font_primary'))
+                .opacity(0.55)
+                .width(22)
+                .textAlign(TextAlign.Center)
+              Text(tab.id === this.localCurrentTabId ? '● ' : '○ ')
+                .fontSize(14)
+                .fontColor($r('sys.color.font_primary'))
+              // 点标题/网址文字就切换到这个标签（r51：r50 把 onClick 挂在整列上，
+              // 容器级点按手势抢了旁边 × 的点击，× 按了没反应；改成挂在两行文字上，× 是平级按钮不再被抢）
+              Column() {
+                Text(tab.title.length > 0 ? tab.title : tab.url)
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .fontSize(14)
+                  .fontColor($r('sys.color.font_primary'))
+                  .onClick(() => {
+                    this.onSwitch(tab.id);
+                  })
+                Text(tab.url)
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .fontSize(12)
+                  .fontColor($r('sys.color.font_primary'))
+                  .onClick(() => {
+                    this.onSwitch(tab.id);
+                  })
+              }.layoutWeight(1)
+              Button('×').border({ width: 1, color: Theme.controlBorder() }).width(32).height(32).fontSize(16).padding(0).margin({ left: 4 })
+                .backgroundColor('rgba(128, 128, 128, 0.18)').fontColor($r('sys.color.font_primary')).borderRadius(16).onClick(() => {
+                  this.onCloseTab(index);
+                }).systemMaterial(Theme.material())
+            }.padding(8)
+          }.draggable(true)
+        })
+      }
+      .layoutWeight(1).padding({ left: 16, right: 16 })
+      // r178 M-01：拖拽排序——拖动时实时换位（返回 true 才允许落下），松手后把新顺序回传给页面保存
+      .onItemMove((from: number, to: number) => {
+        if (from < 0 || to < 0 || from >= this.localTabs.length || to >= this.localTabs.length || from === to) {
+          return false;
+        }
+        const moved: TabInfo = this.localTabs[from];
+        this.localTabs.splice(from, 1);
+        this.localTabs.splice(to, 0, moved);
+        this.localTabs = this.localTabs.slice();
+        return true;
+      })
+      .onItemDrop((event: ItemDragInfo, itemIndex: number, insertIndex: number, isSuccess: boolean) => {
+        if (isSuccess) {
+          this.onReorder(this.localTabs.slice());
+        }
+      })
+      Row({ space: 8 }) {
+        Button('新标签').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40).fontSize(15)
+          .backgroundColor('rgba(128, 128, 128, 0.18)').fontColor($r('sys.color.font_primary')).borderRadius(20)
+          .onClick(() => {
+            this.onNew();
+          }).systemMaterial(Theme.material())
+        Button('复制全部标签链接').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40).fontSize(15)
+          .backgroundColor('rgba(128, 128, 128, 0.18)').fontColor($r('sys.color.font_primary')).borderRadius(20)
+          .onClick(() => {
+            this.onCopyAll();
+          }).systemMaterial(Theme.material())
+      }.padding({ left: 16, right: 16, top: 12, bottom: 12 })
+    }
+    .width('92%')
+    .height('72%')
+  }
+}
+
+/** 域名→App 映射提示（独立结构 + 回调，r49）：同上，@BuilderParam 里 this 指错对象。 */
+@CustomDialog
+struct UrlMappingDialog {
+  controller?: CustomDialogController;
+  packages: string = '';
+  url: string = '';
+  onOpenInApp: () => void = () => {};
+  onCancel: () => void = () => {};
+  onDismiss: () => void = () => {};
+
+  aboutToDisappear(): void {
+    this.onDismiss();
+  }
+
+  build() {
+    Column() {
+      Text('用其他应用打开？').fontSize(18).fontWeight(FontWeight.Bold).fontColor($r('sys.color.font_primary'))
+      Text(`该域名已映射到应用（${this.packages}），是否用对应应用打开？`)
+        .fontSize(14).fontColor($r('sys.color.font_primary'))
+      Text(this.url).fontSize(12).fontColor($r('sys.color.font_primary')).maxLines(1)
+      // r308：原写法两个按钮按文字固有宽度排（7 字 + 8 字 ×15fp + 各 36vp 内边距 ≈ 305vp），
+      // 超过弹窗内宽（85% 屏宽 − 32vp 内边距 ≈ 279vp），右按钮被挤出弹窗右缘、文字截断。
+      // 改 Row 满宽 + 两按钮 layoutWeight(1) 等分、内边距收窄，文字 maxLines(1) 居中兜底省略。
+      Row({ space: 8 }) {
+        Button('用其他应用打开').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 6, right: 6 }).height(40).fontSize(15)
+          .layoutWeight(1).labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+          .backgroundColor('rgba(128, 128, 128, 0.18)').fontColor($r('sys.color.font_primary')).borderRadius(20)
+          .onClick(() => {
+            this.onOpenInApp();
+          }).systemMaterial(Theme.material())
+        Button('继续在浏览器打开').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 6, right: 6 }).height(40).fontSize(15)
+          .layoutWeight(1).labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+          .backgroundColor('rgba(128, 128, 128, 0.18)').fontColor($r('sys.color.font_primary')).borderRadius(20)
+          .onClick(() => {
+            this.onCancel();
+          }).systemMaterial(Theme.material())
+      }.width('100%')
+    }
+    .padding(16)
+    .width('92%')
+  }
+}
+
+/** 本站设置弹窗（独立结构 + 回调，r49）：旧的 @BuilderParam 写法里 this.siteAdblock 这些在弹窗上不存在，
+ * 开关按了没反应（图一）。6 项开关走 props 进、本地 @State 改，保存时一次性 onSave 回传；
+ * 取消按钮已删（r49），关弹窗走统一的侧滑返回 / 点遮罩，不保存就丢弃。 */
+@CustomDialog
+struct SiteSettingsDialog {
+  controller?: CustomDialogController;
+  host: string = '';
+  adblock: boolean | null = null;
+  desktop: boolean | null = null;
+  javascript: boolean | null = null;
+  popupBlock: boolean | null = null;
+  capture: boolean | null = null;
+  blockWebsite: boolean | null = null;
+  // r183 M-25：新增的按站点 9 项里可接线的 7 项（ignoreSslErrors 平台不支持、thirdPartyCookies 无 Web API，不暴露）
+  forceZoom: boolean | null = null;
+  forceTextSelection: boolean | null = null;
+  forceContextMenu: boolean | null = null;
+  saveData: boolean | null = null;
+  doNotTrack: boolean | null = null;
+  removeIdentifyingHeaders: boolean | null = null;
+  userAgent: string = '';
+  onSave: (adblock: boolean | null, desktop: boolean | null, javascript: boolean | null, popupBlock: boolean | null, capture: boolean | null, blockWebsite: boolean | null, forceZoom: boolean | null, forceTextSelection: boolean | null, forceContextMenu: boolean | null, saveData: boolean | null, doNotTrack: boolean | null, removeIdentifyingHeaders: boolean | null, userAgent: string) => void = () => {};
+  onDismiss: () => void = () => {};
+  @State localAdblock: boolean | null = null;
+  @State localDesktop: boolean | null = null;
+  @State localJavascript: boolean | null = null;
+  @State localPopupBlock: boolean | null = null;
+  @State localCapture: boolean | null = null;
+  @State localBlockWebsite: boolean | null = null;
+  @State localForceZoom: boolean | null = null;
+  @State localForceTextSelection: boolean | null = null;
+  @State localForceContextMenu: boolean | null = null;
+  @State localSaveData: boolean | null = null;
+  @State localDoNotTrack: boolean | null = null;
+  @State localRemoveIdentifyingHeaders: boolean | null = null;
+  @State localUserAgent: string = '';
+
+  aboutToAppear(): void {
+    this.localAdblock = this.adblock;
+    this.localDesktop = this.desktop;
+    this.localJavascript = this.javascript;
+    this.localPopupBlock = this.popupBlock;
+    this.localCapture = this.capture;
+    this.localBlockWebsite = this.blockWebsite;
+    this.localForceZoom = this.forceZoom;
+    this.localForceTextSelection = this.forceTextSelection;
+    this.localForceContextMenu = this.forceContextMenu;
+    this.localSaveData = this.saveData;
+    this.localDoNotTrack = this.doNotTrack;
+    this.localRemoveIdentifyingHeaders = this.removeIdentifyingHeaders;
+    this.localUserAgent = this.userAgent;
+  }
+
+  aboutToDisappear(): void {
+    this.onDismiss();
+  }
+
+  /** r183 M-25：三态行（跟随全局 / 开 / 关），点按钮循环切换 */
+  @Builder triRow(label: string, value: boolean | null, onChange: (v: boolean | null) => void) {
+    Row() {
+      Text(label)
+        .fontSize(15)
+        .fontColor($r('sys.color.font_primary'))
+        .layoutWeight(1)
+      Button(value === null ? '跟随全局' : value ? '开' : '关').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 })
+        .height(40)
+        .fontSize(14)
+        .constraintSize({ minWidth: 96 })
+        .backgroundColor('rgba(128, 128, 128, 0.18)')
+        .fontColor($r('sys.color.font_primary'))
+        .borderRadius(20)
+        .onClick(() => {
+          onChange(value === null ? true : value === true ? false : null);
+        })
+        .systemMaterial(Theme.material())
+    }
+    .width('100%')
+    .height(46)
+    .justifyContent(FlexAlign.SpaceBetween)
+    .alignItems(VerticalAlign.Center)
+  }
+
+  build() {
+    Column() {
+      Text(`本站设置：${this.host}`)
+        .fontSize(17)
+        .fontWeight(FontWeight.Bold)
+        .fontColor($r('sys.color.font_primary'))
+        .width('100%')
+      Text('点右侧按钮在 跟随全局 / 开 / 关 之间切换')
+        .fontSize(12)
+        .fontColor($r('sys.color.font_primary'))
+        .width('100%')
+        .margin({ top: 6, bottom: 12 })
+      Row() {
+        Text('广告拦截')
+          .fontSize(15)
+          .fontColor($r('sys.color.font_primary'))
+          .layoutWeight(1)
+        Button(this.localAdblock === null ? '跟随全局' : this.localAdblock ? '开' : '关').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 })
+          .height(40)
+          .fontSize(14)
+          .constraintSize({ minWidth: 96 })
+          .backgroundColor('rgba(128, 128, 128, 0.18)')
+          .fontColor($r('sys.color.font_primary'))
+          .borderRadius(20)
+          .onClick(() => {
+            this.localAdblock = this.localAdblock === null ? true : this.localAdblock === true ? false : null;
+          })
+          .systemMaterial(Theme.material())
+      }
+      .width('100%')
+      .height(46)
+      .justifyContent(FlexAlign.SpaceBetween)
+      .alignItems(VerticalAlign.Center)
+      Row() {
+        Text('桌面模式')
+          .fontSize(15)
+          .fontColor($r('sys.color.font_primary'))
+          .layoutWeight(1)
+        Button(this.localDesktop === null ? '跟随全局' : this.localDesktop ? '开' : '关').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 })
+          .height(40)
+          .fontSize(14)
+          .constraintSize({ minWidth: 96 })
+          .backgroundColor('rgba(128, 128, 128, 0.18)')
+          .fontColor($r('sys.color.font_primary'))
+          .borderRadius(20)
+          .onClick(() => {
+            this.localDesktop = this.localDesktop === null ? true : this.localDesktop === true ? false : null;
+          })
+          .systemMaterial(Theme.material())
+      }
+      .width('100%')
+      .height(46)
+      .justifyContent(FlexAlign.SpaceBetween)
+      .alignItems(VerticalAlign.Center)
+      Row() {
+        Text('JavaScript')
+          .fontSize(15)
+          .fontColor($r('sys.color.font_primary'))
+          .layoutWeight(1)
+        Button(this.localJavascript === null ? '跟随全局' : this.localJavascript ? '开' : '关').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 })
+          .height(40)
+          .fontSize(14)
+          .constraintSize({ minWidth: 96 })
+          .backgroundColor('rgba(128, 128, 128, 0.18)')
+          .fontColor($r('sys.color.font_primary'))
+          .borderRadius(20)
+          .onClick(() => {
+            this.localJavascript = this.localJavascript === null ? true : this.localJavascript === true ? false : null;
+          })
+          .systemMaterial(Theme.material())
+      }
+      .width('100%')
+      .height(46)
+      .justifyContent(FlexAlign.SpaceBetween)
+      .alignItems(VerticalAlign.Center)
+      Row() {
+        Text('弹窗拦截')
+          .fontSize(15)
+          .fontColor($r('sys.color.font_primary'))
+          .layoutWeight(1)
+        Button(this.localPopupBlock === null ? '跟随全局' : this.localPopupBlock ? '开' : '关').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 })
+          .height(40)
+          .fontSize(14)
+          .constraintSize({ minWidth: 96 })
+          .backgroundColor('rgba(128, 128, 128, 0.18)')
+          .fontColor($r('sys.color.font_primary'))
+          .borderRadius(20)
+          .onClick(() => {
+            this.localPopupBlock = this.localPopupBlock === null ? true : this.localPopupBlock === true ? false : null;
+          })
+          .systemMaterial(Theme.material())
+      }
+      .width('100%')
+      .height(46)
+      .justifyContent(FlexAlign.SpaceBetween)
+      .alignItems(VerticalAlign.Center)
+      Row() {
+        Text('捕获音视频')
+          .fontSize(15)
+          .fontColor($r('sys.color.font_primary'))
+          .layoutWeight(1)
+        Button(this.localCapture === null ? '跟随全局' : this.localCapture ? '开' : '关').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 })
+          .height(40)
+          .fontSize(14)
+          .constraintSize({ minWidth: 96 })
+          .backgroundColor('rgba(128, 128, 128, 0.18)')
+          .fontColor($r('sys.color.font_primary'))
+          .borderRadius(20)
+          .onClick(() => {
+            this.localCapture = this.localCapture === null ? true : this.localCapture === true ? false : null;
+          })
+          .systemMaterial(Theme.material())
+      }
+      .width('100%')
+      .height(46)
+      .justifyContent(FlexAlign.SpaceBetween)
+      .alignItems(VerticalAlign.Center)
+      Row() {
+        Text('屏蔽整个网站')
+          .fontSize(15)
+          .fontColor($r('sys.color.font_primary'))
+          .layoutWeight(1)
+        Button(this.localBlockWebsite === null ? '跟随全局' : this.localBlockWebsite ? '开' : '关').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 })
+          .height(40)
+          .fontSize(14)
+          .constraintSize({ minWidth: 96 })
+          .backgroundColor('rgba(128, 128, 128, 0.18)')
+          .fontColor($r('sys.color.font_primary'))
+          .borderRadius(20)
+          .onClick(() => {
+            this.localBlockWebsite = this.localBlockWebsite === null ? true : this.localBlockWebsite === true ? false : null;
+          })
+          .systemMaterial(Theme.material())
+      }
+      .width('100%')
+      .height(46)
+      .justifyContent(FlexAlign.SpaceBetween)
+      .alignItems(VerticalAlign.Center)
+      // r183 M-25：新增的按站点项（ignoreSslErrors 平台不支持、thirdPartyCookies 无 Web API，不暴露）
+      this.triRow('强制允许缩放', this.localForceZoom, (v: boolean | null) => {
+        this.localForceZoom = v;
+      })
+      this.triRow('强制允许文本选择', this.localForceTextSelection, (v: boolean | null) => {
+        this.localForceTextSelection = v;
+      })
+      this.triRow('强制允许右键菜单', this.localForceContextMenu, (v: boolean | null) => {
+        this.localForceContextMenu = v;
+      })
+      this.triRow('省流量（本站不加载图片）', this.localSaveData, (v: boolean | null) => {
+        this.localSaveData = v;
+      })
+      this.triRow('发送 Do Not Track', this.localDoNotTrack, (v: boolean | null) => {
+        this.localDoNotTrack = v;
+      })
+      this.triRow('移除识别头（Referer/Cookie）', this.localRemoveIdentifyingHeaders, (v: boolean | null) => {
+        this.localRemoveIdentifyingHeaders = v;
+      })
+      Row() {
+        Text('自定义 UA')
+          .fontSize(15)
+          .fontColor($r('sys.color.font_primary'))
+          .layoutWeight(1)
+        TextInput({ text: this.localUserAgent, placeholder: '留空 = 跟随全局' })
+          .height(40)
+          .fontSize(13)
+          .layoutWeight(2)
+          .borderRadius(20)
+          .onChange((v: string) => {
+            this.localUserAgent = v;
+          })
+      }
+      .width('100%')
+      .height(46)
+      .justifyContent(FlexAlign.SpaceBetween)
+      .alignItems(VerticalAlign.Center)
+      Row() {
+        Button('保存').border({ width: 1, color: Theme.controlBorder() }).systemMaterial(Theme.material()).padding({ left: 18, right: 18 })
+          .width('100%')
+          .height(40)
+          .fontSize(15)
+          .backgroundColor('rgba(128, 128, 128, 0.18)')
+          .fontColor($r('sys.color.font_primary'))
+          .borderRadius(20)
+          .onClick(() => {
+            this.onSave(this.localAdblock, this.localDesktop, this.localJavascript, this.localPopupBlock, this.localCapture, this.localBlockWebsite, this.localForceZoom, this.localForceTextSelection, this.localForceContextMenu, this.localSaveData, this.localDoNotTrack, this.localRemoveIdentifyingHeaders, this.localUserAgent);
+          }).systemMaterial(Theme.material())
+      }
+      .width('100%')
+      .margin({ top: 14 })
+    }
+    .padding({ left: 20, right: 20, top: 18, bottom: 18 })
+    .width('88%')
+    .alignItems(HorizontalAlign.Start)
+  }
+}
+
+/**
+ * r288 A6：浏览器页是 HdsNavigation 的目标页（自带完整浏览器 chrome，宿主隐藏原生
+ * 标题栏，页面内部一切保持原样），不再是 @Entry 路由页。导航衔接三件事：
+ * ① 进页参数（url/incognito/bookmarklet）由宿主包装组件经下面三个 @Prop 传入
+ *    （原 router.getParams，aboutToAppear 里经 routeParams() 还原成同样的记录读）；
+ * ② 返回键：宿主目标页的 onBackPressed 经 backHandlerSink 桥接到本组件的
+ *    onBackPress()（原 @Entry 页面回调，逻辑一字未动）；
+ * ③ 回到本页时的刷新（原 onPageShow）：宿主在目标页 onShown 时递增 shownTick，
+ *    本组件 @Watch 到变化后调 onPageShow()，时机与旧版一致（首次打开也触发一次）。
+ */
+@Component
+export struct BrowserLite {
+  /** 宿主传入：初始地址（从书签/历史/Drive/首页带过来） */
+  @Prop navUrl: string = '';
+  /** 宿主传入：一次性无痕（'1' = 开） */
+  @Prop navIncognito: string = '';
+  /** 宿主传入：书签小脚本（从书签页点 bookmarklet 进来时有值） */
+  @Prop navBookmarklet: string = '';
+  /** 宿主在目标页每次 onShown 时递增；@Watch 触发后走原 onPageShow 的回页刷新 */
+  @Prop @Watch('onDestShown') shownTick: number = 0;
+  /** 宿主包装组件给的回注口：aboutToAppear 里把本组件的 onBackPress 闭包交回去 */
+  backHandlerSink: (handler: () => boolean) => void = () => {};
+  @State tabs: TabInfo[] = [new TabInfo(1, 'about:blank')];
+  /** r220：标签只在首次挂载算一次。aboutToAppear 每次回到本页都会跑，之前每次都重算标签，
+   * 会把正在看的标签用偏好里可能滞后的旧数据覆盖掉。 */
+  private hasRestoredTabs: boolean = false;
+  @State currentTabId: number = 1;
+  @State addressText: string = 'about:blank';
+  /** 当前搜索引擎（顶部按钮显示它的图标，点开可切换） */
+  @State searchEngineName: string = 'Google';
+  /** 当前引擎的本地图标（切换引擎时同步换掉，不用退出重进） */
+  @State engineIcon: Resource = $r('app.media.engine_google');
+  /** 当前页地址（独立 @State 字符串）：Web 的 src 直接读它，绝不读可能 undefined 的 getter */
+  @State currentUrl: string = 'about:blank';
+  // 应用主动 loadUrl 的时间（onLoadIntercept 保险用，见 loadUrlApp）
+  private appNavAt: number = 0;
+  // 正在回退导航（onBackPress 用返回栈回上一页时置 true，syncCurrentUrl 见到就不压栈）
+  private isGoingBack: boolean = false;
+  // 最近点的链接（JS click 监听上报）：onLoadIntercept 拿导航目标和它对一下，
+  // 对上就是用户点的链接，放行；对不上才是广告跳转
+  private lastLinkClickHref: string = '';
+  private lastLinkClickAt: number = 0;
+  @State canGoBack: boolean = false;
+  @State canGoForward: boolean = false;
+  /** Web 懒加载开关：诊断证明 Web 在首帧创建会闪退，延后 300ms 再挂载 */
+  @State webReady: boolean = false;
+  /** r192 M-70：当前生效的文字大小（@State 绑定 .textZoomRatio()，设置页改完回来 onPageShow 同步，Web 自动重应用） */
+  @State appliedTextSize: number = 100;
+  /** 抓取结果（可勾选） */
+  @State grabItems: GrabItem[] = [];
+  @State showGrabDialog: boolean = false;
+  /** 正在抓取（窗口先开、内容后台填） */
+  @State grabLoading: boolean = false;
+  /** 抓取窗口里的提示行（抓取中/没抓到/失败原因） */
+  @State grabHint: string = '';
+  /** 隐私模式（Web 的 incognitoMode，不保存历史/Cookie） */
+  @State incognito: boolean = false;
+  /** r371：上次已应用的“无痕模式默认开启”设置值。浏览器组件常驻不销毁，
+   * aboutToAppear 只在首次挂载读一次默认值——设置页改完回来靠 onPageShow
+   * 比对这个字段，变过才同步，避免每次回页都重挂 Web */
+  private lastIncognitoDefault: boolean = false;
+  /** r371：本会话由带参 incognito=1 一次性强制无痕：默认开关的回页同步
+   * 只许把它打开、不许关掉（一次性语义优先于默认值） */
+  private incognitoParamForced: boolean = false;
+  /** r372：上次已应用的“默认桌面模式”设置值（与 lastIncognitoDefault 同款：
+   * 本组件常驻，默认值只在首次挂载读一次，onPageShow 靠比对它同步新值） */
+  private lastDesktopModeDefault: boolean = false;
+  /** r373：地址栏下置的当前生效布局（true = 地址栏停靠底部工具栏上方，
+   * 顶部只剩状态栏占位行；false = 现行顶部地址栏，布局逐像素不变）。
+   * 设置值 bottomAddressBar 此前只落盘无人读，本版接上消费端。 */
+  @State addressBarAtBottom: boolean = false;
+  /** r373：上次已应用的“地址栏放底部”设置值（同 lastIncognitoDefault 款：
+   * onPageShow 比对它做回页同步，改完设置不用重启应用） */
+  private lastBottomAddressBar: boolean = false;
+  /** r254：无图模式（底部菜单开关，会话内有效；关掉当前站的图片加载） */
+  @State noImageMode: boolean = false;
+  /** r254：网页加载进度（0–100，WebView onProgressChange 驱动；0 或 100 时进度条隐藏） */
+  @State pageProgress: number = 0;
+  /** 桌面模式（桌面版 UA + 桌面版页面） */
+  @State desktopMode: boolean = false;
+  /** 阅读模式（正文提取后的干净阅读页） */
+  @State readingMode: boolean = false;
+  @State readingContent: string = '';
+  /** 保存密码提示 */
+  @State showPasswordPrompt: boolean = false;
+  /** 标签页管理弹窗 */
+  @State showTabsDialog: boolean = false;
+  /** r178 M-04：关闭标签撤销条（5 秒内可撤销） */
+  @State showUndoBar: boolean = false;
+  @State undoBarText: string = '';
+  /** r179 M-14：页内查找——查找条显隐、关键词、结果文案（如“3/12”） */
+  @State showFindBar: boolean = false;
+  @State findQuery: string = '';
+  @State findResult: string = '';
+  /** r181 M-09：页内视频预览——预览层显隐、预览的视频地址 */
+  @State showVideoPreview: boolean = false;
+  @State previewVideoUrl: string = '';
+  /** r181 M-09：视频预览控制器（关闭时停播） */
+  private previewVideoController: VideoController = new VideoController();
+  private lastClosedTab: TabInfo | null = null;
+  private lastClosedTabIndex: number = -1;
+  private lastClosedWasCurrent: boolean = false;
+  private undoTimerId: number = 0;
+  /** r178 M-03：边缘滑动切标签——Web 宽度（右边缘判定用）、触摸起点、是否已触发 */
+  private webWidthVp: number = 0;
+  private edgeTouchStartX: number = -1;
+  private edgeTouchStartY: number = -1;
+  private edgeSwipeDone: boolean = false;
+  private edgeSwipeHandled: boolean = false;
+  @State showMoreMenu: boolean = false;
+  /** 主题刷新触发器：光感切主题时自增，build 读到它就重画（根背景色里引用） */
+  @State themeTick: number = 0;
+  private themeListener: () => void = () => {
+    this.themeTick++;
+  };
+  /** 当前网页是否深色（= 网页深色模式开关）：底栏图标与状态栏时间都盖在网页上，按网页深浅反色，不按系统主题 */
+  @State isPageDark: boolean = SettingsStore.getInstance().webDarkMode;
+  /** 顶部状态栏实底色：默认主题底色（实色、不透明）；detectPageTheme 上报网页顶栏实测色后跟它走，顶部不再透出网页图。 */
+  @State topShieldColor: string = Theme.background();
+  /** 标题栏随滚动隐藏：下滑藏、上滑现（与底部栏同一套逻辑） */
+  @State titleBarHiddenByScroll: boolean = false;
+  /** 顶部条的“滚动联动”进度：0 = 在页顶（更透），1 = 已下滑一段（实色）。对应沉浸光感最佳实践里标题栏的渐变模糊思路 */
+  @State topBarScroll: number = 0;
+  /** 本站设置弹窗 */
+  @State showSiteSettings: boolean = false;
+  @State siteAdblock: boolean | null = null;
+  @State siteDesktop: boolean | null = null;
+  @State siteJavascript: boolean | null = null;
+  @State sitePopupBlock: boolean | null = null;
+  @State siteCapture: boolean | null = null;
+  @State siteBlockWebsite: boolean | null = null;
+  // r183 M-25：按站点新增项
+  @State siteForceZoom: boolean | null = null;
+  @State siteForceTextSelection: boolean | null = null;
+  @State siteForceContextMenu: boolean | null = null;
+  @State siteSaveData: boolean | null = null;
+  @State siteDoNotTrack: boolean | null = null;
+  @State siteRemoveIdentifyingHeaders: boolean | null = null;
+  @State siteUserAgent: string = '';
+  /** 快捷方式条 */
+  @State shortcuts: ShortcutItem[] = [];
+  /** 域名→App 映射提示 */
+  @State showUrlMappingPrompt: boolean = false;
+  @State pendingMappingUrl: string = '';
+  @State pendingMappingPackages: string = '';
+  /** 搜索建议 */
+  @State suggestions: string[] = [];
+  @State showSuggestions: boolean = false;
+
+  private webController: webview.WebviewController = new webview.WebviewController();
+  /** r236：隐藏的取流 WebView 控制器——只给 NavWebFetcher 用真实导航拉 HLS 清单，
+   * 不显示、不参与浏览；挂上后 NavWebFetcher 才能走导航取流。 */
+  private navWebController: webview.WebviewController = new webview.WebviewController();
+  private jsBridge: JsBridge = new JsBridge();
+  /** 上次弹过映射提示的地址（同一地址只提示一次） */
+  private lastMappingPromptUrl: string = '';
+  private inputController: TextInputController = new TextInputController();
+  private nextTabId: number = 2;
+  /** JS 桥回调可能不在 UI 线程：先只记到普通字段，推迟到主线程再处理 */
+  private pendingPasswordHost: string = '';
+  private pendingPasswordUsername: string = '';
+  private pendingPasswordValue: string = '';
+  private pendingMediaQueue: PendingMedia[] = [];
+  private mediaDialogScheduled: boolean = false;
+  /** 嗅探到的视频地址（已去重）：抓取列表打开时合并进去，静态抓取拿不到 XHR 加载的 m3u8；
+   * 换页面时清掉；数量显示在“抓取本页”按钮上 */
+  @State foundMediaLinks: GrabbedLink[] = [];
+
+  /** 避让区高度（vp）：按官方文档在 aboutToAppear 里量，存 @State 触发重渲染。默认 48/20 是兜底（Mate 80 Pro 状态栏比 32vp 高，32 兜不住），量到真值就替换，量不到也不重叠。 */
+  /** 顶部/底部避让高度（vp）：读 AppStorage，横竖屏切换自动刷新 */
+  @StorageProp('topInsetVp') topInsetVp: number = 48;
+  @StorageProp('bottomInsetVp') bottomInsetVp: number = 20;
+
+  /** 底部栏滚动隐藏：向下滚时隐藏，向上滚时恢复（Web onScroll 驱动，animateTo 做平移动画） */
+  @State bottomBarHidden: boolean = false;
+  /** 滚动方向锚点与当前认定方向：yOffset 单次波动很小（回弹/舍入/标题栏收起引起的视口变化），
+   * 直接拿当前 y 跟上一次 y 比大小，会在一次滑动里反复翻转方向，标题栏高度动画被反复打断重播，
+   * 看着就是顶部抖动。改成锚点 + 8vp 死区：只有朝反方向滚出 8vp 以上，才改认方向。 */
+  private scrollDirAnchorY: number = 0;
+  private scrollDirDown: boolean = true;
+
+  /** 底部 TabBar 的一格：图标 + 可选的数量角标，透明底，材质从 TabBar 透出来。
+   * 点击直接挂在格子 Row 的 onClick 上，不走 Tabs 的 onTabBarClick/onChange——
+   * onTabBarClick 跟 Tabs 选中态联动，每次点按除了报点的那个 index，还会再报一次 0 把下载页顶上来；
+   * 格子自己的 onClick 只触发一次，点哪个就是哪个。 */
+  @Builder
+  /**
+   * r256：isImage=true 时图标走 SVG 图片（Image.fillColor 换色，取色逻辑与 SymbolGlyph 完全一致：
+   * 网页深色模式开=#007AFF 蓝，否则 #18181B；实心填充 SVG 的 fill 会被 fillColor 整体替换）。
+   */
+  private bottomTabItem(icon: Resource, countText: string, actionIndex: number, isImage: boolean = false) {
+    Row({ space: 4 }) {
+      if (isImage) {
+        Image(icon).width(28).height(28)
+          .fillColor(this.isPageDark ? '#007AFF' : '#18181B')
+      } else {
+        SymbolGlyph(icon).fontSize(28).fontColor([this.isPageDark ? '#007AFF' : '#18181B'])
+      }
+      if (countText !== '') {
+        Text(countText).fontSize(14).fontColor(this.isPageDark ? '#007AFF' : '#18181B')
+      }
+      // 格子定高 64vp：Tabs 不再设固定高，高度由这格子撑开（和原来胶囊一样高）
+      // 图标上移 5vp：浮动 TabBar 比格子略高，格子在里面贴底放，图标会比胶囊中心低约 5vp，整体上移对齐光学中心
+    }.justifyContent(FlexAlign.Center).width('100%').height(64).translate({ y: -5 })
+    .onClick(() => {
+      this.handleBottomTabAction(actionIndex);
+    })
+  }
+
+  /** 底部四个页签的动作（r54：书签换成标签，插在 更多 前面） */
+  private handleBottomTabAction(index: number): void {
+    if (index === 0) {
+      NavStore.popToRoot();
+    } else if (index === 1) {
+      this.startGrab();
+    } else if (index === 2) {
+      this.openTabsDialog();
+    } else if (index === 3) {
+      this.openMoreMenu();
+    }
+  }
+
+  /** “更多”菜单控制器：每次打开新建一个，把当下的隐私/桌面/标签数传进去（状态会变，不能只建一次复用）。 */
+  private moreMenuController: CustomDialogController | null = null;
+
+  private openMoreMenu(): void {
+    this.moreMenuController = new CustomDialogController({
+      builder: MoreMenuDialog({
+        incognito: this.incognito,
+        tabsCount: this.tabs.length,
+        bookmarked: BookmarkStore.getInstance().getAll().some((b) => b.url === this.currentUrl),
+        onPrivacy: () => { this.showMoreMenu = false; this.toggleIncognito(); },
+        onTabs: () => { this.showMoreMenu = false; this.openTabsDialog(); },
+        onHistory: () => { this.showMoreMenu = false; NavStore.push('History'); },
+        onSiteSettings: () => { this.showMoreMenu = false; this.openSiteSettings(); },
+        onSavePage: () => { this.showMoreMenu = false; this.saveWebPage(); },
+        onCaptured: () => { this.showMoreMenu = false; NavStore.push('CapturedLinks'); },
+        onFind: () => { this.showMoreMenu = false; this.openFindBar(); },
+        onSettings: () => { this.showMoreMenu = false; NavStore.push('Settings'); },
+        // r263：底部菜单只剩一行 4 个操作（历史/收藏/复制/刷新）
+        onBookmark: () => { this.showMoreMenu = false; this.toggleBookmarkCurrentPage(); },
+        onCopyLink: () => { this.showMoreMenu = false; this.copyCurrentLink(); },
+        onRefresh: () => { this.showMoreMenu = false; this.webController.refresh(); },
+        onDismiss: () => { this.showMoreMenu = false; }
+      }),
+      alignment: DialogAlignment.Bottom, // r254：原版底部弹出菜单，贴底弹出
+      autoCancel: true,
+      customStyle: false, // 关键：必须设为 false，系统背板才会渲染出整块圆角玻璃材质！
+      width: '100%',
+      cornerRadius: 24,
+      backgroundColor: Color.Transparent, // 防止系统默认实心白/黑背景盖住光感
+      maskColor: 'rgba(0, 0, 0, 0.22)',
+      // 核心：系统弹窗的沉浸光感必须配在 Controller 的 systemMaterial 字段上！
+      systemMaterial: new uiMaterial.ImmersiveMaterial({
+        style: uiMaterial.ImmersiveStyle.THICK,
+        applyShadow: false
+      })
+    });
+    this.showMoreMenu = true;
+    this.moreMenuController.open();
+  }
+
+  /** 5 张沉浸光感弹窗的控制器（关闭时用） */
+  private passwordDialogController: CustomDialogController | null = null;
+  private tabsDialogController: CustomDialogController | null = null;
+  private urlMappingDialogController: CustomDialogController | null = null;
+  private siteSettingsDialogController: CustomDialogController | null = null;
+
+  /** 搜索引擎 → 本地图标（resources/base/media/engine_*.png，160×160 手绘） */
+  private iconForEngine(name: string): Resource {
+    if (name === 'Bing') {
+      return $r('app.media.engine_bing');
+    }
+    if (name === 'DuckDuckGo') {
+      return $r('app.media.engine_duckduckgo');
+    }
+    if (name === '百度') {
+      return $r('app.media.engine_baidu');
+    }
+    if (name === 'Yandex') {
+      return $r('app.media.engine_yandex');
+    }
+    if (name === 'Brave') {
+      return $r('app.media.engine_brave');
+    }
+    if (name === 'Startpage') {
+      return $r('app.media.engine_startpage');
+    }
+    if (name === '雅虎') {
+      return $r('app.media.engine_yahoo');
+    }
+    return $r('app.media.engine_google');
+  }
+
+  /** 搜索引擎选择弹窗的控制器 */
+  private engineDialogController: CustomDialogController | null = null;
+
+  /** 打开“切换搜索引擎”弹窗（顶栏那个按钮触发） */
+  private openEngineDialog(): void {
+    this.engineDialogController = new CustomDialogController({
+      builder: SearchEngineDialog({
+        current: this.searchEngineName,
+        onPick: (name: string) => {
+          this.searchEngineName = name;
+          // 同步换图标：以前是按名字现取 favicon，切换后不重建、要退出重进才更新
+          this.engineIcon = this.iconForEngine(name);
+          try {
+            const s: SettingsStore = SettingsStore.getInstance();
+            s.searchEngineName = name;
+            s.save().catch(() => {
+              // 存不下也不影响本次
+            });
+          } catch (e) {
+            // 忽略
+          }
+          this.engineDialogController?.close();
+          promptAction.showToast({ message: `搜索引擎：${name}` });
+        },
+        onDismiss: () => {
+          // 关闭时不做额外处理
+        }
+      }),
+      alignment: DialogAlignment.Center,
+      autoCancel: true,
+      customStyle: false,
+      backgroundColor: Color.Transparent,
+      cornerRadius: 24,
+      maskColor: 'rgba(0, 0, 0, 0.25)',
+      systemMaterial: Theme.materialOrFallback()
+    });
+    this.engineDialogController.open();
+  }
+
+  /** 打开保存密码弹窗（沉浸光感） */
+  private openPasswordPrompt(): void {
+    this.passwordDialogController = new CustomDialogController({
+      builder: SavePasswordDialog({
+        host: this.pendingPasswordHost,
+        username: this.pendingPasswordUsername,
+        onSave: () => { this.passwordDialogController?.close(); this.savePendingPassword(); },
+        onCancel: () => { this.passwordDialogController?.close(); },
+        onDismiss: () => { this.showPasswordPrompt = false; }
+      }),
+      alignment: DialogAlignment.Center,
+      autoCancel: true,
+      customStyle: false,
+      backgroundColor: Color.Transparent,
+      cornerRadius: 24,
+      maskColor: 'rgba(0, 0, 0, 0.22)',
+      systemMaterial: new uiMaterial.ImmersiveMaterial({
+        style: uiMaterial.ImmersiveStyle.THICK,
+        applyShadow: false
+      })
+    });
+    this.showPasswordPrompt = true;
+    this.passwordDialogController.open();
+  }
+
+  /** 打开标签页管理弹窗（沉浸光感） */
+  private openTabsDialog(): void {
+    this.tabsDialogController = new CustomDialogController({
+      builder: TabsManagerDialog({
+        tabs: this.tabs,
+        currentTabId: this.currentTabId,
+        onSwitch: (tabId: number) => {
+          const tab: TabInfo | undefined = this.tabs.find((t: TabInfo) => t.id === tabId);
+          if (tab) {
+            this.currentTabId = tab.id;
+            this.currentUrl = tab.url;
+            this.addressText = tab.url;
+            try {
+              this.loadUrlApp(tab.url);
+            } catch (e) {
+              // 忽略
+            }
+          }
+          this.tabsDialogController?.close();
+        },
+        onCloseTab: (index: number) => { this.closeTab(index); },
+        // r178 M-01：拖拽排序后更新标签顺序并保存
+        onReorder: (newTabs: TabInfo[]) => {
+          this.tabs = newTabs;
+          this.saveTabs();
+        },
+        onNew: () => { this.newTab(); this.tabsDialogController?.close(); },
+        onCopyAll: async () => {
+          const urls: string = this.tabs.map((t: TabInfo) => t.url).join('\n');
+          try {
+            const data: pasteboard.PasteData =
+              pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, urls);
+            await pasteboard.getSystemPasteboard().setData(data);
+            promptAction.showToast({ message: `已复制 ${this.tabs.length} 个标签链接` });
+          } catch (e) {
+            promptAction.showToast({ message: `复制失败: ${(e as Error).message}` });
+          }
+        },
+        onClose: () => { this.tabsDialogController?.close(); },
+        onDismiss: () => { this.showTabsDialog = false; }
+      }),
+      alignment: DialogAlignment.Center,
+      autoCancel: true,
+      customStyle: false,
+      backgroundColor: Color.Transparent,
+      cornerRadius: 24,
+      maskColor: 'rgba(0, 0, 0, 0.22)',
+      systemMaterial: new uiMaterial.ImmersiveMaterial({
+        style: uiMaterial.ImmersiveStyle.THICK,
+        applyShadow: false
+      })
+    });
+    this.showTabsDialog = true;
+    this.tabsDialogController.open();
+  }
+
+  /** 打开域名→App 映射提示（沉浸光感） */
+  private openUrlMappingPrompt(): void {
+    this.urlMappingDialogController = new CustomDialogController({
+      builder: UrlMappingDialog({
+        packages: this.pendingMappingPackages,
+        url: this.pendingMappingUrl,
+        onOpenInApp: () => { this.urlMappingDialogController?.close(); this.openInMappedApp(); },
+        onCancel: () => { this.urlMappingDialogController?.close(); },
+        onDismiss: () => { this.showUrlMappingPrompt = false; }
+      }),
+      alignment: DialogAlignment.Center,
+      autoCancel: true,
+      customStyle: false,
+      backgroundColor: Color.Transparent,
+      cornerRadius: 24,
+      maskColor: 'rgba(0, 0, 0, 0.22)',
+      systemMaterial: new uiMaterial.ImmersiveMaterial({
+        style: uiMaterial.ImmersiveStyle.THICK,
+        applyShadow: false
+      })
+    });
+    this.showUrlMappingPrompt = true;
+    this.urlMappingDialogController.open();
+  }
+
+  /** 打开本站设置弹窗（沉浸光感） */
+  private openSiteSettingsDialog(): void {
+    this.siteSettingsDialogController = new CustomDialogController({
+      builder: SiteSettingsDialog({
+        host: BrowserLite.hostOf(this.currentUrl),
+        adblock: this.siteAdblock,
+        desktop: this.siteDesktop,
+        javascript: this.siteJavascript,
+        popupBlock: this.sitePopupBlock,
+        capture: this.siteCapture,
+        blockWebsite: this.siteBlockWebsite,
+        forceZoom: this.siteForceZoom,
+        forceTextSelection: this.siteForceTextSelection,
+        forceContextMenu: this.siteForceContextMenu,
+        saveData: this.siteSaveData,
+        doNotTrack: this.siteDoNotTrack,
+        removeIdentifyingHeaders: this.siteRemoveIdentifyingHeaders,
+        userAgent: this.siteUserAgent,
+        onSave: (adblock: boolean | null, desktop: boolean | null, javascript: boolean | null, popupBlock: boolean | null, capture: boolean | null, blockWebsite: boolean | null, forceZoom: boolean | null, forceTextSelection: boolean | null, forceContextMenu: boolean | null, saveData: boolean | null, doNotTrack: boolean | null, removeIdentifyingHeaders: boolean | null, userAgent: string) => {
+          this.siteAdblock = adblock;
+          this.siteDesktop = desktop;
+          this.siteJavascript = javascript;
+          this.sitePopupBlock = popupBlock;
+          this.siteCapture = capture;
+          this.siteBlockWebsite = blockWebsite;
+          this.siteForceZoom = forceZoom;
+          this.siteForceTextSelection = forceTextSelection;
+          this.siteForceContextMenu = forceContextMenu;
+          this.siteSaveData = saveData;
+          this.siteDoNotTrack = doNotTrack;
+          this.siteRemoveIdentifyingHeaders = removeIdentifyingHeaders;
+          this.siteUserAgent = userAgent;
+          this.siteSettingsDialogController?.close();
+          this.saveSiteSettings();
+          // 本站 UA / 缩放 / 图片开关变了就立即应用
+          this.applyUserAgent(true);
+        },
+        onDismiss: () => { this.showSiteSettings = false; }
+      }),
+      alignment: DialogAlignment.Center,
+      autoCancel: true,
+      customStyle: false,
+      backgroundColor: Color.Transparent,
+      cornerRadius: 24,
+      maskColor: 'rgba(0, 0, 0, 0.22)',
+      systemMaterial: new uiMaterial.ImmersiveMaterial({
+        style: uiMaterial.ImmersiveStyle.THICK,
+        applyShadow: false
+      })
+    });
+    this.showSiteSettings = true;
+    this.siteSettingsDialogController.open();
+  }
+
+  /** r288 A6：把宿主经 @Prop 传进来的三个参数还原成旧版 router.getParams() 的记录形状，
+   * 下面两处读取点（无痕、初始地址/书签脚本）的判断逻辑与旧版逐字一致 */
+  private routeParams(): Record<string, string> | undefined {
+    const p: Record<string, string> = {};
+    if (this.navUrl.length > 0) {
+      p.url = this.navUrl;
+    }
+    if (this.navIncognito.length > 0) {
+      p.incognito = this.navIncognito;
+    }
+    if (this.navBookmarklet.length > 0) {
+      p.bookmarklet = this.navBookmarklet;
+    }
+    return p;
+  }
+
+  /** r288 A6：宿主目标页 onShown → shownTick 变化 → 走原 onPageShow 的回页刷新 */
+  private onDestShown(): void {
+    this.onPageShow();
+  }
+
+  aboutToAppear(): void {
+    // r143 临时诊断：挂载里程碑（写文件，闪退后下次启动能看到走到了哪一步）
+    MountTrace.append('aboutToAppear 开始');
+    // r288 A6：把返回键处理闭包回注给宿主目标页（它的 onBackPressed 调本组件的 onBackPress）
+    this.backHandlerSink(() => this.onBackPress());
+    // 顶栏的搜索引擎按钮显示当前引擎（设置页已不再放引擎选择）
+    try {
+      this.searchEngineName = SettingsStore.getInstance().searchEngineName;
+    } catch (e) {
+      this.searchEngineName = 'Google';
+    }
+    this.engineIcon = this.iconForEngine(this.searchEngineName);
+    Theme.onThemeChanged(this.themeListener);
+    const settings: SettingsStore = SettingsStore.getInstance();
+    // 全屏布局是沉浸光感生效的前提（API 文档：只在全屏布局下展示），浏览器这页保持全屏；
+    // 顶部避让按官方做法在 aboutToAppear 里量（窗口已布局，这时量才准），量到就替换兜底值。
+    Immersive.measureAvoidArea(getContext(this) as common.UIAbilityContext).then((r: AvoidAreaSize) => {
+      // 写进 AppStorage（本页的 topInsetVp/bottomInsetVp 是 @StorageProp，读 AppStorage 自动刷新；直接赋值只改本地副本）
+      if (r.top > 0) {
+        AppStorage.setOrCreate('topInsetVp', r.top);
+      }
+      if (r.bottom > 0) {
+        AppStorage.setOrCreate('bottomInsetVp', r.bottom);
+      }
+    });
+    // 每次回到浏览器页，同步一次网页深浅与状态栏图标反色：状态栏盖在网页上，只按网页深色模式反色（系统深色 + 网页浅色时图标变黑）
+    this.isPageDark = SettingsStore.getInstance().webDarkMode;
+    this.syncStatusBarIcons();
+    this.incognito = settings.incognitoDefault;
+    // r371：记下本次已应用的默认值，回页同步（onPageShow）以它为基准比对
+    this.lastIncognitoDefault = settings.incognitoDefault;
+    // r254：浏览页 ⋮ 菜单“无痕模式”带参进来（incognito=1）时一次性开无痕，不改默认设置；
+    // Web 的 incognitoMode 本来就不存 Cookie/存储，历史也在下面按 incognito 门控不记。
+    try {
+      const incognitoParam = this.routeParams();
+      if (incognitoParam && incognitoParam.incognito === '1') {
+        this.incognito = true;
+        this.incognitoParamForced = true;
+      }
+    } catch (e) {
+      // 忽略
+    }
+    this.desktopMode = settings.desktopModeDefault;
+    // r372：记下本次已应用的默认值，回页同步（onPageShow）以它为基准比对
+    this.lastDesktopModeDefault = settings.desktopModeDefault;
+    // r373：地址栏下置按存储值在首次挂载即应用，回页同步基准一并记下
+    this.addressBarAtBottom = settings.bottomAddressBar;
+    this.lastBottomAddressBar = settings.bottomAddressBar;
+    MountTrace.append('设置已读，开始算标签');
+    // 从其他页面带过来的初始地址（如 Drive 授权链接、书签、历史）
+    try {
+      const params = this.routeParams();
+      // r220：标签只在首次挂载算一次。aboutToAppear 每次回到本页都会跑，之前每次都重算标签，
+      // 会把正在看的标签用偏好里可能滞后的旧数据覆盖掉（上一轮 xnxx，重开却回百度就是这么来的）。
+      if (!this.hasRestoredTabs) {
+        this.hasRestoredTabs = true;
+        if (params && params.url && params.url.length > 0) {
+          const url: string = params.url;
+          this.tabs = [new TabInfo(1, url)];
+          this.currentTabId = 1;
+          this.currentUrl = url;
+          this.addressText = url;
+        } else if (settings.restoreTabsOnStart) {
+          // 启动时恢复上次打开的标签页（存在偏好里），返回栈一起还原，侧滑才能回上一页
+          const saved: SavedTab[] = this.loadSavedTabs();
+          if (saved.length > 0) {
+            this.tabs = saved.map((s: SavedTab, i: number) => {
+              const t: TabInfo = new TabInfo(i + 1, s.url);
+              t.history = s.history.slice();
+              return t;
+            });
+            this.nextTabId = saved.length + 1;
+            // r219：回到存的那个标签（不是永远第一个）；存的 id 找不到就回第一个
+            let curIdx: number = 0;
+            try {
+              const context: Context = getContext(this) as Context;
+              const prefs = preferences.getPreferencesSync(context, { name: 'onedm_lite_tabs' });
+              const savedId: number = prefs.getSync('saved_current_tab_id', 1) as number;
+              const found: number = this.tabs.findIndex((t: TabInfo) => t.id === savedId);
+              if (found >= 0) {
+                curIdx = found;
+              }
+            } catch (e) {
+              // 忽略，回第一个
+            }
+            this.currentTabId = this.tabs[curIdx].id;
+            this.currentUrl = this.tabs[curIdx].url;
+            this.addressText = this.tabs[curIdx].url;
+            logInfo(`恢复标签: 共 ${this.tabs.length} 个，回到第 ${curIdx + 1} 个 ${this.currentUrl}，返回栈 ${this.tabs[curIdx].history.length} 条`);
+          }
+        } else {
+          // 默认打开主页
+          const home: string = settings.homepageUrl;
+          this.tabs = [new TabInfo(1, home)];
+          this.currentTabId = 1;
+          this.currentUrl = home;
+          this.addressText = home;
+        }
+        // r141 诊断：记下这次要加载的初始标签（恢复开关 + 地址），再看闪退时到底在开哪个页面
+        logInfo(`浏览器启动标签: ${this.currentUrl}（共 ${this.tabs.length} 个，恢复开关 ${settings.restoreTabsOnStart ? '开' : '关'}）`);
+      }
+      // 空白页（about:blank）实际渲染出来是白的：直接按浅色算，不等 JS 检测
+      if (this.currentUrl === 'about:blank') {
+        this.isPageDark = false;
+        this.topShieldColor = '#FFFFFF';
+        this.syncStatusBarIcons();
+      }
+      // 书签小程序：从书签页带过来的 JS，在当前页执行
+      if (params && params.bookmarklet && params.bookmarklet.length > 0) {
+        const script: string = params.bookmarklet;
+        setTimeout(() => {
+          this.webController.runJavaScript(script).catch(() => {
+            // 忽略
+          });
+        }, 800);
+      }
+    } catch (e) {
+      // 没有参数就按默认首页
+    }
+    MountTrace.append(`标签已算 currentUrl=${this.currentUrl} 共${this.tabs.length}个`);
+    this.shortcuts = ShortcutStore.getInstance().getAll();
+    if (!settings.sniffEnabled) {
+      logInfo('视频嗅探已在设置中关闭');
+    }
+    // UA 不在这里设：controller 未挂载时调用有风险，改在 onControllerAttached 里设
+    this.jsBridge.handler = (url: string, type: string, headersJson: string, playlistText: string, contentType: string) => {
+      this.onMediaFound(url, type, headersJson, playlistText, contentType);
+    };
+    this.jsBridge.loginHandler = (host: string, username: string, password: string) => {
+      this.onLoginForm(host, username, password);
+    };
+    this.jsBridge.themeHandler = (isDark: boolean, bgCss: string) => {
+      this.onPageThemeDetected(isDark, bgCss);
+    };
+    this.jsBridge.linkClickHandler = (href: string) => {
+      this.lastLinkClickHref = href;
+      this.lastLinkClickAt = Date.now();
+    };
+    this.jsBridge.userAgentHandler = (ua: string) => {
+      // 每次都跟着更新：切了桌面模式 / 改了“浏览器用系统 UA”之后，
+      // 下载器必须发和浏览器当前一致的 UA，否则会话对不上、CDN 回 403。
+      if (ua.length > 0) {
+        HttpClient.webUserAgent = ua;
+      }
+    };
+    this.jsBridge.webFetchChunkHandler = (id: number, b64: string, isLast: boolean) => {
+      WebViewFetcher.onWebFetchChunk(id, b64, isLast);
+    };
+    this.jsBridge.webFetchErrorHandler = (id: number, msg: string) => {
+      WebViewFetcher.onWebFetchError(id, msg);
+    };
+    this.jsBridge.widthReportHandler = (json: string) => {
+      logInfo(`页面宽度诊断: ${json}`);
+    };
+    MountTrace.append('aboutToAppear 完成');
+    // r192 M-70：文字大小初值（设置页改完回来由 onPageShow 同步）
+    this.appliedTextSize = SettingsStore.getInstance().textSizePercent;
+    // 延后挂载 Web，避开首帧创建 ArkWeb 导致的闪退。
+    // r146：300ms 改 800ms（假设，待验证）——r145 日志证明闪退停在 aboutToAppear 完成之后、webReady 之前，
+    // 这台设备算力层级 0，首帧渲染慢，300ms 的定时器可能撞上还没画完的首帧、触发重入渲染。先放宽到 800ms，
+    // 让首帧画完再挂 Web；打开浏览器只慢 0.5 秒，感觉不到。
+    setTimeout(() => {
+      MountTrace.append('webReady=true，Web 将挂载');
+      this.webReady = true;
+    }, 800);
+  }
+
+  onPageShow(): void {
+    // r192 M-70：从设置页回来时同步文字大小（改了就触发 Web 重应用，不用刷新页面）
+    const curTextSize: number = SettingsStore.getInstance().textSizePercent;
+    if (curTextSize !== this.appliedTextSize) {
+      this.appliedTextSize = curTextSize;
+    }
+    // r371：从设置页回来时同步“无痕模式默认开启”（本组件常驻，aboutToAppear
+    // 只在首次挂载读一次，不同步的话改完设置必须重启应用才生效）。仅在设置值
+    // 变过时才动，且生效方式与页内隐私开关 toggleIncognito 一致（重挂 Web）；
+    // 带参一次性无痕的会话不被默认值关掉。
+    const incognitoDefNow: boolean = SettingsStore.getInstance().incognitoDefault;
+    if (incognitoDefNow !== this.lastIncognitoDefault) {
+      this.lastIncognitoDefault = incognitoDefNow;
+      if ((incognitoDefNow || !this.incognitoParamForced) && this.incognito !== incognitoDefNow) {
+        this.incognito = incognitoDefNow;
+        this.webReady = false;
+        setTimeout(() => {
+          this.webReady = true;
+        }, 100);
+      }
+    }
+    // r146 临时诊断：里程碑（闪退停在 aboutToAppear 完成之后、webReady 之前，补这一环定位是渲染还是定时器）
+    MountTrace.append('onPageShow');
+    // 从快捷方式管理页回来时刷新快捷条
+    this.shortcuts = ShortcutStore.getInstance().getAll();
+    MountTrace.append('onPageShow: 快捷条已刷');
+    // 从设置页回来时把“安全 DNS（DoH）”的新选择应用上（改了才生效，没改就直接返回）。
+    // r148：挂载时（controller 还没挂上）先不调——WebviewController.setHttpDns 是作用到整个 ArkWeb 内核的静态调用，
+    // 旧 WebView 刚销毁、新 WebView 还没创建的空窗期调它，可能撞上内核状态不稳而闪退。
+    // onControllerAttached 里也会调一次，挂载后由它来应用，不会漏；从设置页回来时 controller 已挂上，照常应用。
+    if (this.controllerReady) {
+      this.applySecureDns();
+      MountTrace.append('onPageShow: DoH 已应用');
+      // r180 M-06：从设置页回来时把化妆品过滤器的新选择应用上（改了才生效）
+      this.injectCosmeticFilter();
+    }
+    // 切回页面时窗口已布局完，再量一次避让区：如果 aboutToAppear 那次量早了（量到 0、回落到兜底值），这里能拿到真值补上
+    Immersive.measureAvoidArea(getContext(this) as common.UIAbilityContext).then((r: AvoidAreaSize) => {
+      // 写进 AppStorage（本页的 topInsetVp/bottomInsetVp 是 @StorageProp，读 AppStorage 自动刷新；直接赋值只改本地副本）
+      if (r.top > 0) {
+        AppStorage.setOrCreate('topInsetVp', r.top);
+      }
+      if (r.bottom > 0) {
+        AppStorage.setOrCreate('bottomInsetVp', r.bottom);
+      }
+    });
+    // 每次回到浏览器页，同步一次网页深浅与状态栏图标反色：状态栏盖在网页上，只按网页深色模式反色（系统深色 + 网页浅色时图标变黑）
+    this.isPageDark = SettingsStore.getInstance().webDarkMode;
+    // 空白页（about:blank）实际渲染出来是白的：直接按浅色算，不用网页深色模式
+    if (this.currentUrl === 'about:blank') {
+      this.isPageDark = false;
+      this.topShieldColor = '#FFFFFF';
+    }
+    this.syncStatusBarIcons();
+    MountTrace.append('onPageShow: 状态栏已同步');
+    // r372 开关普查：“默认桌面模式”此前只在 aboutToAppear 读一次，本组件常驻，
+    // 设置页改完必须重启应用才生效（与 r371 修的无痕默认同病）。设置值变过时
+    // 先同步会话模式，下面的 applyUserAgent 才会按新模式重设 UA。
+    const desktopDefNow: boolean = SettingsStore.getInstance().desktopModeDefault;
+    if (desktopDefNow !== this.lastDesktopModeDefault) {
+      this.lastDesktopModeDefault = desktopDefNow;
+      this.desktopMode = desktopDefNow;
+    }
+    // r373：“地址栏放底部”回页同步（与上方两项同款）。@State 翻转后 build
+    // 按新布局重排：地址行从顶部标题区移到顶部工具栏上方的底部 chrome 里
+    // （或反向移回），Web 与避让几何随 Column 自然重排，不用重启应用。
+    const bottomAddrNow: boolean = SettingsStore.getInstance().bottomAddressBar;
+    if (bottomAddrNow !== this.lastBottomAddressBar) {
+      this.lastBottomAddressBar = bottomAddrNow;
+      this.addressBarAtBottom = bottomAddrNow;
+    }
+    // 设置页改过“浏览器用系统 UA / 桌面模式”后回到这里即时生效（UA 没变则内部直接返回，不会重载）
+    this.applyUserAgent();
+    // r147 临时诊断：onPageShow 体内做完才到这里（区分卡在 onPageShow 体内还是之后）
+    MountTrace.append('onPageShow 完成');
+  }
+
+  aboutToDisappear(): void {
+    Theme.offThemeChanged(this.themeListener);
+  }
+
+  /** 官方系统返回回调（左边缘侧滑 / 返回键都会走这里，仅 @Entry 页面生效）。
+   * 顺序：先关弹窗 → 再回上一个网页（网页自己的历史）→ 最后才回上一级（下载列表）。
+   * 返回 true = 自己处理了，系统不再默认返回；返回 false = 用系统默认返回（回下载列表）。 */
+  onBackPress(): boolean {
+    // r178 M-03：刚用边缘滑动切了标签，这次返回直接消费，不再回退
+    if (this.edgeSwipeHandled) {
+      this.edgeSwipeHandled = false;
+      return true;
+    }
+    if (this.closeTopDialog()) {
+      return true;
+    }
+    // r217：controller 没挂上之前别碰 webController——点进浏览器立马侧滑返回时，
+    // Web 还在 800ms 延后挂载里，accessBackward() 会直接闪退（APP_CRASH）。
+    // 没挂上就跳过原生历史，走下面的返回栈 / 默认返回。
+    if (this.controllerReady && this.webController.accessBackward()) {
+      this.webController.backward();
+      return true;
+    }
+    // 原生历史认不出来（MissAV 这类跳转/单页导航）：用自己的返回栈回上一页，
+    // 再没有才回下载列表
+    const idx: number = this.tabs.findIndex((t: TabInfo) => t.id === this.currentTabId);
+    if (idx >= 0) {
+      const tab: TabInfo = this.tabs[idx];
+      const prev: string | undefined = tab.history[tab.history.length - 1];
+      if (prev && prev.length > 0) {
+        tab.history.pop();
+        this.isGoingBack = true;
+        this.loadUrlApp(prev);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** 页面级错误提示去重：同一条消息 5 秒内只弹一次 */
+  private lastPageErrorMsg: string = '';
+  private lastPageErrorAt: number = 0;
+  /** 渲染进程重载节流（避免崩溃→重载→再崩溃的死循环） */
+  private lastRenderReloadAt: number = 0;
+
+  private toastPageError(msg: string): void {
+    const now: number = Date.now();
+    if (msg === this.lastPageErrorMsg && now - this.lastPageErrorAt < 5000) {
+      return;
+    }
+    this.lastPageErrorMsg = msg;
+    this.lastPageErrorAt = now;
+    promptAction.showToast({ message: msg });
+  }
+
+  /** 关掉最上层打开的弹窗/阅读模式/搜索建议；返回是否关掉了一个 */
+  private closeTopDialog(): boolean {
+    // r290：视频预览层与页内查找条的 ✕ 已删，侧滑返回在这里接原 ✕ 的同一回调关掉它们（两层都在最上层，先于其他弹窗判断）
+    if (this.showVideoPreview) { this.closeVideoPreview(); return true; }
+    if (this.showFindBar) { this.closeFindBar(); return true; }
+    if (this.showUrlMappingPrompt) { this.showUrlMappingPrompt = false; this.urlMappingDialogController?.close(); return true; }
+    if (this.showSiteSettings) { this.showSiteSettings = false; this.siteSettingsDialogController?.close(); return true; }
+    if (this.showPasswordPrompt) { this.showPasswordPrompt = false; this.passwordDialogController?.close(); return true; }
+    if (this.showGrabDialog) { this.closeGrabDialog(); return true; }
+    if (this.showTabsDialog) { this.showTabsDialog = false; this.tabsDialogController?.close(); return true; }
+    if (this.showMoreMenu) {
+      this.showMoreMenu = false;
+      this.moreMenuController?.close();
+      return true;
+    }
+    if (this.showSuggestions) { this.showSuggestions = false; return true; }
+    if (this.readingMode) { this.readingMode = false; return true; }
+    return false;
+  }
+
+  /** r373：地址行本体（搜索框 + 搜索引擎按钮 + 搜索按钮），顶部标题区与
+   * 底部 chrome 共用同一构建器——同一个 TextInput 实例形态、同一套回调与
+   * 横滑切标签手势，两处行为逐项一致。atBottom=true 时停靠底部：高度恒 56
+   * （不吃 titleBarHiddenByScroll 的收起动画，隐藏改由底部 chrome 整组的
+   * bottomBarHidden 平移/淡出承担，与工具栏同进同出）；
+   * atBottom=false 时与原顶部形态逐像素一致（随滚动 0/56 高度动画）。 */
+  @Builder
+  private addressBarRow(atBottom: boolean) {
+    Row({ space: 8 }) {
+      // 搜索框（r45）：输网址直达，输词按当前搜索引擎搜索；空白页时显示占位
+      TextInput({ placeholder: '搜索或输入网址', text: this.addressText === 'about:blank' ? '' : this.addressText, controller: this.inputController })
+        .placeholderColor('#8E8E93')
+        .fontSize(15)
+        .fontColor(this.isPageDark ? '#007AFF' : '#18181B')
+        .backgroundColor(this.isPageDark ? 'rgba(255,255,255,0.14)' : 'rgba(0,0,0,0.07)')
+        .borderRadius(20)
+        .height(40)
+        .layoutWeight(1)
+        .selectAll(true)
+        .onChange((value: string) => {
+          this.addressText = value;
+        })
+        .onSubmit(() => {
+          this.goToAddress(this.addressText);
+        })
+      // 搜索引擎按钮（r115）：从设置页挪过来，点一下就切；显示当前引擎的前两个字符
+      Row() {
+        // 本地打包的图标：不联网、首帧就有、也不会因为 favicon 只有 16px 而发虚
+        Image(this.engineIcon)
+          .width(22)
+          .height(22)
+          .objectFit(ImageFit.Contain)
+          .draggable(false)
+      }
+      .width(40)
+      .height(40)
+      .borderRadius(20)
+      .backgroundColor(this.isPageDark ? 'rgba(255,255,255,0.14)' : 'rgba(0,0,0,0.07)')
+      .justifyContent(FlexAlign.Center)
+      .onClick(() => {
+        this.openEngineDialog();
+      })
+      // 搜索按钮（r47）：点一下按当前输入搜 / 打开网址，和回车键一样
+      Row() {
+        SymbolGlyph($r('sys.symbol.magnifyingglass'))
+          .fontSize(20)
+          .fontColor([this.isPageDark ? '#007AFF' : '#18181B'])
+      }
+      .width(40)
+      .height(40)
+      .borderRadius(20)
+      .backgroundColor(this.isPageDark ? 'rgba(255,255,255,0.14)' : 'rgba(0,0,0,0.07)')
+      .justifyContent(FlexAlign.Center)
+      .onClick(() => {
+        this.goToAddress(this.addressText);
+      })
+    }
+    .width('100%')
+    .height(atBottom ? 56 : (this.titleBarHiddenByScroll ? 0 : 56))
+    .clip(true)
+    .animation({ duration: 250, curve: Curve.EaseOut })
+    .alignItems(VerticalAlign.Center)
+    .padding({ left: 16, right: 16 })
+    // r178 M-02：顶栏左右滑动切换标签（左滑→下一个，右滑→上一个；点按仍可聚焦搜索框）
+    .gesture(
+      PanGesture({ direction: PanDirection.Horizontal, distance: 30 })
+        .onActionEnd((event: GestureEvent) => {
+          if (event.offsetX < -60) {
+            this.switchTab(1);
+          } else if (event.offsetX > 60) {
+            this.switchTab(-1);
+          }
+        })
+    )
+  }
+
+  build(): void {
+    // alignContent 用 Bottom：底部栏直接贴底（不再靠一个整屏 Transparent 容器去“推”它），
+    // 顶部护盾与快捷条用 position 绝对定位到各自的位置，网页占满整层。
+    Stack() {
+      // 主层：Web 直接占满全屏（真沉浸），状态栏/手势条区由 expandSafeArea 扩展；
+      // 包裹 Web 的外层 Column 和顶部 Blank 占位条已删（死板白条的来源）；
+      // 网页顶部避让改由 JS 注入（injectTopInset：给 body 加 padding-top + MutationObserver 持久监听），上滑时内容流过状态栏下方。
+      if (this.webReady) {
+        // 自绘标题栏（r44）：r39–r43 用的 HdsNavigation 在本页从没渲染出标题栏
+        // （NavPathStack 从没 push 过目的地；r43 真机确认顶上只剩白，占位条 104vp 全空），
+        // 改回 ArkUI 原生组件——搜索框 + 搜索按钮（r45，r46 删掉返回按钮，返回统一走侧滑；r47 加搜索按钮），自适应顶色，随滚动收起。
+        // 标题栏占状态栏高度 + 56vp，Web 只占剩下的区域。
+        Column() {
+          // 标题栏区：底色 = 网页顶部实测色（topShieldColor，AppGallery 风格的自适应色）。
+          Column() {
+            // 状态栏区（空白，占位）
+            Row()
+              .width('100%')
+              .height(Math.max(this.topInsetVp, 36))
+            // 标题栏本体（56vp，下滑收起、上滑出现，高度动画 250ms）
+            // r373：地址行本体已抽到 addressBarRow 构建器（顶部/底部两处共用
+            // 同一个输入框与按钮，保证两处行为一致）。地址栏放底部时顶部
+            // 只剩状态栏占位行：网页随之上移一栏高，状态栏避让（占位行 +
+            // injectTopInset 的 JS 注入）原样保留，页面内容不会钻到状态栏下。
+            if (!this.addressBarAtBottom) {
+              this.addressBarRow(false)
+            }
+          }
+          .width('100%')
+          .backgroundColor(this.topShieldColor)
+          Column() {
+        Web({ src: this.currentUrl, controller: this.webController, incognitoMode: this.incognito })
+          // r152：总览模式关掉，改成跟原版 1DM 一样。原版 LightningView 默认
+          // setUseWideViewPort(false) + setLoadWithOverviewMode(false)（读不到设置时默认值都是 false），
+          // 只有切桌面 UA 时才临时把两个都开成 true。之前这里是 overviewModeAccess(true)，
+          // 相当于一直开着“宽视口 + 缩放适配”，meta 里的 width=device-width 被顶掉，布局视口卡在 1024。
+          // r151 只加 metaViewport(true) 不够——总览模式还开着，视口照样 1024。
+          .overviewModeAccess(false)
+          // r151：强制解析页面的 viewport meta（华为官方文档 web.d.ts metaViewport：
+          // UA 不含 Mobile 时 meta 里的 viewport 默认不解析、走 1024 默认布局，显式设 true 可覆盖）。
+          .metaViewport(true)
+          .javaScriptProxy({
+            object: this.jsBridge,
+            name: 'JSInterface',
+            methodList: ['onMediaFound', 'onLoginForm', 'onPageThemeDetected', 'onLinkClick', 'onUserAgent', 'onWebFetchChunk', 'onWebFetchError', 'onWidthReport'],
+            controller: this.webController
+          })
+          .onControllerAttached(() => {
+            MountTrace.append('onControllerAttached');
+            // controller 已挂载：交给 WebViewFetcher，原生 HttpClient 被 CDN 按 TLS 指纹 403 时走 WebView 拉流
+            WebViewFetcher.setWebController(this.webController);
+            // controller 已挂载，在这里设 UA 才安全（桌面模式用桌面 UA；默认保持 ArkWeb 自带 UA）
+            this.controllerReady = true;
+            this.applyUserAgent(true);
+            this.applySecureDns();
+            // r182 M-27：Cookie 开关关着时清掉全部 Cookie
+            this.applyCookieSetting();
+          })
+          .onFirstContentfulPaint(() => {
+            // r145：首绘就注入（r138 的办法，r139 误撤、r140 整版回退时也没恢复）——
+            // r137 的注入只在 onPageEnd（load 事件）才进，页面 3 秒左右就已经按 2 倍宽渲染出来了，
+            // 守卫进场太晚。首绘进场，宽修复在内容画出来之前就位。
+            // 闪退已排除是首绘注入的问题（r139 撤掉它照样闪、r140 整版回退照样闪、r143/r144 正常），放心重上。
+            this.injectTopInset();
+          })
+          .onRenderExited((event: OnRenderExitedEvent) => {
+            // r141 诊断：渲染进程异常退出时记一条，区分“渲染进程挂了”还是 App 进程挂了；
+            // 原因：0=异常终止 / 1=被杀 / 2=崩溃 / 3=内存不足 / 4=其他
+            logWarn(`渲染进程异常退出，原因: ${event.renderExitReason}`);
+          })
+          .onInterceptRequest((event: OnInterceptRequestEvent) => {
+            try {
+              const reqUrl: string = event.request.getRequestUrl();
+              // 文档请求（Accept: text/html）一律不拦：广告拦截只该拦脚本/图片/埋点这类资源，
+              // 连 iframe 的文档一起拦掉，播放器 iframe 就成了空白——表现就是“播放器一直在缓冲、
+              // 主视频永远 00:00”，页面上只剩自动播的广告被嗅到。
+              let isDocumentRequest: boolean = false;
+              let isMediaRequest: boolean = false;
+              let acceptValue: string = '';
+              try {
+                // getRequestHeader() 返回的是 Array<Header>（{ headerKey, headerValue }），不是 Map。
+                // 类型不显式写 Array<Header>：让编译器从接口签名推断，避免不同 SDK 里 Header 导出路径差异。
+                const reqHeaders = event.request.getRequestHeader();
+                for (const h of reqHeaders) {
+                  if (h.headerKey.toLowerCase() !== 'accept') {
+                    continue;
+                  }
+                  acceptValue = h.headerValue.toLowerCase();
+                  if (acceptValue.includes('text/html')) {
+                    isDocumentRequest = true;
+                  }
+                  // 播放器拉清单/分片时的 Accept：mpegurl / video / audio / dash / octet-stream。
+                  // 很多 CDN 的清单地址不带 .m3u8 后缀（带签名），只按后缀豁免会把这些请求当广告拦掉，
+                  // 表现就是“播放器一直缓冲、主视频永远 00:00”，而页面上只剩自动播的广告被嗅到。
+                  if (acceptValue.includes('mpegurl') || acceptValue.includes('video/') ||
+                    acceptValue.includes('audio/') || acceptValue.includes('dash+xml') ||
+                    acceptValue.includes('octet-stream')) {
+                    isMediaRequest = true;
+                  }
+                  break;
+                }
+              } catch (e) {
+                // 取不到请求头就按老路走
+              }
+              // 广告拦截：命中规则且当前站不在白名单里，返回空响应或 $redirect 替换响应
+              // 文档请求（text/html）与媒体请求（清单/分片）除外——拦了就直接是黑屏/一直缓冲。
+              if (!isDocumentRequest && !isMediaRequest) {
+                const decision: FilterMatch | null = AdBlocker.getInstance().checkRequest(
+                  reqUrl, this.currentUrl, BrowserLite.resourceTypeOf(reqUrl, acceptValue));
+                if (decision && decision.action !== 'allow') {
+                  this.adBlockCount++;
+                  if (this.adBlockLogged < 10) {
+                    this.adBlockLogged++;
+                    logWarn(`广告拦截: ${reqUrl.substring(0, 120)}`);
+                    if (this.adBlockLogged === 10) {
+                      logWarn('本页广告拦截日志已记满 10 条，后续只计数');
+                    }
+                  }
+                  if (decision.action === 'redirect' && decision.redirect.length > 0) {
+                    const resp: WebResourceResponse | null = AdBlocker.redirectResponse(decision.redirect);
+                    if (resp) {
+                      return resp;
+                    }
+                  }
+                  return AdBlocker.emptyResponse();
+                }
+              }
+              // r87：主框页面本身不是视频，不要报成嗅探候选；Cloudflare 验证流量
+              //（/cdn-cgi/、challenges.cloudflare.com）也不要碰——验证页验证通过后
+              // 等源站响应时被嗅探管线干扰会卡住，验证流程要完全不受干扰地走完。
+              try {
+                if (event.request.isMainFrame()) {
+                  return null;
+                }
+              } catch (e) {
+                // 取不到就按老路走
+              }
+              const lowerReqEarly: string = reqUrl.toLowerCase();
+              if (lowerReqEarly.includes('/cdn-cgi/') || lowerReqEarly.includes('challenges.cloudflare.com') ||
+                lowerReqEarly.includes('cloudflare.com')) {
+                return null;
+              }
+              // 网络层拦截：原生 HLS（video.src 直接是 m3u8）不走 XHR/fetch，JS hook 看不到，
+              // 这里能抓到所有 m3u8/mp4 请求。只记地址，不碰 @State（可能不在 UI 线程）。
+              // 无后缀的也报：播放器可能在跨域 iframe 里（页面 JS 钩子看不到它），流地址又无后缀，
+              // 只认后缀就全漏了。静态资源（css/js/图片/字体/html/json）排除，避免把所有请求都报上来；
+              // 报上来后抓取时拉正文认是不是清单（r81 的 needPlaylist），不是清单的自然拿不到时长、不会被当主视频。
+              const hasMediaExt: boolean = /\.(m3u8|mp4|webm|mov)(\?|#|$)/i.test(reqUrl);
+              const hasStaticExt: boolean =
+                /\.(css|js|mjs|png|jpg|jpeg|gif|webp|svg|ico|woff|woff2|ttf|otf|html|htm|json|xml|map)(\?|#|$)/i.test(reqUrl);
+              // 明显不是媒体的接口/统计/埋点不报，避免把已捕获列表和抓取候选灌满
+              const lowerReq: string = reqUrl.toLowerCase();
+              const isNonMediaEndpoint: boolean = lowerReq.includes('/api/') || lowerReq.includes('/ajax/') ||
+                lowerReq.includes('/track') || lowerReq.includes('/analytics') ||
+                lowerReq.includes('/beacon') || lowerReq.includes('/collect') ||
+                lowerReq.includes('google-analytics') || lowerReq.includes('googletagmanager') ||
+                lowerReq.includes('/pixel');
+              if (!isNonMediaEndpoint && (hasMediaExt || !hasStaticExt)) {
+                this.onMediaFound(reqUrl, reqUrl.indexOf('.m3u8') >= 0 ? 'm3u8' : 'video', '', '');
+              }
+              // 字幕捕获：视频的字幕文件（.vtt/.srt）也记下来，方便一起下载
+              if (/\.(vtt|srt|ass)(\?|#|$)/i.test(reqUrl)) {
+                this.onMediaFound(reqUrl, 'subtitle', '', '');
+              }
+            } catch (e) {
+              // 忽略
+            }
+            return null;
+          })
+          .onLoadIntercept((event: OnLoadInterceptEvent) => {
+            try {
+              const req: WebResourceRequest = event.data;
+              if (!req.isMainFrame()) {
+                return false;
+              }
+              const target: string = req.getRequestUrl();
+              // r197：按原版 1DM（LightningWebClient.shouldOverrideLoading）改导航拦截。
+              // 原版只有一道关：问广告拦截器这条导航该不该拦（getLoadUrlResponse），拦就提示并停掉，
+              // 不拦就放行。原版没有跨站拦截——页面主框可以跳到任何域。移植版之前是 blanket 跨站拦截
+              // + 返回栈/visitedHosts/手势/点击记录/跳转器解包一堆放行层，r86–r112 一路在修 Google
+              // 误拦、Pornhub 退回 Google 被拦，都是这套自创规则造成的。本版按原版：只拦广告拦截器
+              // 命中的导航，其余全部放行（那些放行层不再需要）。
+              if (AdBlocker.getInstance().shouldBlock(target, this.currentUrl)) {
+                logInfo(`广告拦截器拦下导航: ${target.substring(0, 160)}`);
+                promptAction.showToast({ message: '已拦截广告跳转' });
+                this.restoreAfterBlock(target);
+                return true;
+              }
+              // 原版：magnet:? 交给下载监听（本版无 BT，按 M-69 的做法提示并复制链接）
+              if (target.toLowerCase().startsWith('magnet:?')) {
+                try {
+                  const data: pasteboard.PasteData = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, target);
+                  pasteboard.getSystemPasteboard().setData(data);
+                  promptAction.showToast({ message: '磁力链接需要 BT 下载，当前版本不支持；链接已复制到剪贴板' });
+                } catch (e) {
+                  promptAction.showToast({ message: '磁力链接需要 BT 下载，当前版本不支持' });
+                }
+                return true;
+              }
+              // 原版：非 http(s) 的外部协议（mailto:/tel:/sms:/intent:/market: 等）交给外部应用打开
+              // （isMailOrIntent）。blob:/data:/about:/javascript: 是页内用的，放行。
+              const lowerTarget: string = target.toLowerCase();
+              if (!lowerTarget.startsWith('http://') && !lowerTarget.startsWith('https://') &&
+                !lowerTarget.startsWith('blob:') && !lowerTarget.startsWith('data:') &&
+                !lowerTarget.startsWith('about:') && !lowerTarget.startsWith('javascript:')) {
+                if (lowerTarget.startsWith('mailto:') || lowerTarget.startsWith('tel:') ||
+                  lowerTarget.startsWith('sms:') || lowerTarget.startsWith('smsto:') ||
+                  lowerTarget.startsWith('intent:') || lowerTarget.startsWith('market:')) {
+                  try {
+                    const context: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+                    context.startAbility({
+                      action: 'ohos.want.action.viewData',
+                      uri: target
+                    }).catch((e: Error) => {
+                      promptAction.showToast({ message: '没有应用可以打开这个链接' });
+                    });
+                  } catch (e) {
+                    promptAction.showToast({ message: '没有应用可以打开这个链接' });
+                  }
+                  return true;
+                }
+                return false;
+              }
+            } catch (e) {
+              // 忽略
+            }
+            return false;
+          })
+          .onWindowNew((event: OnWindowNewEvent) => {
+            try {
+              const target: string = event.targetUrl;
+              const targetDomain: string = registrableDomain(hostOf(target));
+              const pageDomain: string = registrableDomain(hostOf(this.currentUrl));
+              if (targetDomain.length > 0 && pageDomain.length > 0 && targetDomain !== pageDomain) {
+                // 跨站新窗口（广告弹窗）：不建窗口
+                try {
+                  event.handler.setWebController(null);
+                } catch (e) {
+                  // 忽略
+                }
+                logInfo(`拦截跨站新窗口: ${target}`);
+                promptAction.showToast({ message: '已拦截弹窗到 ' + hostOf(target) });
+                return;
+              }
+              // 同站新窗口：不建新窗口，在当前页打开。
+              // 但如果是站内广告跳转器（/pop?url=…），不要真的打开它：
+              // 它只会先过一次人机验证、再跳外站，最后卡在“验证成功，正在等待响应”。
+              if (BrowserLite.isAdRedirectorUrl(target)) {
+                try {
+                  event.handler.setWebController(null);
+                } catch (e) {
+                  // 忽略
+                }
+                const inner: string = redirectorTarget(target);
+                const innerDomain: string = registrableDomain(hostOf(inner));
+                const pageDomain2: string = registrableDomain(hostOf(this.currentUrl));
+                if (inner.length > 0 && innerDomain.length > 0 && pageDomain2.length > 0 &&
+                  innerDomain === pageDomain2) {
+                  // 内层是同站真实页面：直接打开它
+                  logInfo(`弹窗跳转器直接解到内层: ${inner}`);
+                  this.loadUrlApp(inner);
+                } else {
+                  logInfo(`忽略广告跳转器弹窗: ${target}`);
+                  promptAction.showToast({ message: '已拦截广告跳转' });
+                }
+                return;
+              }
+              try {
+                event.handler.setWebController(null);
+              } catch (e) {
+                // 忽略
+              }
+              if (target.length > 0) {
+                // r179 M-18：允许新窗口开着时，同站新窗口在新标签页打开；关着时在当前页打开（原行为）
+                if (SettingsStore.getInstance().allowNewWindow) {
+                  this.openInNewTab(target);
+                } else {
+                  this.loadUrlApp(target);
+                }
+              }
+            } catch (e) {
+              // 忽略
+            }
+          })
+          .onPageBegin(() => {
+            // r254：新导航开始，网页加载进度复位到 0（进度条从头走）
+            this.pageProgress = 0;
+          })
+          .onProgressChange((event: OnProgressChangeEvent) => {
+            // r254：WebView 真实加载进度驱动进度条；到 100 自动隐藏
+            this.pageProgress = event.newProgress;
+          })
+          .onPageEnd(() => {
+            MountTrace.append('onPageEnd');
+            // r254：页面加载完，进度条走满后隐藏（补 onProgressChange 万一没报 100 的情况）
+            this.pageProgress = 100;
+            this.syncCurrentUrl();
+            // r179 M-14：查找条开着时，页面加载完按当前关键词重查一遍（跳转后高亮不丢、计数不陈旧）
+            if (this.showFindBar && this.findQuery.trim().length > 0) {
+              this.runFind(this.findQuery);
+            }
+            // r180 M-06：化妆品过滤器——页面加载完注入隐藏规则
+            this.injectCosmeticFilter();
+            // r182 M-24：允许复制粘贴选择——设置开着时注入强制选择脚本
+            this.injectSelectionCopyPaste();
+            // r183 M-25：本站强制允许文本选择/右键菜单时也注入
+            if (this.effectiveForceSelection()) {
+              try {
+                this.webController.runJavaScript(SELECTION_SCRIPT).catch(() => {});
+              } catch (e) {
+                // 忽略
+              }
+            }
+            // 抓浏览器真实 UA 给下载器：下载必须发和浏览器一样的 UA，不然会话对不上、CDN 回 403。
+            // 这里每次都取（不再只取第一次）：切桌面模式 / 改 UA 设置后，下载器的 UA 要跟着变。
+            try {
+              this.webController.runJavaScript('navigator.userAgent').then((r: string) => {
+                const ua: string = (r ?? '').replace(/^"|"$/g, '');
+                if (ua.length > 0 && ua !== HttpClient.webUserAgent) {
+                  HttpClient.webUserAgent = ua;
+                  logInfo(`浏览器 UA 已同步给下载器: ${ua.substring(0, 60)}`);
+                }
+              }).catch(() => {
+                // 抓不到就用默认 UA
+              });
+            } catch (e) {
+              // 忽略
+            }
+            // 页面加载完再探一次：标题/正文认“验证页 / 浏览器不受支持”，
+            // 同时把 performance 里已经拉过的 m3u8/mp4 补进嗅探结果（钩子注入前播放器已经拉过的那些）
+            this.probePageAfterLoad();
+            // 真沉浸：顶部安全区注入（持久化监听方案，见 injectTopInset），SPA 跳转也不会丢；上滑时内容流过状态栏下方
+            this.injectTopInset();
+            // 本站被屏蔽（按站点设置）：直接拦掉，不加载
+            if (this.isSiteBlocked()) {
+              promptAction.showToast({ message: '该网站已被屏蔽（按站点设置）' });
+              try {
+                this.loadUrlApp('about:blank');
+              } catch (e) {
+                // 忽略
+              }
+              return;
+            }
+            // 域名→App 映射：提示用对应 App 打开
+            this.checkUrlMapping();
+            if (!this.challengePage) {
+              // 验证页上什么脚本都别注：挑战脚本要靠原生 fetch/XHR 把结果发回服务端，
+              // 被改过的函数会被指纹检测认出来（r88 的结论），弹窗拦截/密码脚本同理不掺和。
+              this.injectSniffScript();
+              // r252：延时从 DOM 读 <video> 源（播放器 JS 设 src 要时间，立刻读是空的）
+              this.scheduleDomVideoCollect();
+              this.injectHelperScripts();
+            }
+            // 记历史（隐私模式不记）
+            if (!this.incognito) {
+              const idx: number = this.tabs.findIndex((t: TabInfo) => t.id === this.currentTabId);
+              const title: string = idx >= 0 ? this.tabs[idx].title : '';
+              HistoryStore.getInstance().add(this.currentUrl, title);
+              // 保存标签页（下次启动恢复用）
+              this.saveTabs();
+            }
+            // 本页汇总：子资源失败 / 广告拦截只在这里出现一条，别再逐条刷屏
+            if (this.subFailCount > 0 || this.adBlockCount > 0) {
+              logInfo(`本页统计: 广告拦截 ${this.adBlockCount} 条，子资源加载失败 ${this.subFailCount} 个（多为被拦广告/埋点/404，不影响页面）`);
+            }
+          })
+          .onErrorReceive((event: OnErrorReceiveEvent) => {
+            // 只对“主文档”失败提示用户。
+            // 之前是所有请求都弹 toast，结果视频站/资讯站上随便一个广告、埋点、
+            // 被拦截规则挡掉的第三方资源失败都会弹一次（ERR_FAILED 最常见的来源），
+            // 页面其实好好的，却看着像“网页加载失败”。
+            try {
+              const info: string = event.error ? event.error.getErrorInfo() : '';
+              const code: number = event.error ? event.error.getErrorCode() : 0;
+              const isMain: boolean = event.request ? event.request.isMainFrame() : false;
+              if (!isMain) {
+                // 子资源失败只计数，不逐条记（被我们拦掉的广告、埋点、404 图片都会走这里，
+                // 一页能刷几百条，把真正要看的信息全顶掉）。
+                this.subFailCount++;
+                return;
+              }
+              // 打印“真正失败的那条地址”：导航在 onPageBegin 之前就挂了时，
+              // this.currentUrl 还是上一页，日志里就会把 A 站的失败记成 B 站（查错时被坑过）。
+              let failUrl: string = this.currentUrl;
+              try {
+                const reqUrl: string = event.request ? event.request.getRequestUrl() : '';
+                if (reqUrl.length > 0) {
+                  failUrl = reqUrl;
+                }
+              } catch (e3) {
+                // 取不到就用当前地址
+              }
+              logWarn(`主文档加载失败(${code}): ${info} ${failUrl}`);
+              // r254：主文档加载失败，加载已结束，进度条隐藏，不滞留
+              this.pageProgress = 0;
+              if (info.length > 0) {
+                // -102 连接被拒绝 / -105 域名解析失败：多半是域名被网络、运营商或系统风险库拦了，
+                // 不是 App 拦的（App 拦会打印“拦截跨站导航/拦截跳转器页”）。给出能操作的下一步。
+                let hint: string = '';
+                if (code === -102) {
+                  hint = '（连接被拒绝：域名可能被网络或系统风险库拦截，换个网络重试，或到设置里打开“安全 DNS（DoH）”）';
+                } else if (code === -105) {
+                  hint = '（域名解析失败：到设置里打开“安全 DNS（DoH）”再试）';
+                } else if (code === -6 || code === -7) {
+                  hint = '（连接超时：换个网络或等一会儿重试）';
+                }
+                this.toastPageError(`网页打开失败：${info}${hint}`);
+              }
+            } catch (e) {
+              // 忽略：错误回调本身出错不该影响浏览
+            }
+          })
+          .onHttpErrorReceive((event: OnHttpErrorReceiveEvent) => {
+            // 同样只看主文档：页面里的图片/脚本 404 不该弹窗
+            try {
+              const isMain: boolean = event.request ? event.request.isMainFrame() : false;
+              const code: number = event.response ? event.response.getResponseCode() : 0;
+              if (!isMain) {
+                return;
+              }
+              if (code >= 400) {
+                logWarn(`主文档返回 HTTP ${code}: ${this.currentUrl}`);
+                this.toastPageError(`网页返回 HTTP ${code}`);
+              }
+            } catch (e) {
+              // 忽略
+            }
+          })
+          .onSslErrorEventReceive((event: OnSslErrorEventReceiveEvent) => {
+            // 证书有问题一律拒绝（不提供“继续访问”入口，避免被钓鱼站利用），但要给用户提示
+            try {
+              event.handler.handleCancel();
+            } catch (e) {
+              // 忽略
+            }
+            logWarn(`HTTPS 证书错误: ${this.currentUrl}`);
+            this.toastPageError('HTTPS 证书有问题，已阻止访问');
+          })
+          .onRenderExited(() => {
+            // 渲染进程崩溃：之前是永久白屏。这里重载，但要做节流，否则崩溃→重载→再崩溃会转圈。
+            // 不读事件里的字段（各 API 版本的字段名不一致，读错就是编译错误，这里没必要）
+            logWarn('网页渲染进程退出，准备重新加载');
+            const now: number = Date.now();
+            if (now - this.lastRenderReloadAt < 8000) {
+              return;
+            }
+            this.lastRenderReloadAt = now;
+            this.toastPageError('网页渲染异常，正在重新加载');
+            try {
+              this.webController.refresh();
+            } catch (e) {
+              // 忽略
+            }
+          })
+          .onRefreshAccessedHistory(() => {
+            // r254：SPA 内部跳转不触发 onPageEnd，这里把进度复位并隐藏；
+            // 真有文档加载时 onPageBegin 会重新从 0 走，不会假进度、不会滞留。
+            this.pageProgress = 0;
+            // SPA 内部跳转（Google 搜索、B站、GitHub 的 history.pushState）：页面不重载，onPageEnd 不触发，这里补一次顶部安全区注入
+            this.injectTopInset();
+            // r89：SPA 跳转也要同步地址、把旧地址压进返回栈，不然 Pornhub 点视频后
+            // 返回栈里没有上一级，onBackPress 兜底拿不到上一页，侧滑就只剩刷新当前页。
+            this.syncCurrentUrl();
+          })
+          .onTitleReceive((event: OnTitleReceiveEvent) => {
+            // 按 currentTabId 查 tab，找不到就跳过（绝不能读可能 undefined 的 getter）
+            const idx: number = this.tabs.findIndex((t: TabInfo) => t.id === this.currentTabId);
+            if (idx < 0) {
+              return;
+            }
+            const tab: TabInfo = this.tabs[idx];
+            const updated: TabInfo = new TabInfo(tab.id, tab.url);
+            updated.title = event.title;
+            this.tabs.splice(idx, 1, updated);
+            // 人机验证页（Cloudflare “Just a moment…”）：验证期间不要拦导航、不要注入脚本，
+            // 让挑战自己跑完；否则验证请求被拦/被干扰，页面就永远停在这一页。
+            this.challengePage = BrowserLite.looksLikeChallengePage(event.title);
+            // 标题本身就是“更新浏览器”这类拦截页时立刻处理（不依赖正文探测）
+            const lowerTitle: string = (event.title ?? '').toLowerCase();
+            if (lowerTitle.includes('更新浏览器') || lowerTitle.includes('不再受支持')) {
+              this.autoFixUserAgent(event.title);
+            }
+          })
+          .onScroll((event: OnScrollEvent) => {
+            // OnScrollEvent 带 yOffset（vp）：变大=向下滚，变小=向上滚。
+            // 方向带 8vp 死区（见 scrollDirAnchorY）：单次 y 波动很小，直接比大小会反复翻转。
+            const y: number = event.yOffset;
+            if (this.scrollDirDown) {
+              if (y < this.scrollDirAnchorY - 8) {
+                this.scrollDirDown = false;
+                this.scrollDirAnchorY = y;
+              } else if (y > this.scrollDirAnchorY) {
+                this.scrollDirAnchorY = y;
+              }
+            } else {
+              if (y > this.scrollDirAnchorY + 8) {
+                this.scrollDirDown = true;
+                this.scrollDirAnchorY = y;
+              } else if (y < this.scrollDirAnchorY) {
+                this.scrollDirAnchorY = y;
+              }
+            }
+            const scrollingDown: boolean = this.scrollDirDown;
+            // 顶部条随滚动联动：页顶时更透（露出一点网页内容，接近“渐变模糊”的观感），
+            // 下滑 120vp 后变实色（保证状态栏图标清晰）。只在变化超过 5% 时刷新，避免每帧重建。
+            const ratio: number = Math.max(0, Math.min(1, y / 120));
+            if (Math.abs(ratio - this.topBarScroll) > 0.05) {
+              this.topBarScroll = ratio;
+            }
+            // 向下滚且滚出一段（>100vp）才隐藏，避免顶部轻微滚动就闪；向上滚立即恢复
+            // 只在状态翻转时调一次 animateTo，滚动过程中不重复触发
+            if (scrollingDown && !this.bottomBarHidden && y > 100) {
+              animateTo({ duration: 250, curve: Curve.EaseOut }, () => {
+                this.bottomBarHidden = true;
+              });
+            } else if (!scrollingDown && this.bottomBarHidden) {
+              animateTo({ duration: 250, curve: Curve.EaseOut }, () => {
+                this.bottomBarHidden = false;
+              });
+            }
+            // 标题栏随滚动隐藏：与底部栏同一套阈值（下滑超 100vp 藏、上滑立即现），
+            // 独立判断、不依赖 bottomBarHidden，避免两者状态错开后标题栏卡住；
+            // Web 没有 ArkUI 的 Scroller，bindToScrollable 绑不上，改用 onScroll 手动联动。
+            if (scrollingDown && y > 100 && !this.titleBarHiddenByScroll) {
+              this.titleBarHiddenByScroll = true;
+            } else if (!scrollingDown && this.titleBarHiddenByScroll) {
+              this.titleBarHiddenByScroll = false;
+            }
+          })
+          // r181 M-10：视频全屏时按设置转横屏，退出全屏恢复竖屏
+          .onFullScreenEnter((event: FullScreenEnterEvent) => {
+            if (SettingsStore.getInstance().playVideoLandscape) {
+              this.setVideoOrientation(true);
+            }
+          })
+          .onFullScreenExit(() => {
+            if (SettingsStore.getInstance().playVideoLandscape) {
+              this.setVideoOrientation(false);
+            }
+          })
+          .domStorageAccess(true)
+          .databaseAccess(true)
+          .mediaPlayGestureAccess(false)
+          .javaScriptAccess(this.effectiveJavascript())
+          .imageAccess(this.effectiveImageAccess())
+          .zoomAccess(this.effectiveForceZoom())
+          .darkMode(SettingsStore.getInstance().webDarkMode ? WebDarkMode.On : WebDarkMode.Off)
+          .textZoomRatio(this.appliedTextSize)
+          // r179 M-07：文字重排（窄屏自动放大过小文字）
+          .textAutosizing(SettingsStore.getInstance().textReflow)
+          .width('100%').height('100%')
+          // r178 M-03：记 Web 宽度（右边缘判定用）+ 边缘滑动切标签
+          .onAreaChange((oldValue: Area, newValue: Area) => {
+            const w: number = Number(newValue.width);
+            if (!isNaN(w) && w > 0) {
+              this.webWidthVp = w;
+            }
+          })
+          .onTouch((event: TouchEvent) => {
+            this.handleEdgeSwipeTouch(event);
+          })
+          }
+          .width('100%')
+          .layoutWeight(1)
+        }
+        .width('100%')
+        .height('100%')
+        // 只向下扩展：内容从状态栏下方开始，不铺到状态栏下面（沉浸顶部已取消）
+        .expandSafeArea([SafeAreaType.SYSTEM, SafeAreaType.CUTOUT], [SafeAreaEdge.BOTTOM])
+      } else {
+        Text('浏览器加载中…')
+          .width('100%').height('100%')
+          .textAlign(TextAlign.Center)
+          .expandSafeArea([SafeAreaType.SYSTEM, SafeAreaType.CUTOUT], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
+      }
+
+      // r236：隐藏的取流 WebView——只给 NavWebFetcher 用真实导航拉 HLS 清单（loadUrl 带
+      // Referer，走浏览器自己的网络栈，不走 CORS）。透明、不拦截触摸，不参与浏览；
+      // onPageEnd 导航完成时通知 NavWebFetcher 读当前文档正文。挂不上时 HLS 清单退回
+      // WebView fetch（CORS 时有时无）。
+      // r238：1x1 不行——用户 11:21 日志里导航直接落在 arkweb-error://webdata/（错误页），
+      // 1x1 的 WebView 渲染器起不来、导航失败。改成真尺寸（366x400）放左上角、透明，
+      // 渲染器正常初始化；仍不拦截触摸。另加 onErrorReceive / onHttpErrorReceive，
+      // 导航失败时把真实错误码记下来、正在等的取流立刻失败（不用等 30 秒超时）。
+      Web({ src: 'about:blank', controller: this.navWebController })
+        .width(366)
+        .height(400)
+        .opacity(0)
+        .hitTestBehavior(HitTestMode.None)
+        .position({ x: 0, y: 0 })
+        .onControllerAttached(() => {
+          NavWebFetcher.setController(this.navWebController);
+        })
+        .onPageEnd(() => {
+          NavWebFetcher.onPageEnd();
+        })
+        .onErrorReceive((event: OnErrorReceiveEvent) => {
+          try {
+            const url: string = event.request.getRequestUrl();
+            const code: number = event.error.getErrorCode();
+            const info: string = event.error.getErrorInfo();
+            NavWebFetcher.onNavError(code, info, url);
+          } catch (e) {
+            // 读不到错误详情也不阻塞
+          }
+        })
+        .onHttpErrorReceive((event: OnHttpErrorReceiveEvent) => {
+          try {
+            const url: string = event.request.getRequestUrl();
+            const code: number = event.response.getResponseCode();
+            NavWebFetcher.onHttpError(code, url);
+          } catch (e) {
+            // 读不到也不阻塞
+          }
+        })
+
+
+
+      // 快捷方式条（对应原 1DM 的快捷菜单条）
+      if (this.shortcuts.length > 0) {
+        Scroll() {
+          Row({ space: 8 }) {
+            ForEach(this.shortcuts, (item: ShortcutItem) => {
+              Button(item.title).padding({ left: 18, right: 18 }).backgroundColor(item.color).height(32).fontSize(13).onClick(() => {
+                this.goToAddress(item.url);
+              }).systemMaterial(Theme.material())
+            })
+            Button() {
+              SymbolGlyph($r('sys.symbol.plus')).fontSize(20).fontColor([Theme.text()])
+            }.border({ width: 1, color: Theme.controlBorder() }).width(36).height(32).onClick(() => {
+              this.addCurrentPageShortcut();
+            }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
+        Button() {
+              SymbolGlyph($r('sys.symbol.gearshape')).fontSize(20).fontColor([Theme.text()])
+            }.border({ width: 1, color: Theme.controlBorder() }).height(32).onClick(() => {
+              NavStore.push('Shortcuts');
+            }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)}
+        }.scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off).width('100%')
+          .padding({ top: 8, bottom: 8, left: 16, right: 16 })
+          // 这一条要吃掉点击：它是 Stack 的直接子节点，Default 会挡住下面的 Web，
+          // 否则点快捷方式时网页也会收到同一笔点击
+          .hitTestBehavior(HitTestMode.Default)
+          .position({ x: 0, y: Math.max(this.topInsetVp, 36) })
+      }
+
+      // 底部栏：原生 Tabs（barPosition: End）承载底栏，TabBar 用沉浸光感材质。
+      // 这里刻意不再用“整屏 Column + hitTestBehavior(Transparent)”包住底栏：
+      // Transparent 不阻塞兄弟节点，点底栏按钮时网页会同时收到点击——
+      // 表现就是点放大镜除了抓取，还会顺带触发网页自己的订阅/登录浮层。
+      // 现在底栏是 Stack 的直接子节点并设 Default，只在底栏范围内挡住网页，网页其余区域照常可点。
+      // （r254 进度条：底栏外又包了一层 Column 装进度线，Column 才是 Stack 的直接子节点，Default 挂在 Column 上，拦截范围不变。）
+      // r254（更正：进度条放底部）：网页加载进度条改贴底部工具栏上方边缘。
+      // Column 包住进度线 + Tabs，Stack 的 alignContent(Bottom) 让整组贴底；
+      // 进度线 3vp，轨道透明，蓝色填充，宽度 = onProgressChange 真实进度；0 或 100 时隐藏，不占位。
+      // 滚动隐藏/淡出与点击拦截挂在 Column 上，进度线跟底栏一起滑出/淡出。
+      // r373：地址栏放底部时，地址行作为本 Column 的第一行停靠在进度线与
+      // 工具栏胶囊之上（Safari 式底部地址栏）：与顶部同款 topShieldColor
+      // 底带（输入框内部配色本来就按 isPageDark 对着这块底色设计，不用改），
+      // 整组共用 bottomBarHidden 的平移/淡出与 hitTest 拦截——滚动隐藏时
+      // 地址行跟工具栏一起滑出，点按也不会穿透到下面的网页。
+      Column() {
+        if (this.addressBarAtBottom) {
+          Column() {
+            this.addressBarRow(true)
+          }
+          .width('100%')
+          .backgroundColor(this.topShieldColor)
+        }
+        Row() {
+          Row()
+            .width(`${this.pageProgress}%`)
+            .height(3)
+            .backgroundColor('#007AFF')
+        }.width('100%').height(3).backgroundColor(Color.Transparent)
+        .visibility(this.pageProgress > 0 && this.pageProgress < 100 ? Visibility.Visible : Visibility.None)
+        Tabs({ barPosition: BarPosition.End }) {
+          TabContent() {
+            Column() {}.width('100%').height('100%')
+          }.tabBar(this.bottomTabItem($r('app.media.ic_download'), '', 0, true))
+          TabContent() {
+            Column() {}.width('100%').height('100%')
+          }.tabBar(this.bottomTabItem($r('app.media.ic_search'), this.foundMediaLinks.length > 0 ? `${this.foundMediaLinks.length}` : '', 1, true))
+          TabContent() {
+            Column() {}.width('100%').height('100%')
+          }.tabBar(this.bottomTabItem($r('sys.symbol.square_and_square'), this.tabs.length > 0 ? `${this.tabs.length}` : '', 2))
+          TabContent() {
+            Column() {}.width('100%').height('100%')
+          }.tabBar(this.bottomTabItem($r('app.media.ic_hamburger'), '', 3, true))
+        }
+        .barOverlap(true)
+        .barFloatingStyle({
+          // 底部 TabBar 是少数“材质真正生效”的位置（官方 FAQ：只有 Navigation 标题栏和 barPosition=End 的 TabBar 会渲染材质）。
+          // 强度跟设置里的“材质强度”联动；applyShadow 关掉，投影由胶囊自己控制。
+          systemMaterial: Theme.barMaterial(),
+          // 胶囊左右各留 24vp（约等于原来 92% 宽），不能用百分比
+          barSideMargin: 24,
+          // 胶囊离 Tabs 底边 = max(底部避让, 28) + 8vp，胶囊底部正好停在系统小横条上方 8vp，不掉出屏幕、不重叠
+          barBottomMargin: Math.max(this.bottomInsetVp, 28) + 8,
+          // 浮动栏自带的底部渐隐遮罩（mask）默认是白的，会蒙白胶囊下方的网页文字；设成透明关掉它
+          maskColor: Color.Transparent
+        })
+        .width('100%')
+        // 固定高：76（胶囊/底栏本身）+ max(底部避让, 28)（底部安全区），紧贴屏幕物理底边，不被挤出屏幕
+        .height(76 + Math.max(this.bottomInsetVp, 28))
+        }
+        .width('100%')
+        // 滚动隐藏：下移滑出屏幕 + 淡出；恢复时平滑回来（挂在外层 Column 上，进度线跟底栏一起动）
+        // r373：地址栏放底部时整组高多出地址行 56vp，下移量同步加大（150→230），保证地址行也全滑出、不留边
+        .translate({ y: this.bottomBarHidden ? (this.addressBarAtBottom ? 230 : 150) : 0 })
+        .opacity(this.bottomBarHidden ? 0 : 1)
+        // 底栏范围内吃掉点击，不传给下面的 Web
+        .hitTestBehavior(HitTestMode.Default)
+
+      // r178 M-04：关闭标签撤销条（5 秒内可点“撤销”恢复刚关的标签）
+      if (this.showUndoBar) {
+        Row({ space: 12 }) {
+          Text(this.undoBarText)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .fontSize(14)
+            .fontColor($r('sys.color.font_primary'))
+            .layoutWeight(1)
+          Button('撤销').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(32).fontSize(14)
+            .backgroundColor('rgba(128, 128, 128, 0.18)').fontColor($r('sys.color.font_primary')).borderRadius(16)
+            .onClick(() => {
+              this.undoCloseTab();
+            }).systemMaterial(Theme.material())
+        }
+        .width('92%')
+        .height(48)
+        .padding({ left: 16, right: 16 })
+        .backgroundColor(Theme.background())
+        .borderRadius(24)
+        .align(Alignment.Bottom)
+        // r373：地址栏放底部时底部 chrome 高多出地址行 56vp，撤销条同步上移避让，不被地址行盖住
+        .margin({ bottom: 76 + Math.max(this.bottomInsetVp, 28) + 12 + (this.addressBarAtBottom ? 56 : 0) })
+        .shadow({ radius: 12, color: 'rgba(0, 0, 0, 0.18)', offsetY: 4 })
+      }
+
+      // r179 M-14：页内查找条（贴在底栏上方，与撤销条同一位置）
+      if (this.showFindBar) {
+        Row({ space: 8 }) {
+          TextInput({ placeholder: '查找页内', text: this.findQuery })
+            .layoutWeight(1)
+            .height(40)
+            .fontSize(15)
+            .backgroundColor('transparent')
+            .onChange((v: string) => {
+              this.findQuery = v;
+              this.runFind(v);
+            })
+          Text(this.findResult)
+            .fontSize(13)
+            .fontColor(Theme.muted())
+            .width(48)
+            .textAlign(TextAlign.Center)
+          Button('↑').border({ width: 1, color: Theme.controlBorder() }).systemMaterial(Theme.material()).width(40).height(36).fontSize(16)
+            .backgroundColor('rgba(128, 128, 128, 0.18)').fontColor($r('sys.color.font_primary')).borderRadius(18)
+            .onClick(() => {
+              this.findNav(-1);
+            })
+          Button('↓').border({ width: 1, color: Theme.controlBorder() }).systemMaterial(Theme.material()).width(40).height(36).fontSize(16)
+            .backgroundColor('rgba(128, 128, 128, 0.18)').fontColor($r('sys.color.font_primary')).borderRadius(18)
+            .onClick(() => {
+              this.findNav(1);
+            })
+          // r290：查找条 ✕ 已按用户要求删除；关闭走侧滑返回（closeTopDialog 已接同一回调 closeFindBar）
+        }
+        .width('92%')
+        .height(48)
+        .padding({ left: 12, right: 12 })
+        .backgroundColor(Theme.background())
+        .borderRadius(24)
+        .align(Alignment.Bottom)
+        // r373：同撤销条——地址栏放底部时上移 56vp 避让底部地址行
+        .margin({ bottom: 76 + Math.max(this.bottomInsetVp, 28) + 12 + (this.addressBarAtBottom ? 56 : 0) })
+        .shadow({ radius: 12, color: 'rgba(0, 0, 0, 0.18)', offsetY: 4 })
+      }
+
+      // r181 M-09：页内视频预览层（全屏，播嗅探到的视频地址，不下载）
+      if (this.showVideoPreview) {
+        Column() {
+          Row() {
+            Text('视频预览').fontSize(16).fontWeight(FontWeight.Bold)
+              .fontColor($r('sys.color.font_primary')).layoutWeight(1)
+            // r290：预览层 ✕ 已按用户要求删除；关闭走侧滑返回（closeTopDialog 已接同一回调 closeVideoPreview）
+          }.width('100%').padding({ left: 16, right: 16, top: Math.max(this.topInsetVp, 36) + 12, bottom: 8 })
+          Video({ src: this.previewVideoUrl, controller: this.previewVideoController })
+            .autoPlay(true)
+            .controls(true)
+            .width('100%')
+            .layoutWeight(1)
+            .backgroundColor(Color.Black)
+          Text(this.previewVideoUrl).fontSize(12).fontColor(Theme.muted())
+            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+            .width('100%').padding({ left: 16, right: 16, top: 8, bottom: Math.max(this.bottomInsetVp, 28) + 16 })
+        }
+        .width('100%')
+        .height('100%')
+        .backgroundColor(Theme.background())
+        .align(Alignment.Center)
+      }
+
+
+      // 阅读模式：干净的正文阅读页
+      if (this.readingMode) {
+        Column() {
+          Row() {
+            Text('阅读模式').fontSize(18).fontWeight(FontWeight.Bold)
+            Blank()
+            Button('关闭').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(32).fontSize(13)
+              .backgroundColor('rgba(128, 128, 128, 0.18)').fontColor($r('sys.color.font_primary')).borderRadius(20)
+              .onClick(() => {
+              this.readingMode = false;
+            }).systemMaterial(Theme.material())
+          }.padding({ left: 16, right: 16, top: 12, bottom: 12 })
+          Scroll() {
+            Text(this.readingContent.length > 0 ? this.readingContent : '未提取到正文内容')
+              .fontSize(16)
+              .fontColor(Theme.text())
+              .padding(16)
+          }.layoutWeight(1)
+        }
+        .width('100%')
+        .height('100%')
+        // themeTick 在这里读到：光感切主题时自增，build 重画整页颜色
+        .padding({ top: Immersive.statusBarHeightVp, bottom: Immersive.navBarHeightVp })
+        .backgroundColor(this.themeTick >= 0 ? Theme.background() : Theme.background())
+      }
+
+
+    }
+    // 底部对齐：底部栏直接贴底（不再靠整屏容器把它推到下面），网页仍占满整层
+    .alignContent(Alignment.Bottom)
+    .backgroundColor(Theme.background())
+    // 根 Stack 也扩展安全区：只给内层 Web 加 expandSafeArea 不够，根容器不扩展，子组件仍会被卡在状态栏底边
+      .expandSafeArea([SafeAreaType.SYSTEM, SafeAreaType.CUTOUT], [SafeAreaEdge.BOTTOM])
+  }
+
+  /** 注入辅助脚本：弹窗拦截 + 密码检测 + 已保存密码自动填 */
+  private injectHelperScripts(): void {
+    const settings: SettingsStore = SettingsStore.getInstance();
+    const site: SiteSettings | null = SiteSettingsStore.getInstance().getForUrl(this.currentUrl);
+    const blockPopups: boolean = site && site.popupBlock !== null ? site.popupBlock : settings.blockPopups;
+    try {
+      if (blockPopups) {
+        this.webController.runJavaScript(AdBlocker.popupBlockScript).catch(() => {
+          // 忽略
+        });
+      }
+      if (settings.savePasswords) {
+        this.webController.runJavaScript(PASSWORD_SCRIPT).catch(() => {
+          // 忽略
+        });
+        this.autofillSavedPassword();
+      }
+    } catch (e) {
+      logWarn(`注入辅助脚本失败: ${(e as Error).message}`);
+    }
+  }
+
+  /** 已保存密码自动填：有保存过的账号就填进登录框 */
+  private autofillSavedPassword(): void {
+    if (this.incognito) {
+      return;
+    }
+    try {
+      const host: string = BrowserLite.hostOf(this.currentUrl);
+      if (host.length === 0) {
+        return;
+      }
+      const usernames: string[] = PasswordStore.getInstance().getUsernames(host);
+      if (usernames.length === 0) {
+        return;
+      }
+      const username: string = usernames[0];
+      PasswordStore.getInstance().getPassword(host, username).then((password: string) => {
+        if (password.length === 0) {
+          return;
+        }
+        const script: string = `(function(){var u=${JSON.stringify(username)};var p=${JSON.stringify(password)};` +
+          `var pwd=document.querySelector('input[type="password"]');if(!pwd)return;` +
+          `var usr=document.querySelector('input[type="text"],input[type="email"],input[name*="user" i]');` +
+          `if(usr)usr.value=u;pwd.value=p;})();`;
+        this.webController.runJavaScript(script).catch(() => {
+          // 忽略
+        });
+      });
+    } catch (e) {
+      // 忽略
+    }
+  }
+
+  /** 登录表单提交：问用户是否保存密码（JS 桥回调不在 UI 线程，推迟到主线程处理） */
+  private onLoginForm(host: string, username: string, password: string): void {
+    if (!SettingsStore.getInstance().savePasswords || this.incognito) {
+      return;
+    }
+    if (PasswordStore.getInstance().hasPassword(host, username)) {
+      return;
+    }
+    this.pendingPasswordHost = host;
+    this.pendingPasswordUsername = username;
+    this.pendingPasswordValue = password;
+    setTimeout(() => {
+      this.openPasswordPrompt();
+    }, 0);
+  }
+
+  /** 保存待确认的密码 */
+  private savePendingPassword(): void {
+    const host: string = this.pendingPasswordHost;
+    const username: string = this.pendingPasswordUsername;
+    const password: string = this.pendingPasswordValue;
+    this.showPasswordPrompt = false;
+    this.pendingPasswordHost = '';
+    this.pendingPasswordUsername = '';
+    this.pendingPasswordValue = '';
+    if (host.length === 0 || username.length === 0 || password.length === 0) {
+      return;
+    }
+    PasswordStore.getInstance().savePassword(host, username, password).then(() => {
+      promptAction.showToast({ message: '密码已保存' });
+    }).catch((e: Error) => {
+      logWarn(`保存密码失败: ${e.message}`);
+    });
+  }
+
+  /** 切换隐私模式（重新挂载 Web 生效，当前页会重载） */
+  private toggleIncognito(): void {
+    this.incognito = !this.incognito;
+    this.webReady = false;
+    setTimeout(() => {
+      this.webReady = true;
+    }, 100);
+    promptAction.showToast({ message: this.incognito ? '已开启隐私模式' : '已关闭隐私模式' });
+  }
+
+  /** r254：收藏/取消收藏当前页（底部菜单“收藏”） */
+  private async toggleBookmarkCurrentPage(): Promise<void> {
+    const store: BookmarkStore = BookmarkStore.getInstance();
+    const existing = store.getAll().find((b) => b.url === this.currentUrl);
+    if (existing) {
+      await store.remove(existing.id);
+      promptAction.showToast({ message: '已取消收藏' });
+      return;
+    }
+    const idx: number = this.tabs.findIndex((t: TabInfo) => t.id === this.currentTabId);
+    const title: string = idx >= 0 && this.tabs[idx].title.length > 0
+      ? this.tabs[idx].title : BrowserLite.hostOf(this.currentUrl);
+    await store.add(title, this.currentUrl);
+    promptAction.showToast({ message: '已收藏' });
+  }
+
+  /** r254：复制当前链接（底部菜单“复制”） */
+  private async copyCurrentLink(): Promise<void> {
+    try {
+      const data: pasteboard.PasteData =
+        pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, this.currentUrl);
+      await pasteboard.getSystemPasteboard().setData(data);
+      promptAction.showToast({ message: '已复制链接' });
+    } catch (e) {
+      promptAction.showToast({ message: '复制失败' });
+    }
+  }
+
+  /** 切换桌面模式（换桌面 UA 并重载当前页） */
+  private toggleDesktopMode(): void {
+    this.desktopMode = !this.desktopMode;
+    this.applyUserAgent();
+    try {
+      this.loadUrlApp(this.currentUrl);
+    } catch (e) {
+      // 忽略
+    }
+    promptAction.showToast({ message: this.desktopMode ? '已切换桌面版' : '已切换移动版' });
+  }
+
+  private static hostOf(url: string): string {
+    try {
+      const parts: string[] = url.split('/');
+      return parts.length >= 3 ? parts[2].split(':')[0].toLowerCase() : '';
+    } catch (e) {
+      return '';
+    }
+  }
+
+  /** 页面加载完后用控制器拿真实地址，同步地址栏和标签页（站内跳转后地址栏会变） */
+  private syncCurrentUrl(): void {
+    try {
+      const url: string = this.webController.getUrl();
+      if (url.length === 0 || url === 'about:blank' || url === this.currentUrl) {
+        return;
+      }
+      const prevUrl: string = this.currentUrl;
+      this.currentUrl = url;
+      this.addressText = url;
+      const idx: number = this.tabs.findIndex((t: TabInfo) => t.id === this.currentTabId);
+      if (idx >= 0) {
+        const tab: TabInfo = this.tabs[idx];
+        const updated: TabInfo = new TabInfo(tab.id, url);
+        updated.title = tab.title;
+        // 返回栈：新地址是前进导航才压旧地址；回退导航（isGoingBack）不压，
+        // 不然回退一次栈里又多一条，来回兜圈。旧地址为空/和新地址相同/和栈顶重复的不压。
+        updated.history = tab.history.slice();
+        if (!this.isGoingBack && prevUrl.length > 0 && prevUrl !== 'about:blank' &&
+          prevUrl !== url && updated.history[updated.history.length - 1] !== prevUrl) {
+          updated.history.push(prevUrl);
+          if (updated.history.length > 50) {
+            updated.history.splice(0, updated.history.length - 50);
+          }
+        }
+        this.tabs.splice(idx, 1, updated);
+      }
+      this.isGoingBack = false;
+      // r221 换页面了：广告跳转/跟踪中间页不清空嗅探记录（回到原站还能抓到主视频）；
+      // 回到正在嗅探的那个页面也不清；真正换到别的页面才清（修 hotntubes 主视频被清掉）。
+      if (!BrowserLite.isAdHopUrl(url) && !BrowserLite.samePageUrl(url, this.sniffPageUrl)) {
+        this.foundMediaLinks = [];
+        this.pageMaxVideoDuration = 0;
+        this.sniffLogSeen.clear();
+        this.domVideoSrcSeen.clear();
+        this.sniffLogCount = 0;
+        this.sniffSuppressedCount = 0;
+        this.sniffSummaryLogged = false;
+        this.subFailCount = 0;
+        this.adBlockCount = 0;
+        this.adBlockLogged = 0;
+        this.sniffPageUrl = url;
+      }
+      // 记下访问过的 host（返回导航放行用）
+      const visitedHost: string = hostOf(this.currentUrl);
+      if (visitedHost.length > 0) {
+        this.visitedHosts.add(visitedHost);
+      }
+      // 地址变了：目标站点需要的 UA 和当前下发的不一致就先换（Google ↔ Cloudflare 站点互跳时会用到）
+      this.ensureUserAgentFor(this.currentUrl);
+      // r219：地址一变立刻存标签（连返回栈一起），别等 onPageEnd——点进新页面后立刻划掉应用，
+      // 页面还没加载完、onPageEnd 没触发，存的还是旧地址，恢复后没有返回栈，侧滑只能回下载列表。
+      this.saveTabs();
+    } catch (e) {
+      logWarn(`同步地址失败: ${(e as Error).message}`);
+    }
+  }
+
+  /**
+   * r90：拦截导航后把页面拉回来。
+   * onLoadIntercept 返回 true 只停了网络加载，文档在导航开始时已经卸掉——
+   * 地址栏变成被拦的地址、页面一片空白（MissAV 点播放走 /pop?url=广告站就是这路）。
+   * 100ms 后看地址栏是不是真变成了被拦的地址：是才恢复（没提交就不动，避免多余后退/重载）。
+   * 先试 backward()（前进后退缓存恢复，保留播放状态），不行再整页重载 currentUrl。
+   */
+  private restoreAfterBlock(blockedUrl: string): void {
+    setTimeout(() => {
+      try {
+        const now: string = this.webController.getUrl();
+        if (now.length === 0 || !sameUrl(now, blockedUrl)) {
+          return;
+        }
+        if (this.webController.accessBackward()) {
+          // 回退导航：置位后 syncCurrentUrl 不把空白的 /pop 地址压进返回栈
+          this.isGoingBack = true;
+          this.webController.backward();
+          return;
+        }
+      } catch (e) {
+        // 忽略，走重载
+      }
+      if (this.currentUrl.length > 0 && this.currentUrl !== 'about:blank') {
+        this.loadUrlApp(this.currentUrl);
+      }
+    }, 100);
+  }
+
+  /** 顶部安全区注入（持久化监听方案 + 贴顶固定元素避让 + 通用网页适配）：给 body 加 padding-top + box-sizing，
+   * （3.1.73 起改回 body，避免部分网站根元素计算偏移；MutationObserver 同时监听 body 属性，SPA 改 body class/style 导致留白丢失时也能补回）；再挂一个轻量 MutationObserver，
+   * 监听 head 子节点与根元素/body 属性，一旦 style 标签被移除或 padding 被重置就自动补上；apply() 里顺手清理旧版残留的实心护盾 div #onedm-top-shield（3.1.73 已删除该垫片，恢复真沉浸）。
+   * 另有 adjustFixedHeaders()：扫描 position 为 fixed/sticky/absolute 的贴顶元素——顶边在状态栏区内（-2 ~ topPx-4）的可见块级元素都下移至状态栏正下方
+   * （absolute 也纳入：很多站（如 pornhub 移动端 #mobileHeader）顶栏是 absolute;top:0，fixed/sticky 扫不到它，且 body padding-top 推不动它；absolute 另加防线——高超过半个视口的整屏层（如全屏遮罩/背景层）跳过，顶栏不会那么高；
+   * 下移用独立的 CSS translate 属性（translate: 0 topPx px），不碰 transform——很多站用 transform 做顶栏显隐/滑动（如 pornhub 的 transition:transform），直接改 transform !important 会盖住它、导致顶栏藏不起来一直悬浮；data-hm-shifted="1" 标记防重复），不按标签名/宽度过滤；
+   * focusin（输入框获焦）与 resize（输入法弹出视口变化）时各在 50ms/200ms 触发一次。
+   * fixViewport()：缺 maximum-scale=1.0 时统一规范为 width=device-width, initial-scale=1.0, maximum-scale=1.0（forceZoom 开时不锁 maximum-scale，只补 width=device-width）；
+   * style 标签另锁横向（html 宽 100vw、body 宽 100% 且 max-width 100vw、overflow-x:hidden）。
+   * detectPageTheme()：读 body 与顶部导航栏的实际计算背景色判亮度（跳过透明元素，直到拿到不透明背景才停），经 JSInterface.onPageThemeDetected(isDark, bgHex) 上报，
+   * 状态栏与底栏图标按网页实际深浅反色，顶部实底护盾同步染成顶栏实测色；MutationObserver 回调里 adjust/detect 走 100ms 节流，异步加载的深色顶栏也能及时反白。
+   * 上滑时内容直接流过状态栏下方（padding 只顶住初始位置，滚动不受影响；无任何实心遮挡层）。onPageEnd 与 onRefreshAccessedHistory 都调它。 */
+  /**
+   * 注入的最小脚本：页面深浅检测（给状态栏图标反色）+ 宽页面纠正。
+   *
+   * 3.1.80-r25 起这里不再改页面布局：
+   *  - 不再给 body 加 padding（会让页脚悬空、留白缝，点输入框还会把浮层挤没）；
+   *  - 不再 translate 贴顶元素、不再改写 viewport；
+   *  - 顶部沉浸交给 ArkUI：Web 铺满整屏，状态栏那条用 35% 的页面顶栏色薄纱压一下亮度。
+   */
+  private injectTopInset(): void {
+    try {
+      const script: string =
+        `(function(){` +
+        `var TOP=${this.topInsetVp};` +
+        `window.__onedmTopPx=TOP;` +
+        `function parseRGB(s){` +
+        `try{var a=s.indexOf('(');var b=s.lastIndexOf(')');if(a<0||b<=a){return null;}var p=s.substring(a+1,b).split(',');var r=parseFloat(p[0]);var g=parseFloat(p[1]);var b2=parseFloat(p[2]);var al=p.length>3?parseFloat(p[3]):1;if(isNaN(r)||isNaN(g)||isNaN(b2)){return null;}return{r:r,g:g,b:b2,a:isNaN(al)?1:al};}catch(e){return null;}` +
+        `}` +
+        `function bgOf(el){` +
+        `try{if(!el){return null;}var cs=window.getComputedStyle(el);if(!cs){return null;}return parseRGB(cs.backgroundColor);}catch(e){return null;}` +
+        `}` +
+        `function detectPageTheme(){` +
+        `try{` +
+        `var topPx=window.__onedmTopPx;if(typeof topPx!=='number'){topPx=TOP;}` +
+        `var topBg=null;` +
+        `var els=document.querySelectorAll('header,nav,[role="banner"],[class*="header"],[class*="Header"],[id*="header"],[class*="nav"]');` +
+        `var lim=els.length<40?els.length:40;` +
+        `for(var i=0;i<lim;i++){` +
+        `var el=els[i];var cs=window.getComputedStyle(el);if(!cs){continue;}` +
+        `var pos=cs.position;if(pos!=='fixed'&&pos!=='sticky'){continue;}` +
+        `var r=el.getBoundingClientRect();if(r.top<topPx&&r.height>0){var bg=bgOf(el);if(bg&&bg.a>0.5){topBg=bg;break;}}` +
+        `}` +
+        `var bodyBg=bgOf(document.body);if(!bodyBg||bodyBg.a<=0){bodyBg=bgOf(document.documentElement);}` +
+        `var eff=topBg||bodyBg;if(!eff||eff.a<=0){eff={r:255,g:255,b:255,a:1};}` +
+        `var hx=function(n){var h=Math.round(n).toString(16);return h.length<2?'0'+h:h;};` +
+        `var bgHex='#'+hx(eff.r)+hx(eff.g)+hx(eff.b);` +
+        `var isDark=(0.299*eff.r+0.587*eff.g+0.114*eff.b)<128;` +
+        `if(window.JSInterface&&window.JSInterface.onPageThemeDetected){window.JSInterface.onPageThemeDetected(isDark,bgHex);}` +
+        `}catch(e){}` +
+        `}` +
+        // 宽页面纠正：有些站没有 viewport 或写死宽度，会用 980px 布局导致需要左右拖。
+        // 只在“确实比窗口宽 15% 以上”时补一条标准 viewport，不影响 Google 这类本来正常的页面。
+        `function fixPageWidth(){` +
+        `try{` +
+        `var iw=window.innerWidth||0;if(iw<=0){return;}` +
+        `var de=document.documentElement;` +
+        `var sw=de?de.scrollWidth:0;` +
+        `var m=document.querySelector('meta[name="viewport"]');` +
+        `var c=m?(m.getAttribute('content')||''):'';` +
+        // 两种情况都要修：①没有 viewport；②viewport 写死了宽度（width=980 这类桌面布局）
+        `var badMeta=(!m)||(c.indexOf('width=device-width')<0);` +
+        `var tooWide=sw>iw*1.05;` +
+        // r150：布局视口本身太宽（innerWidth 远大于屏幕宽，页面按 980px 桌面布局渲染、整页约 2 倍宽，
+        // 文档并不溢出所以 tooWide 是假、诊断从不报、监听器也不触发）。直接按屏幕宽判断，
+        // 不管 meta 写没写对都重写一遍；只在内容真的变了才 set，避免反复触发监听器。
+        `var scrW=(window.screen&&window.screen.width)||0;if(scrW<=0){scrW=(window.visualViewport&&window.visualViewport.width)||iw;}` +
+        `var wideVp=scrW>0&&iw>scrW*1.1;` +
+        `if((badMeta&&tooWide)||wideVp){` +
+        `if(!m){m=document.createElement('meta');m.setAttribute('name','viewport');(document.head||document.documentElement).appendChild(m);}` +
+        `if((m.getAttribute('content')||'')!=='width=device-width, initial-scale=1'){m.setAttribute('content','width=device-width, initial-scale=1');}` +
+        `}` +
+        // meta 没问题但页面还是超宽（有元素定宽溢出，pornhub 就是这种）：直接禁掉横向滚动。
+        // 站点自己常写 `html{overflow-x:visible}`，普通赋值压不住，必须 setProperty(...,'important')；
+        // 同时给 html/body 加 max-width:100vw，防止个别定宽块把整页撑宽。
+        `if(tooWide||wideVp||((document.body&&document.body.scrollWidth||0)>iw*1.05)){` +
+        `try{var de2=document.documentElement;if(de2){de2.style.setProperty('overflow-x','hidden','important');de2.style.setProperty('max-width','100vw','important');}}catch(e){}` +
+        `try{if(document.body){document.body.style.setProperty('overflow-x','hidden','important');document.body.style.setProperty('max-width','100vw','important');}}catch(e){}` +
+        `}` +
+        // 宽度诊断（r138 的办法，r145 重上，r150：视口太宽也报，带屏幕宽和 meta 内容）：
+        // 页面超宽或布局视口比屏幕宽时，把最宽的几个元素报回原生日志，下次看日志就知道是谁把页面撑宽了。
+        // 2 秒内只报一次，后加载的更宽元素也能补报。
+        `if(tooWide||wideVp){` +
+        `var now=Date.now();var lastAt=window.__onedmWidthLastAt||0;` +
+        `if(now-lastAt>2000){window.__onedmWidthLastAt=now;` +
+        `try{` +
+        `var nodes=document.body?document.body.querySelectorAll('*'):[];var arr=[];` +
+        `for(var i=0;i<nodes.length&&arr.length<2000;i++){var el=nodes[i];if(!el||!el.getBoundingClientRect){continue;}var r=el.getBoundingClientRect();if(r.width>iw+4){var cs=window.getComputedStyle(el);var cn=(typeof el.className==='string')?el.className:'';arr.push({w:Math.round(r.width),t:el.tagName,cl:cn.substring(0,60),id:(el.id||'').substring(0,40),pos:cs?cs.position:''});}}` +
+        `arr.sort(function(a,b){return b.w-a.w;});var top=arr.slice(0,5);` +
+        `var bw=document.body?document.body.scrollWidth:0;` +
+        `if(window.JSInterface&&window.JSInterface.onWidthReport){window.JSInterface.onWidthReport(JSON.stringify({iw:iw,sw:sw,bw:bw,scrW:scrW,meta:c.substring(0,80),wideVp:wideVp,top:top}));}` +
+        `}catch(e){}` +
+        `}` +
+        `}` +
+        `}catch(e){}` +
+        `}` +
+        // 逐元素夹宽：整页横向滚动有时不是 html/body 造成的（pornhub 这类站点把内容包在一个定宽容器里，
+        // 滚动就发生在那个容器上）。只夹“比视口宽”且不是浮层的元素；站内横向轮播只夹宽度、不动 overflow-x，
+        // 保留它内部的横向滑动，只是不让它把整页撑宽。
+        `function clampOverflow(){` +
+        `try{` +
+        `var vw=document.documentElement.clientWidth||window.innerWidth||0;if(vw<=0||!document.body){return;}` +
+        `var nodes=document.body.querySelectorAll('*');var lim=nodes.length<1200?nodes.length:1200;` +
+        `for(var i=0;i<lim;i++){var el=nodes[i];if(!el||!el.getBoundingClientRect){continue;}` +
+        `var r=el.getBoundingClientRect();if(r.width<=vw+4&&el.scrollWidth<=vw+4){continue;}` +
+        `var cs=window.getComputedStyle(el);if(!cs){continue;}` +
+        `if(cs.position==='fixed'){el.style.setProperty('max-width','100vw','important');continue;}` +
+        // r149：fixed 也夹宽（只夹 max-width，不动 overflow）——之前完全跳过 fixed，
+        // 定宽的固定横幅/悬浮条成了漏网之鱼；诊断没报（文档 scrollWidth 不超），说明滑的不是文档本身。
+        `if(cs.position==='absolute'){el.style.setProperty('max-width','100vw','important');continue;}` +
+        `if(cs.overflowX==='auto'||cs.overflowX==='scroll'){` +
+        // 横向轮播行本身不能比视口宽（否则它把整页撑宽），但只夹宽度、不动 overflow-x，保留它内部的横向滑动
+        `if(r.width>vw+4){el.style.setProperty('max-width','100vw','important');}` +
+        `continue;}` +
+        `el.style.setProperty('max-width','100vw','important');` +
+        `el.style.setProperty('overflow-x','hidden','important');` +
+        `}` +
+        `}catch(e){}` +
+        `}` +
+        `function run(){detectPageTheme();}` +
+        `run();` +
+        // 整页横向滚动的底线：不管后面加载什么、宽修复跑没跑到，文档本身永远不能左右平移；
+        // 站内轮播（overflow-x:auto/scroll 的元素）内部滑动不受影响。
+        // r149：再加 touch-action:pan-y（只允许纵向手势）——r148 日志里宽度诊断一次没报，
+        // 说明滑的不是文档本身（scrollWidth 没超），是固定/内层元素或手势把页面带偏了；
+        // touch-action 直接从手势层面禁掉文档横滑，站内横向轮播（自己就是滚动容器）不受影响。
+        `try{var de0=document.documentElement;if(de0){de0.style.setProperty('overflow-x','hidden','important');de0.style.setProperty('touch-action','pan-y','important');}}catch(e){}` +
+        `try{if(document.body){document.body.style.setProperty('overflow-x','hidden','important');document.body.style.setProperty('touch-action','pan-y','important');}}catch(e){}` +
+        `setTimeout(run,300);setTimeout(run,1200);` +
+        `setTimeout(fixPageWidth,400);setTimeout(fixPageWidth,1000);setTimeout(fixPageWidth,2200);setTimeout(fixPageWidth,3500);setTimeout(fixPageWidth,6000);` +
+        `setTimeout(function(){fixPageWidth();clampOverflow();},1500);setTimeout(clampOverflow,4000);` +
+        `if(!window.__onedmTopListeners){` +
+        `window.__onedmTopListeners=true;` +
+        `window.addEventListener('resize',function(){setTimeout(function(){fixPageWidth();clampOverflow();},200);run();});` +
+        `}` +
+        `if(!window.__onedmLinkClick){` +
+        `window.__onedmLinkClick=true;` +
+        // 谷歌这类站移动端常在 touchend/mousedown 就跳走，click 还没派发页面就走了，
+        // 只听 click 会漏报，三个事件都听、谁先摸到链接谁报（原生只记最近一次，重复报无害）。
+        `function __onedmReportLink(e){try{var a=e.target?e.target.closest('a'):null;if(a&&a.href){JSInterface.onLinkClick(a.href);}}catch(err){}}` +
+        `document.addEventListener('click',__onedmReportLink,true);` +
+        `document.addEventListener('touchend',__onedmReportLink,true);` +
+        `document.addEventListener('mousedown',__onedmReportLink,true);` +
+        `}` +
+        `if(!window.__onedmObserver){` +
+        // 后加载内容（懒加载广告、无限滚动新卡片）也可能超宽：DOM 一变就复查宽度，超宽才扫全页；
+        // 不设 8 秒断开，页面活多久、监听就活多久；debounce + 超宽才扫，平时每次只读一次 scrollWidth。
+        `var obs=new MutationObserver(function(){if(window.__onedmObsTimer){return;}window.__onedmObsTimer=setTimeout(function(){window.__onedmObsTimer=null;run();try{var iw2=window.innerWidth||0;var de2=document.documentElement;var w2=iw2>0&&de2&&de2.scrollWidth>iw2*1.02;if(!w2&&document.body){w2=document.body.scrollWidth>iw2*1.02;}var scrW2=(window.screen&&window.screen.width)||0;if(scrW2<=0){scrW2=(window.visualViewport&&window.visualViewport.width)||iw2;}if(!w2&&scrW2>0){w2=iw2>scrW2*1.1;}if(w2){fixPageWidth();clampOverflow();}}catch(e){}},300);});` +
+        `try{if(document.documentElement){obs.observe(document.documentElement,{childList:true,subtree:true});}}catch(e){}` +
+        `window.__onedmObserver=obs;` +
+        `}` +
+        `})();`;
+      this.webController.runJavaScript(script).catch(() => {
+        // 忽略
+      });
+    } catch (e) {
+      // 忽略
+    }
+  }
+
+  /** JS 亮度上报：网页实际背景偏暗时 isDark=true，并带回顶栏实测背景色（hex）给顶部实底护盾。JS 桥回调可能不在 UI 线程，用 setTimeout 推到主线程再改 @State。 */
+  private onPageThemeDetected(isDark: boolean, bgCss: string): void {
+    setTimeout(() => {
+      if (bgCss && bgCss !== this.topShieldColor) {
+        this.topShieldColor = bgCss;
+      }
+      this.isPageDark = isDark;
+      // 状态栏图标按当前模式取色（沉浸→跟网页深浅；安全区→跟应用主题）
+      this.syncStatusBarIcons();
+    }, 0);
+  }
+
+  /** 向当前页面注入嗅探脚本（每次页面加载完都注一次，跳转后 JS 环境会重置） */
+  private injectSniffScript(): void {
+    if (!SettingsStore.getInstance().sniffEnabled) {
+      return;
+    }
+    try {
+      this.webController.runJavaScript(SNIFF_SCRIPT).catch((e: Error) => {
+        logWarn(`注入嗅探脚本失败: ${e.message}`);
+      });
+    } catch (e) {
+      logWarn(`注入嗅探脚本失败: ${(e as Error).message}`);
+    }
+  }
+
+  /**
+   * r252：从 DOM 直接读 <video> 的源地址。
+   * 播放器（Fluid Player）用 JS 动态设置 video.src，网络嗅探抓不到它——
+   * hotntubes 主视频页的完整 MP4 直链就藏在 <video src> 里（服务端渲染、带有效签名），
+   * 而嗅探只能抓到预览片和 HLS 清单。所以页面加载完延时再从 DOM 读一遍。
+   * 每个 <video> 取 currentSrc/src，每个 <video> 里的 <source> 取 src；同源 iframe 也扫一遍。
+   * 只收 http(s) 视频文件地址（.mp4 或含 /media/mp4/），去重后记进抓取列表。
+   */
+  private collectDomVideoSources(): void {
+    if (!SettingsStore.getInstance().sniffEnabled) {
+      return;
+    }
+    const js: string = `(function(){var out=[];` +
+      `function scan(d){try{var vs=d.querySelectorAll('video');` +
+      `for(var i=0;i<vs.length;i++){var v=vs[i];var s='';` +
+      `try{s=v.currentSrc||v.src||'';}catch(e){}` +
+      `if(s)out.push(s);` +
+      `var ss=v.querySelectorAll('source');` +
+      `for(var j=0;j<ss.length;j++){var s2='';` +
+      `try{s2=ss[j].src||ss[j].getAttribute('src')||'';}catch(e){}` +
+      `if(s2)out.push(s2);}}}catch(e){}}` +
+      `scan(document);` +
+      `try{var frs=document.querySelectorAll('iframe');` +
+      `for(var k=0;k<frs.length;k++){try{var fd=frs[k].contentDocument;if(fd)scan(fd);}catch(e){}}}catch(e){}` +
+      `return JSON.stringify(out);})()`;
+    try {
+      this.webController.runJavaScript(js).then((raw: string) => {
+        // 与 probePageAfterLoad 同一套解包：ArkWeb 会把字符串结果再包一层引号并转义。
+        let payload: string = (raw ?? '').trim();
+        if (payload.startsWith('"')) {
+          try {
+            payload = JSON.parse(payload) as string;
+          } catch (e) {
+            payload = '';
+          }
+        }
+        let urls: string[] = [];
+        try {
+          urls = JSON.parse(payload.length > 0 ? payload : '[]') as string[];
+        } catch (e) {
+          urls = [];
+        }
+        for (const rawUrl of urls) {
+          const url: string = (rawUrl ?? '').trim();
+          if (url.length === 0 || !url.startsWith('http')) {
+            continue;
+          }
+          const lowerPath: string = url.toLowerCase().split('?')[0].split('#')[0];
+          const isVideoFile: boolean = lowerPath.endsWith('.mp4') ||
+            url.toLowerCase().includes('/media/mp4/');
+          if (!isVideoFile) {
+            continue;
+          }
+          if (this.domVideoSrcSeen.has(url)) {
+            continue;
+          }
+          this.domVideoSrcSeen.add(url);
+          logInfo(`DOM 视频源: ${url}`);
+          this.onMediaFound(url, 'video', '', '', '', true);
+        }
+      }).catch(() => {
+        // DOM 读不到不影响浏览
+      });
+    } catch (e) {
+      // 忽略
+    }
+  }
+
+  /**
+   * r252：页面加载完延时读 DOM 视频源（播放器 JS 要在 load 之后才把 src 设上去，
+   * 立刻读是空的）。1.5 秒和 3.5 秒各读一次；页面已切走就跳过。
+   */
+  private scheduleDomVideoCollect(): void {
+    if (!SettingsStore.getInstance().sniffEnabled) {
+      return;
+    }
+    const urlAtSchedule: string = this.currentUrl;
+    setTimeout(() => {
+      if (this.currentUrl === urlAtSchedule) {
+        this.collectDomVideoSources();
+      }
+    }, 1500);
+    setTimeout(() => {
+      if (this.currentUrl === urlAtSchedule) {
+        this.collectDomVideoSources();
+      }
+    }, 3500);
+  }
+
+  /** 嗅探到视频地址：不再弹框，只记下来并轻提示一次（本页第一次发现时），
+   * 视频进抓取列表，点“抓取本页”下载。
+   * 注意：JS 桥回调不在 UI 线程，直接改 @State 会闪退，
+   * 这里只记数据，用 setTimeout 推迟到主线程再执行。
+   * headersJson 是页面请求该地址时用的原请求头，playlistText 是浏览器拉到的 m3u8 清单正文，
+   * 下载时都带上（1DM 的做法）。 */
+  private onMediaFound(url: string, type: string, headersJson: string = '', playlistText: string = '', contentType: string = '', fromDom: boolean = false): void {
+    // 日志别被嗅探刷满：同一地址只记一次，且每页最多 40 条（pornhub 一个首页就有几十上百条封面 mp4）。
+    // 真正排查时看“抓取完成/页面探测”那几行就够，逐条只在需要时看前 40 条。
+    if (type === 'm3u8' || playlistText.length > 0 || /\.(m3u8|mp4|ts|m4s)(\?|#|$)/i.test(url)) {
+      if (!this.sniffLogSeen.has(url) && this.sniffLogCount < 40) {
+        this.sniffLogSeen.add(url);
+        this.sniffLogCount++;
+        logInfo(`嗅探到: ${url.substring(0, 160)}${playlistText.length > 0 ? '（含清单正文）' : ''}`);
+        if (this.sniffLogCount === 40) {
+          this.sniffSummaryLogged = true;
+          logInfo('本页嗅探日志已记满 40 条，后续同类不再逐条记录（抓取结果里仍有）');
+        }
+      }
+    }
+    if (url.length === 0) {
+      return;
+    }
+    // 本站关了捕获（按站点设置），就不记嗅探结果
+    if (!this.effectiveCaptureEnabled()) {
+      return;
+    }
+    // 同一地址已在队列里等主线程：只补记新信息（后到的那次可能带上了请求头或清单正文）
+    const queued: PendingMedia | undefined =
+      this.pendingMediaQueue.find((it: PendingMedia) => it.url === url);
+    if (queued) {
+      if (fromDom) {
+        queued.domVideo = true;
+      }
+      if (headersJson.length > 0 && queued.headers.length === 0) {
+        queued.headers = headersJson;
+      }
+      if (playlistText.length > 0 && queued.playlist.length === 0) {
+        queued.playlist = playlistText;
+      }
+      if (contentType.length > 0 && queued.contentType.length === 0) {
+        queued.contentType = contentType;
+      }
+      return;
+    }
+    this.pendingMediaQueue.push({ url, type, headers: headersJson, playlist: playlistText, contentType, domVideo: fromDom });
+    if (this.mediaDialogScheduled) {
+      return;
+    }
+    this.mediaDialogScheduled = true;
+    setTimeout(() => {
+      this.mediaDialogScheduled = false;
+      const queue: PendingMedia[] = this.pendingMediaQueue;
+      this.pendingMediaQueue = [];
+      for (const item of queue) {
+        const pendingUrl: string = item.url;
+        const pendingType: string = item.type;
+        const pendingHeaders: string = item.headers;
+        const pendingPlaylist: string = item.playlist;
+        const pendingContentType: string = item.contentType;
+        const pendingDomVideo: boolean = item.domVideo;
+        if (pendingUrl.length === 0) {
+          continue;
+        }
+        // r249：这路原来没限流，一页几百条广告链接全记下来，把 Aria2/HLS 的行顶出缓冲。
+        // 和上面“嗅探到:”共用同一套去重 + 40 条上限，同一地址一页只记一次，超出的只计数。
+        if (!this.sniffLogSeen.has(pendingUrl) && this.sniffLogCount < 40) {
+          this.sniffLogSeen.add(pendingUrl);
+          this.sniffLogCount++;
+          logInfo(`嗅探到视频: ${pendingUrl}`);
+        } else {
+          this.sniffSuppressedCount++;
+        }
+        // 记进“已捕获链接”库（隐私模式不记），随时可以在已捕获页里下载
+        if (!this.incognito) {
+          CapturedLinksStore.getInstance().add(pendingUrl, this.currentUrl, pendingType,
+            pendingHeaders, pendingPlaylist).catch(() => {
+            // 忽略保存失败
+          });
+        }
+        // 记下来：抓取列表打开时合并进去（静态抓取拿不到 XHR 加载的 m3u8）
+        const existing: GrabbedLink | undefined =
+          this.foundMediaLinks.find((link: GrabbedLink) => link.url === pendingUrl);
+        if (existing) {
+          // 地址已在：只补记新信息；补了清单正文就把 isM3u8 立起来（无后缀地址靠正文才算 HLS）
+          if (pendingDomVideo) {
+            existing.domVideo = true;
+          }
+          if (pendingHeaders.length > 0 && existing.headersJson.length === 0) {
+            existing.headersJson = pendingHeaders;
+          }
+          if (pendingPlaylist.length > 0 && existing.playlistText.length === 0) {
+            existing.playlistText = pendingPlaylist;
+            if (pendingPlaylist.trim().startsWith('#EXTM3U')) {
+              existing.isM3u8 = true;
+            }
+          }
+          // r86：补记 Content-Type，m3u8 的 MIME 也把 isM3u8 立起来
+          if (pendingContentType.length > 0 && existing.contentType.length === 0) {
+            existing.contentType = pendingContentType;
+            if (isM3u8ContentType(pendingContentType)) {
+              existing.isM3u8 = true;
+            }
+          }
+        } else {
+          const created: GrabbedLink = new GrabbedLink(pendingUrl, pendingHeaders, pendingPlaylist,
+            this.grabPageTitle(), pendingContentType);
+          created.domVideo = pendingDomVideo;
+          this.foundMediaLinks = [...this.foundMediaLinks, created];
+          // 本页第一次发现视频：轻提示一次，不弹框挡住页面
+          if (this.foundMediaLinks.length === 1) {
+            promptAction.showToast({ message: '发现视频，可点“抓取本页”下载' });
+          }
+        }
+        // r221：记下这批嗅探记录属于哪个页面（广告跳转页不记，回来时才认得出是原站）；
+        // m3u8 没清单正文的，趁签名还新鲜在后台拉一次（原版 1DM 嗅探时就地拿正文的做法）。
+        if (!BrowserLite.isAdHopUrl(this.currentUrl)) {
+          this.sniffPageUrl = this.currentUrl;
+        }
+        const sniffedLink: GrabbedLink | undefined =
+          this.foundMediaLinks.find((link: GrabbedLink) => link.url === pendingUrl);
+        if (sniffedLink) {
+          this.fetchPlaylistTextForLink(sniffedLink);
+        }
+        // 抓取列表正开着：直接把视频加进列表最前面
+        if (this.showGrabDialog) {
+          this.addFoundMediaToGrabList(pendingUrl, pendingHeaders, pendingPlaylist, pendingContentType, pendingDomVideo);
+        }
+      }
+      // 本批被限流略去的嗅探：只记一行汇总（每页一次），别逐条刷屏把下载相关的行顶出缓冲
+      if (this.sniffSuppressedCount > 0 && !this.sniffSummaryLogged) {
+        this.sniffSummaryLogged = true;
+        logInfo(`本页嗅探到视频另有 ${this.sniffSuppressedCount} 条未逐条记录（重复或已满 40 条上限，抓取结果里仍有）`);
+      }
+    }, 0);
+  }
+
+  /**
+   * r221：m3u8 嗅到后立刻在后台拉一次清单正文（签名还新鲜的时候），存进 GrabbedLink.playlistText，
+   * 别等到开抓取对话框再拉（那时签名常已过期、或原生客户端被 CDN 按指纹拦，时长算 0，
+   * 主视频就被几十秒的广告/预览挤掉）。原版 1DM 就是嗅探时就地拿正文的做法。
+   * 浏览器上下文优先（带页面会话/Cookie，不易被拦），不成再走原生 HttpClient；最多 3 条并发。
+   * 调用方不用 await，后台跑；拉不到就不填，抓取时再试，不影响浏览。
+   */
+  private async fetchPlaylistTextForLink(link: GrabbedLink): Promise<void> {
+    if (!link.isM3u8 && link.url.indexOf('.m3u8') < 0) {
+      return;
+    }
+    if (link.playlistText.length > 0) {
+      return;
+    }
+    if (isKnownAdHost(link.url)) {
+      return;
+    }
+    if (this.playlistFetchInFlight.has(link.url) || this.playlistFetchInFlight.size >= 3) {
+      return;
+    }
+    this.playlistFetchInFlight.add(link.url);
+    const url: string = link.url;
+    try {
+      let cookies: string = '';
+      try {
+        cookies = webview.WebCookieManager.fetchCookieSync(url);
+      } catch (e) {
+        // 取不到就按无 Cookie 处理
+      }
+      const headers: Record<string, string> = HttpClient.downloadHeaders(this.currentUrl, cookies, link.headersJson, url);
+      let text: string = '';
+      try {
+        if (WebViewFetcher.hasWebController()) {
+          text = await WebViewFetcher.fetchText(url, headers);
+        }
+      } catch (e) {
+        text = '';
+      }
+      if (typeof text !== 'string' || text.trim().indexOf('#EXTM3U') !== 0) {
+        try {
+          text = await HttpClient.fetchText(url, headers);
+        } catch (e) {
+          text = '';
+        }
+      }
+      if (typeof text === 'string' && text.trim().indexOf('#EXTM3U') === 0) {
+        link.playlistText = text;
+        link.isM3u8 = true;
+        logInfo(`嗅探时清单已取到: ${url.substring(0, 100)}（${text.length} 字符）`);
+      }
+    } catch (e) {
+      // 拉不到就不填，抓取时再试
+    } finally {
+      this.playlistFetchInFlight.delete(url);
+    }
+  }
+
+  /** 抓取列表开着时嗅探到新视频：同一视频（同 key）只留最优的一条（新地址更优才替换），不同视频都列出来让用户挑 */
+  private addFoundMediaToGrabList(url: string, headersJson: string = '', playlistText: string = '', contentType: string = '', domVideo: boolean = false): void {
+    const existingItem: GrabItem | undefined =
+      this.grabItems.find((it: GrabItem) => it.link.url === url);
+    if (existingItem) {
+      // 已在列表里：只补记新信息；补了清单正文就把 isM3u8 立起来（无后缀地址靠正文才算 HLS）
+      if (domVideo) {
+        existingItem.link.domVideo = true;
+      }
+      if (headersJson.length > 0 && existingItem.link.headersJson.length === 0) {
+        existingItem.link.headersJson = headersJson;
+      }
+      if (playlistText.length > 0 && existingItem.link.playlistText.length === 0) {
+        existingItem.link.playlistText = playlistText;
+        if (playlistText.trim().startsWith('#EXTM3U')) {
+          existingItem.link.isM3u8 = true;
+        }
+      }
+      if (contentType.length > 0 && existingItem.link.contentType.length === 0) {
+        existingItem.link.contentType = contentType;
+        if (isM3u8ContentType(contentType)) {
+          existingItem.link.isM3u8 = true;
+        }
+      }
+      return;
+    }
+    const link: GrabbedLink = new GrabbedLink(url, headersJson, playlistText, this.grabPageTitle(), contentType);
+    link.domVideo = domVideo;
+    // r221：已知广告域的视频不进抓取列表（域名级判定，见 AD_MEDIA_HOSTS）
+    if (isKnownAdHost(link.url)) {
+      return;
+    }
+    // HLS 初始化分片不是视频，不要进列表
+    if (isHlsInitSegment(link)) {
+      return;
+    }
+    // 新来的视频分更低就不要（短片、变体不往里加）；同分要放行：广告 m3u8 和主视频 m3u8
+    // 都只有 isM3u8 的 500 分时，同分拒收会把后到的主视频挡在外面（r221 修 hotntubes）。
+    // 同视频（同 key）的新地址更要放行：播放器会换新签名的地址，不放行就一直留着旧的过期地址，下载就 404。
+    // r253：同 key 但格式不同（HLS 清单 vs MP4 直链）不算同一条，各留各的。
+    if (isVideoLink(link)) {
+      const best: GrabItem | undefined = this.grabItems.find((item: GrabItem) => isVideoLink(item.link));
+      const sameVideo: boolean = !!best && grabVideoKey(link.url) === grabVideoKey(best.link.url) &&
+        link.isM3u8 === best.link.isM3u8;
+      if (best && !sameVideo && grabVideoScore(link) < grabVideoScore(best.link)) {
+        return;
+      }
+    }
+    const key: string = grabVideoKey(url);
+    const idx: number = this.grabItems.findIndex((item: GrabItem) =>
+      isVideoLink(item.link) && item.link.isM3u8 === link.isM3u8 && grabVideoKey(item.link.url) === key);
+    if (idx >= 0) {
+      const cur: GrabItem | undefined = this.grabItems[idx];
+      if (!cur || grabVideoScore(link) < grabVideoScore(cur.link)) {
+        return;
+      }
+      // 新地址分一样或更高都替换（同分时新地址更新鲜，旧的签名可能已过期）：保留原来的勾选状态
+      const replacement: GrabItem = new GrabItem(link, cur.selected);
+      replacement.meta = cur.meta;
+      this.grabItems.splice(idx, 1, replacement);
+      return;
+    }
+    // 列表里已有视频时，非视频媒体（音频/图片）也不再往里加
+    if (!isVideoLink(link) && this.grabItems.some((it: GrabItem) => isVideoLink(it.link))) {
+      return;
+    }
+    // r221：放宽“只留最长”——新视频不再替换已有视频，直接加进列表最前面；
+    // 已有视频时新视频默认不勾，只勾最先那条（原版 1DM 是列表任选）。
+    const hasVideo: boolean = this.grabItems.some((it: GrabItem) => isVideoLink(it.link));
+    const item: GrabItem = new GrabItem(link, isVideoLink(link) ? !hasVideo : true);
+    this.grabItems = [item, ...this.grabItems];
+    this.probeGrabItem(item.link.url);
+  }
+
+  /** 抓取当前页面可下载链接，弹出勾选列表（默认只勾视频，找不到视频时全勾） */
+  /**
+   * 点放大镜：立刻把窗口打开（先填已嗅探到的媒体），静态抓取放到后台跑。
+   * 之前是先 await Grabber.grab() 再开窗，页面稍慢/被拦就要等几秒，
+   * 点下去像没反应。现在点了就有反馈，抓取结果回来再补进去。
+   */
+  private startGrab(): void {
+    if (this.grabLoading) {
+      return;
+    }
+    this.grabLoading = true;
+    this.grabHint = '正在抓取本页链接…';
+    // 先用已嗅探到的媒体把列表填上（视频站的 m3u8 只能靠嗅探拿到）；
+    // r221：不再只留得分最高的一条——非广告视频都列出来让用户挑（原版 1DM 是列表任选），
+    // 只默认勾排第一的（得分最高、最可能是主视频）；其余不勾，等抓取结果回来再定。
+    const sniffed: GrabbedLink[] = this.foundMediaLinks.filter((l: GrabbedLink) => !isHlsInitSegment(l));
+    const sniffedVideos: GrabbedLink[] = sniffed.filter((l: GrabbedLink) => isVideoLink(l));
+    const sniffedOrdered: GrabbedLink[] = sniffedVideos.length > 0
+      // 先倒序再按分排：同分时取最新的地址（播放器刚换的新签名），旧的签名可能已过期（404）
+      ? sniffedVideos.slice().reverse().sort((a: GrabbedLink, b: GrabbedLink) => grabVideoScore(b) - grabVideoScore(a))
+      : sniffed;
+    this.grabItems = sniffedOrdered.map((link: GrabbedLink, i: number) => {
+      const item: GrabItem = new GrabItem(link, sniffedVideos.length > 0 ? i === 0 : true);
+      if (link.isM3u8) {
+        item.meta = '';
+      }
+      return item;
+    });
+    this.openGrabDialog();
+    this.grabCurrentPage();
+  }
+
+  /** 抓取结果弹窗控制器（CustomDialog + systemMaterial：内容区的自绘层拿不到沉浸光感材质） */
+  private grabController: CustomDialogController | null = null;
+
+  private openGrabDialog(): void {
+    this.showGrabDialog = true;
+    this.grabController = new CustomDialogController({
+      // 弹窗只接“数据快照 + 回调”，勾选状态在弹窗内部维护（r14 崩溃教训：不要把页面 @Builder 传进去）
+      builder: GrabListDialog({
+        items: this.grabItems,
+        hint: this.grabHint,
+        loading: this.grabLoading,
+        onDownload: (links: GrabbedLink[]) => {
+          this.closeGrabDialog();
+          this.addGrabUrlsToQueue(links);
+          // r372 开关普查：“抓取链接后关闭标签页”此前无人消费。下载已派发，
+          // 这里关掉当前标签（closeTab 自带 5 秒撤销条；只剩一个标签时它自己不关）
+          if (SettingsStore.getInstance().closeTabAfterCapture) {
+            const idx: number = this.tabs.findIndex((t: TabInfo) => t.id === this.currentTabId);
+            if (idx >= 0) {
+              this.closeTab(idx);
+            }
+          }
+        },
+        // r192 M-51：导出链接清单（不关弹窗，导完继续选）
+        onExport: () => {
+          this.exportGrabLinks();
+        },
+        // r181 M-09：预览视频（关抓取弹窗、开预览层，直接播不下载）
+        previewEnabled: SettingsStore.getInstance().previewVideo,
+        onPreview: (link: GrabbedLink) => {
+          this.closeGrabDialog();
+          this.openVideoPreview(link.url);
+        },
+        onDismiss: () => {
+          this.showGrabDialog = false;
+        }
+      }),
+      alignment: DialogAlignment.Center,
+      autoCancel: true,
+      customStyle: false,
+      backgroundColor: Color.Transparent,
+      cornerRadius: 24,
+      maskColor: 'rgba(0, 0, 0, 0.35)',
+      // 材质挂在 Controller 上：这是“弹窗类组件”的官方接入方式（内容区设 systemMaterial 不生效）
+      systemMaterial: Theme.materialOrFallback()
+    });
+    this.grabController.open();
+    // 弹窗打开会让页面失焦、播放器自己暂停；主视频一停就不再拉清单，正片地址嗅不到，
+    // 抓到的只剩自动播的广告。等弹窗打开、暂停发生后再把视频恢复播放。
+    setTimeout(() => {
+      try {
+        this.webController.runJavaScript(
+          `(function(){document.querySelectorAll('video').forEach(function(v){` +
+          `if(v.paused){v.play().catch(function(){});}});})()`).catch(() => {
+          // 忽略
+        });
+      } catch (e) {
+        // 忽略
+      }
+    }, 500);
+  }
+
+  private closeGrabDialog(): void {
+    this.showGrabDialog = false;
+    this.grabController?.close();
+  }
+
+  /**
+   * r192 M-51：抓取器导出链接清单——把当前抓取结果的全部链接（每行一个 URL）存成 txt，
+   * 文件名沿用原版前缀 1DM_Grabber_export_，经保存选择器让用户选位置。
+   */
+  private async exportGrabLinks(): Promise<void> {
+    const urls: string[] = this.grabItems.map((it: GrabItem) => it.link.url).filter((u: string) => u.length > 0);
+    if (urls.length === 0) {
+      promptAction.showToast({ message: '没有可导出的链接' });
+      return;
+    }
+    const context: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+    const fileName: string = `1DM_Grabber_export_${Date.now()}.txt`;
+    const text: string = urls.join('\n') + '\n';
+    try {
+      const tmpPath: string = `${context.filesDir}/${fileName}`;
+      const f: fs.File = fs.openSync(tmpPath, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+      fs.writeSync(f.fd, text);
+      fs.closeSync(f);
+      await MediaHelper.exportViaSavePicker(context, tmpPath, fileName);
+      promptAction.showToast({ message: `已导出 ${urls.length} 条链接` });
+    } catch (e) {
+      logWarn(`导出抓取链接失败: ${(e as Error).message}`);
+      promptAction.showToast({ message: '导出链接失败' });
+    }
+  }
+
+  /** 把选中的链接加进下载队列（链接对象直接从弹窗传进来，带请求头/清单正文/文件名，不再按 URL 回查 grabItems） */
+  private addGrabUrlsToQueue(links: GrabbedLink[]): void {
+    const title: string = this.grabPageTitle();
+    for (const link of links) {
+      // 兜底：还是哈希名/通用名就换成“标题/站点_清晰度_短码”（下载列表里也才会是人话）
+      if (isHashLikeName(link.fileName) || isGenericMediaName(link.fileName)) {
+        link.fileName = fallbackMediaName(link.url, link.isM3u8, title);
+      }
+    }
+    if (links.length === 0) {
+      promptAction.showToast({ message: '没有选中任何链接' });
+      return;
+    }
+    // r192 M-53：字幕自动随片下载——选中的是视频时，把同页嗅到的字幕文件（.vtt/.srt/.ass）也一起加进队列，
+    // 文件名跟视频走（同名不同后缀，播放器才能自动认出来）；字幕不进抓取列表，只从嗅探库 foundMediaLinks 里取。
+    if (SettingsStore.getInstance().autoDownloadSubtitles) {
+      const videoLinks: GrabbedLink[] = links.filter((l: GrabbedLink) => isVideoLink(l));
+      if (videoLinks.length > 0) {
+        const firstVideo: GrabbedLink = videoLinks[0];
+        const dot: number = firstVideo.fileName.lastIndexOf('.');
+        const baseName: string = dot > 0 ? firstVideo.fileName.substring(0, dot) : firstVideo.fileName;
+        const selectedUrls: Set<string> = new Set(links.map((l: GrabbedLink) => l.url));
+        for (const sub of this.foundMediaLinks) {
+          if (!isSubtitleLink(sub) || selectedUrls.has(sub.url)) {
+            continue;
+          }
+          const ext: string = subtitleExtOf(sub.url);
+          if (ext.length === 0) {
+            continue;
+          }
+          const subLink: GrabbedLink = new GrabbedLink(sub.url, sub.headersJson, '', title, sub.contentType);
+          subLink.fileName = `${baseName}${ext}`;
+          links.push(subLink);
+          logInfo(`字幕随片下载: ${subLink.fileName}`);
+        }
+      }
+    }
+    Grabber.getInstance().addAllToQueue(links, this.currentUrl, getContext(this) as common.UIAbilityContext).then((n: number) => {
+      promptAction.showToast({ message: `已加入下载队列：${n} 个` });
+    }).catch((e: Error) => {
+      promptAction.showToast({ message: `加入下载队列失败: ${e.message}` });
+    });
+  }
+
+  /**
+   * 顶部条颜色：页面底色 + 随滚动变化的透明度（页顶 55% → 下滑 120vp 后 100%）。
+   * 参考《沉浸光感最佳实践》里标题栏的“透明渐变为模糊”，Web 是原生 surface 拿不到材质/模糊，
+   * 只能用透明度做同样的联动观感；同时保证下滑后图标对比度足够（UX 规范 2.2.6）。
+   */
+  private topStripColor(): string {
+    const ratio: number = this.topBarScroll;
+    const alpha: number = Math.round(140 + 115 * ratio);
+    const hex: string = alpha.toString(16).padStart(2, '0').toUpperCase();
+    return Theme.withAlpha(Theme.background(), hex);
+  }
+
+  /**
+   * 同步状态栏图标颜色。
+   * 华为 UX 规范 2.2.6：状态栏文字/图标必须与所在区域背景色对比清晰。
+   * 顶部是 AppGallery 风格的自适应色（占位条 = 网页顶部实测色 topShieldColor），
+   * 状态栏区域就是网页顶色 → 按网页深色检测结果取黑/白；
+   * 还没上报网页顶色时占位条是应用底色（topShieldColor 的初始值），按应用主题取黑/白。
+   */
+  private syncStatusBarIcons(): void {
+    const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+    if (this.topShieldColor === Theme.background()) {
+      Immersive.syncStatusBarIconColor(ctx);
+    } else {
+      Immersive.syncStatusBarIconColorForWebPage(ctx, this.isPageDark);
+    }
+  }
+
+  /** r372 开关普查：“嗅探时同时记页面标题”此前无人消费——抓取链接一直无条件
+   * 带页面标题。关着时返回空串，抓到的链接命名退回“站点_清晰度_时间”兜底
+   * （GrabbedLink / fallbackMediaName 的既有行为），开着与之前一致 */
+  private grabPageTitle(): string {
+    return SettingsStore.getInstance().capturePageTitle ? this.currentPageTitle() : '';
+  }
+
+  /** 当前标签页标题（用作媒体文件名前缀）；没有就返回空串 */
+  private currentPageTitle(): string {
+    const idx: number = this.tabs.findIndex((tb: TabInfo) => tb.id === this.currentTabId);
+    if (idx < 0) {
+      return '';
+    }
+    const title: string = this.tabs[idx].title;
+    return title === undefined || title === null ? '' : title;
+  }
+
+  private async grabCurrentPage(): Promise<void> {
+    const url: string = this.currentUrl;
+    try {
+      // 抓取设上限：页面慢/被拦时不至于让用户盯着空窗口干等
+      const timeout: Promise<GrabbedLink[]> = new Promise<GrabbedLink[]>((resolve: (v: GrabbedLink[]) => void) => {
+        setTimeout(() => {
+          resolve([]);
+        }, 8000);
+      });
+      const grabbed: GrabbedLink[] = await Promise.race([
+        Grabber.getInstance().grab(url, 1, this.grabPageTitle()).catch((): GrabbedLink[] => []),
+        timeout
+      ]);
+      const links: GrabbedLink[] = grabbed;
+      // 把嗅探到的视频（静态抓取拿不到的 m3u8）合并进来，按地址去重
+      for (const found of this.foundMediaLinks) {
+        if (!links.some((link: GrabbedLink) => link.url === found.url)) {
+          links.push(found);
+        }
+      }
+      // 没清单正文的 m3u8 先把清单拉回来再比时长：<video> 标签 / 静态抓取拿到的地址
+      // 没有 playlistText，时长算 0，几秒的预览（有正文、有时长）会把 2 小时正片挤掉。
+      // 并行拉，4 秒封顶；拉不到（403/超时）就保持空正文，不堵住抓取。
+      // 无后缀的候选也拉：静态抓取/嗅探拿到的无后缀流地址，isM3u8 是 false，不拉正文就没时长、会被预览挤掉。
+      // 已知二进制后缀（.mp4/.jpg/.css/.js…）不拉，避免把大文件当文本下回来。
+      const needPlaylist: GrabbedLink[] = links.filter((l: GrabbedLink) => l.playlistText.length === 0 &&
+        !isKnownAdHost(l.url) &&
+        (l.isM3u8 || !/\.(mp4|webm|mov|mkv|avi|m4v|jpg|jpeg|png|gif|webp|css|js)(\?|#|$)/i.test(l.url)));
+      if (needPlaylist.length > 0) {
+        try {
+          let pageCookies = '';
+          try {
+            pageCookies = webview.WebCookieManager.fetchCookieSync(url);
+          } catch (e) {
+            // 取不到就按无 Cookie 处理
+          }
+          const fetchAll: Promise<void> = Promise.all(needPlaylist.map(async (l: GrabbedLink): Promise<void> => {
+            try {
+              // 每条链接按自己的 CDN 域取 Cookie，再和页面主域的合并（认身份的常在主域）
+              let cookies = '';
+              try {
+                cookies = webview.WebCookieManager.fetchCookieSync(l.url);
+              } catch (e) {
+                // 忽略
+              }
+              if (pageCookies.length > 0) {
+                cookies = Grabber.mergeCookies(pageCookies, cookies);
+              }
+              // 带上嗅探到的原请求头（页面请求这地址时用的头）：清单可能要特定头才给，空头去拉会 403
+              const headers: Record<string, string> = HttpClient.downloadHeaders(url, cookies, l.headersJson, l.url);
+              let text: string = '';
+              try {
+                text = await HttpClient.fetchText(l.url, headers);
+              } catch (e) {
+                // 原生 http 被 CDN 按指纹/风控 403（surrit 这类）：改走浏览器上下文再拉一次
+                if (WebViewFetcher.hasWebController()) {
+                  try {
+                    text = await WebViewFetcher.fetchText(l.url, headers);
+                    logInfo(`清单改走浏览器上下文: ${l.url.substring(0, 100)}`);
+                  } catch (e2) {
+                    text = '';
+                  }
+                }
+              }
+              if (typeof text === 'string' && text.trim().indexOf('#EXTM3U') === 0) {
+                l.playlistText = text;
+                l.isM3u8 = true;
+                logInfo(`清单已取到: ${l.url.substring(0, 100)}（${text.length} 字符）`);
+              }
+            } catch (e) {
+              // 拉不到就不填，不影响其他候选
+            }
+          })).then((): void => {
+          });
+          await Promise.race([
+            fetchAll,
+            new Promise<void>((resolve: () => void) => {
+              setTimeout(() => {
+                resolve();
+              }, 4000);
+            })
+          ]);
+        } catch (e) {
+          // 忽略，继续用已有的正文比
+        }
+      }
+      // 用当前标题重新算名：嗅探到的链接文件名是嗅探时算的，那时标题可能还是加载占位
+      // （"Wait a moment, loading..."），现在页面已加载、标题是对的，按 URL 原名重新判一次：
+      // 是通用/哈希名就用当前标题兜底，真名不动；fMP4（清单里有 #EXT-X-MAP）的成品改叫 .mp4。
+      const nowTitle: string = this.currentPageTitle();
+      for (const l of links) {
+        const orig: string = l.isM3u8
+          ? guessFileName(l.url).replace(/\.m3u8$/i, '.ts')
+          : guessFileName(l.url);
+        if (isHashLikeName(orig) || isGenericMediaName(orig)) {
+          let nm: string = fallbackMediaName(l.url, l.isM3u8, nowTitle);
+          if (l.playlistText.includes('#EXT-X-MAP') && nm.toLowerCase().endsWith('.ts')) {
+            nm = nm.substring(0, nm.length - 3) + '.mp4';
+          }
+          l.fileName = nm;
+        }
+      }
+      // 广告/预览识别：页面里真正在播的那个 <video> 时长（MSE 的 blob: 也能读 duration）
+      // 远大于候选清单时长，就说明候选是广告或预览分片，不是正片。
+      // 这条是用户“嗅到的 ★ 主视频其实是 910 KB 的广告”的直接修法。
+      const pageDur: number = this.pageMaxVideoDuration;
+      for (const l of links) {
+        l.durationSec = playlistDurationSeconds(l.playlistText);
+      }
+      // 域名级判定：广告联盟的 m3u8 不管多长都不是正片（播放器在跨域 iframe 里时拿不到 <video> 时长，
+      // 这条就不依赖页面状态，实机日志里 sabtpledge/myavlive 这些域全是 LIVE 广告位）。
+      for (const l of links) {
+        if (isKnownAdHost(l.url) && !l.adLike) {
+          l.adLike = true;
+          logInfo(`候选判为广告（域名）：${l.url.substring(0, 100)}`);
+        }
+      }
+      if (pageDur >= 300) {
+        const adLimit: number = Math.min(180, pageDur / 4);
+        for (const l of links) {
+          if (l.durationSec > 0 && l.durationSec < adLimit && !l.adLike) {
+            l.adLike = true;
+            logInfo(`候选判为广告/预览：${l.durationSec} 秒（页面正片 ${Math.round(pageDur)} 秒）`);
+          }
+        }
+      }
+      // 先踢掉 HLS 初始化分片（init-*.mp4，不是视频）
+      const usableLinks: GrabbedLink[] = links.filter((l: GrabbedLink) => !isHlsInitSegment(l));
+      // 同一视频只留最优的一条（master 清单优先、其次最高清晰度），视频排最前
+      let videoLinks: GrabbedLink[] = usableLinks.filter((l: GrabbedLink) => isVideoLink(l));
+      // 正片和广告同时在列表里时，先把广告踢掉；只剩广告时留着但标出来，别当主视频
+      const realVideos: GrabbedLink[] = videoLinks.filter((l: GrabbedLink) => !l.adLike);
+      const onlyAds: boolean = videoLinks.length > 0 && realVideos.length === 0;
+      if (realVideos.length > 0) {
+        videoLinks = realVideos;
+      }
+      const otherLinks: GrabbedLink[] = usableLinks.filter((l: GrabbedLink) => !isVideoLink(l));
+      const bestByKey: Map<string, GrabbedLink> = new Map<string, GrabbedLink>();
+      for (const link of videoLinks) {
+        // r253：同一视频的 HLS 清单和 MP4 直链是两种格式，都留着（以前只按 key 去重，
+        // HLS 分高会把同 key 的 MP4 顶掉，主视频 MP4 在列表里出不来）。
+        const key: string = `${grabVideoKey(link.url)}|${link.isM3u8 ? 'hls' : 'file'}`;
+        const cur: GrabbedLink | undefined = bestByKey.get(key);
+        // 同分也替换：后到的链接是播放器刚换的新签名地址，旧的可能已过期（404）
+        if (!cur || grabVideoScore(link) >= grabVideoScore(cur)) {
+          bestByKey.set(key, link);
+        }
+      }
+      const bestVideos: GrabbedLink[] = Array.from(bestByKey.values());
+      bestVideos.sort((a: GrabbedLink, b: GrabbedLink) => grabVideoScore(b) - grabVideoScore(a));
+      // r221：不再只留得分最高的一条——非广告视频（已按 key 去重、按分排好）都列出来让用户挑
+      // （原版 1DM 是列表任选；只留一条时一旦排第一的是广告/预览，用户就以为“主视频没嗅到”）。
+      // 默认只勾排第一的（得分最高、最可能是主视频），其余不勾；没视频时保持原样。
+      const ordered: GrabbedLink[] = bestVideos.length > 0 ? [...bestVideos] : [...otherLinks];
+      // 默认勾选：有视频只勾排第一的 ★ 主视频；没有视频全勾
+      this.grabItems = ordered.map((link: GrabbedLink, i: number) => {
+        const selected: boolean = bestVideos.length > 0 ? (i === 0 && !link.adLike) : true;
+        const item: GrabItem = new GrabItem(link, selected);
+        if (link.isM3u8) {
+          // m3u8 显示清晰度，清单本身的大小没意义，不用探测
+          item.meta = '';
+        }
+        return item;
+      });
+      // 一个链接都没有：窗口留着但把原因写清楚（视频站的 m3u8 是播放器用 XHR 拉的，没播放时静态解析本来就空）
+      const diag: string = this.pageVideoSummary.length > 0 ? `（${this.pageVideoSummary}）` : '';
+      const adCount: number = links.filter((l: GrabbedLink) => l.adLike).length;
+      logInfo(`抓取完成: 候选 ${links.length} 条，视频 ${videoLinks.length} 条，广告标记 ${adCount} 条，页面时长 ${Math.round(pageDur)} 秒`);
+      if (onlyAds) {
+        this.grabHint = '只抓到广告/预览分片（正片还没开始加载）。先点一下播放器让正片开始播，再点放大镜' + diag;
+      } else {
+        this.grabHint = ordered.length === 0
+          ? '本页没抓到可下载链接：视频站请先在页面里播放视频，再点放大镜' + diag
+          : '';
+      }
+      // 逐个探测大小（带 Referer），逐行更新
+      for (const item of this.grabItems) {
+        if (!item.link.isM3u8) {
+          this.probeGrabItem(item.link.url);
+        }
+      }
+    } catch (e) {
+      this.grabHint = `抓取失败：${(e as Error).message}`;
+    } finally {
+      this.grabLoading = false;
+      // 弹窗通过 @Prop 自动跟随 grabItems/grabHint/grabLoading 刷新，这里不需要重建
+    }
+  }
+
+  /** 探测一个抓取项的大小和类型，更新第二行显示 */
+  private probeGrabItem(url: string): void {
+    HttpClient.probe(url, { 'Referer': this.currentUrl }).then((result) => {
+      const item: GrabItem | undefined =
+        this.grabItems.find((it: GrabItem) => it.link.url === url);
+      if (!item) {
+        return;
+      }
+      const typeLabel: string = typeLabelOf(url, result.contentType);
+      const sizeText: string = result.totalSize >= 0 ? formatSize(result.totalSize) : '未知';
+      item.meta = `${typeLabel} · ${sizeText}`;
+      // 触发 UI 刷新：替换该项对象
+      const idx: number = this.grabItems.findIndex((it: GrabItem) => it.link.url === url);
+      if (idx >= 0) {
+        const replacement: GrabItem = new GrabItem(item.link, item.selected);
+        replacement.meta = item.meta;
+        this.grabItems.splice(idx, 1, replacement);
+      }
+    }).catch(() => {
+      const item: GrabItem | undefined =
+        this.grabItems.find((it: GrabItem) => it.link.url === url);
+      if (item) {
+        item.meta = `${typeLabelOf(url, '')} · 未知`;
+      }
+    });
+  }
+
+  /** 全选 / 全不选 */
+  private setAllGrabSelected(selected: boolean): void {
+    this.grabItems = this.grabItems.map((item: GrabItem) => {
+      const replacement: GrabItem = new GrabItem(item.link, selected);
+      replacement.meta = item.meta;
+      return replacement;
+    });
+  }
+
+  /** 勾选/取消勾选一项（不可变替换，触发 UI 刷新） */
+  private toggleGrabItem(index: number, selected: boolean): void {
+    if (index < 0 || index >= this.grabItems.length) {
+      return;
+    }
+    const cur: GrabItem = this.grabItems[index];
+    const replacement: GrabItem = new GrabItem(cur.link, selected);
+    replacement.meta = cur.meta;
+    this.grabItems.splice(index, 1, replacement);
+  }
+
+  /** 只把勾选的文件加入下载队列 */
+  private addSelectedGrabToQueue(): void {
+    const links: GrabbedLink[] = this.grabItems
+      .filter((item: GrabItem) => item.selected)
+      .map((item: GrabItem) => item.link);
+    if (links.length === 0) {
+      promptAction.showToast({ message: '请先勾选要下载的文件' });
+      return;
+    }
+    this.showGrabDialog = false;
+    // 把当前页地址作为 Referer 一起传下去：下载时发给 CDN，不然很多视频站会 403 拒绝
+    Grabber.getInstance().addAllToQueue(links, this.currentUrl, getContext(this) as common.UIAbilityContext).then((count: number) => {
+      promptAction.showToast({ message: `已加入 ${count} 个下载任务` });
+    });
+  }
+
+  /** 全部加入下载队列（保留旧行为） */
+  private addAllGrabToQueue(): void {
+    const links: GrabbedLink[] = this.grabItems.map((item: GrabItem) => item.link);
+    this.showGrabDialog = false;
+    Grabber.getInstance().addAllToQueue(links, this.currentUrl, getContext(this) as common.UIAbilityContext).then((count: number) => {
+      promptAction.showToast({ message: `已加入 ${count} 个下载任务` });
+    });
+  }
+
+  /** 拉搜索建议（当前搜索引擎的 suggest 接口） */
+  private fetchSuggestions(input: string): void {
+    const settings: SettingsStore = SettingsStore.getInstance();
+    const text: string = input.trim();
+    if (!settings.searchSuggestions || text.length < 2 ||
+      text.startsWith('http://') || text.startsWith('https://')) {
+      this.suggestions = [];
+      this.showSuggestions = false;
+      return;
+    }
+    const engine = settings.getSearchEngine();
+    if (engine.suggestUrl.length === 0) {
+      this.suggestions = [];
+      this.showSuggestions = false;
+      return;
+    }
+    const url: string = engine.suggestUrl.replace('%s', encodeURIComponent(text));
+    HttpClient.fetchText(url).then((text: string) => {
+      // Google/Bing/DuckDuckGo 的 suggest 返回格式不同，这里按数组第二项取
+      const arr: Array<Object> = JSON.parse(text) as Array<Object>;
+      if (arr.length >= 2 && Array.isArray(arr[1])) {
+        const second: Array<Object> = arr[1] as Array<Object>;
+        const list: string[] = [];
+        for (const item of second) {
+          if (typeof item === 'string') {
+            list.push(item);
+          }
+        }
+        this.suggestions = list.slice(0, 5);
+        this.showSuggestions = list.length > 0;
+      }
+    }).catch(() => {
+      // 建议拉不到就静默
+    });
+  }
+
+  /** 地址栏前往：输入网址直接打开，输入文字按当前搜索引擎搜索 */
+  /**
+   * 应用主动加载地址（地址栏 / 切标签 / 刷新等）：记下时间，供 onLoadIntercept 区分
+   * “应用自己要去的网址”和“页内 JS/链接触发的跨站跳转”。后者才拦，前者永远放行。
+   */
+  private loadUrlApp(url: string): void {
+    this.appNavAt = Date.now();
+    const navHost: string = hostOf(url);
+    if (navHost.length > 0) {
+      this.visitedHosts.add(navHost);
+    }
+    // 目标站点需要的 UA 和当前下发的不一样（例如刚从 missav 切到 google）就先换掉：
+    // 光在 onPageShow 里设置不够——同一个 Web 组件内的导航不会重新走一遍挂载流程。
+    this.ensureUserAgentFor(url);
+    // 地址里的中文/空格先编码：直接从系统浏览器复制来的地址常常是解码后的中文，
+    // 原样交给 Web 组件可能加载失败（白屏），编码后才是合法 URL。
+    this.webController.loadUrl(encodeUrlForLoad(url));
+  }
+
+  /**
+   * 应用浏览器 UA。
+   * 默认“用系统 UA”：value 为空串，表示清掉自定义 UA、保持 ArkWeb 自带的那一个。
+   * 原因见 SettingsStore.getBrowserUserAgent——伪装 UA 和引擎真实 UA-CH 对不上，
+   * Cloudflare 的托管验证会直接判机器人，验证页永远过不去。
+   */
+  /** 当前页是不是 Cloudflare 之类的人机验证页（验证过程中不要拦导航、不要注入脚本） */
+  private challengePage: boolean = false;
+  /** 自动切 UA 的尝试记录（host|模式 → 试过），同站同模式只试一次，避免来回重载 */
+  private uaAutoTried: Record<string, boolean> = {};
+  /**
+   * 本标签访问过的 host 集合。
+   * 返回（后退）时目标 host 只要来过就放行——比“返回栈里有这个 URL”可靠得多：
+   * 谷歌/百度会在返回时给地址追加 `&sei=`、`&rsv_spt=` 之类的参数，URL 永远对不齐。
+   */
+  private visitedHosts: Set<string> = new Set<string>();
+  /** 本页子资源失败数、广告拦截数：日志只记汇总，别逐条刷屏（实机一页能刷上百条） */
+  private subFailCount: number = 0;
+  private adBlockCount: number = 0;
+  private adBlockLogged: number = 0;
+  /** 本页已记过日志的嗅探地址（去重）与条数（折叠，别让日志被刷满） */
+  private sniffLogSeen: Set<string> = new Set<string>();
+  /** r252：本页已通过 DOM 读到的 <video> 源地址（去重，同一地址只记一次“DOM 视频源”日志） */
+  private domVideoSrcSeen: Set<string> = new Set<string>();
+  private sniffLogCount: number = 0;
+  /** 本页被嗅探限流略去的条数与“已略去”汇总是否记过（只记一次，别让汇总本身刷屏） */
+  private sniffSuppressedCount: number = 0;
+  private sniffSummaryLogged: boolean = false;
+  /** 嗅探记录属于哪个页面（抓到视频时的 currentUrl）：广告跳转/跟踪中间页不清空记录，
+   * 回到这个页面也不清；真正换到别的页面才清（r221 修 hotntubes 主视频被广告跳转清掉） */
+  private sniffPageUrl: string = '';
+  /** 正在后台拉清单正文的 m3u8 地址（去重，别对同一地址重复拉；最多 3 条并发） */
+  private playlistFetchInFlight: Set<string> = new Set<string>();
+  /** 本页 <video> 里最长的时长（秒）：用来判断抓到的清单是正片还是广告/预览 */
+  private pageMaxVideoDuration: number = 0;
+  /** 本页视频状态摘要（数量/最长时长/readyState/错误码）：抓不到正片时写进弹窗提示，便于定位 */
+  private pageVideoSummary: string = '';
+
+  /** Web 控制器是否已挂载：没挂载时调 setCustomUserAgent 会抛
+   * “The WebviewController must be associated with a Web component”，日志里那条 W 就是这么来的 */
+  private controllerReady: boolean = false;
+  /** 上次真正下发的 UA（setCustomUserAgent 会重载当前页，UA 没变就别重复调） */
+  private appliedUa: string = '';
+  private uaApplied: boolean = false;
+
+  private applyUserAgent(force: boolean = false): void {
+    if (!this.controllerReady) {
+      // 控制器还没挂上：这时候设 UA 必失败（日志里那条 W 就是它）。挂载回调里会再设一次。
+      return;
+    }
+    // r183 M-25：本站自定义 UA 优先（SiteSettings.userAgent），没有才走全局
+    const site: SiteSettings | null = SiteSettingsStore.getInstance().getForUrl(this.currentUrl);
+    let ua: string;
+    if (site && site.userAgent.length > 0) {
+      ua = site.userAgent;
+    } else {
+      ua = SettingsStore.getInstance()
+        .getBrowserUserAgentFor(this.desktopMode, this.currentUrl);
+    }
+    if (!force && this.uaApplied && ua === this.appliedUa) {
+      return;
+    }
+    this.uaApplied = true;
+    this.appliedUa = ua;
+    try {
+      this.webController.setCustomUserAgent(ua);
+      logInfo(`浏览器 UA: ${ua.length > 0 ? ua.substring(0, 60) : '系统默认'}`);
+    } catch (e) {
+      logWarn(`设置 UA 失败: ${(e as Error).message}`);
+    }
+  }
+
+  /** 上次下发的安全 DNS 配置（'OFF' = 已经关掉） */
+  private appliedSecureDns: string = '';
+  private secureDnsApplied: boolean = false;
+
+  /**
+   * 安全 DNS（DoH）：把 Web 内核的域名解析改走 HTTPS，绕开本地 DNS 被污染/被拦。
+   * -102 ERR_CONNECTION_REFUSED 最常见的原因就是 DNS 返回了错误 IP（或被运营商/系统风险库挡掉），
+   * 换成 DoH 解析后往往就能连上，而页面内容、UA、广告拦截都不用动。
+   * 关闭时用 SecureDnsMode.OFF 撤销配置，回到系统 DNS。
+   */
+  private applySecureDns(): void {
+    const enabled: boolean = SettingsStore.getInstance().secureDns;
+    // OFF 时也要传一个合法 URL：API 要求 secureDnsConfig 必须以 http(s) 开头，传 '' 会报 401；
+    // OFF 模式下这个 URL 不会被使用，只是占位。去重 key 用开关状态，避免 ON→OFF 时因 cfg 相同被跳过。
+    const cfg: string = DOH_SERVER;
+    const key: string = enabled ? DOH_SERVER : 'OFF';
+    if (this.secureDnsApplied && key === this.appliedSecureDns) {
+      return;
+    }
+    try {
+      // setHttpDns 是 WebviewController 的**静态**方法（文档写法就是 webview.WebviewController.setHttpDns），
+      // 不是实例方法；调用它会作用到整个 ArkWeb 内核，跟具体 Web 组件无关，所以不需要 controller 已挂载。
+      if (enabled) {
+        webview.WebviewController.setHttpDns(webview.SecureDnsMode.AUTO, cfg);
+      } else {
+        webview.WebviewController.setHttpDns(webview.SecureDnsMode.OFF, cfg);
+      }
+      this.secureDnsApplied = true;
+      this.appliedSecureDns = key;
+      logInfo(enabled ? `安全 DNS 已开启: ${cfg}` : '安全 DNS 已关闭（用系统 DNS）');
+    } catch (e) {
+      logWarn(`设置安全 DNS 失败: ${(e as Error).message}`);
+    }
+  }
+
+  /** 按目标地址切 UA（装载/导航/回退时都走这里，保证 UA 与站点匹配） */
+  private ensureUserAgentFor(url: string): void {
+    if (url.length === 0 || !this.controllerReady) {
+      // 未挂载时先记下不设，等 onControllerAttached 用 force 补一次
+      return;
+    }
+    // r372 开关普查：本站设置的“桌面模式”此前只在保存本站设置那一刻靠
+    // toggleDesktopMode 翻一次会话模式，之后导航到已设过的站点不会自动应用
+    // （effectiveDesktopMode 写了却没人调用）。导航前先把本站显式设置同步进
+    // 会话模式，下面的 UA 计算自然跟上；本站没设（null）时不动会话模式。
+    try {
+      const siteForUa: SiteSettings | null = SiteSettingsStore.getInstance().getForUrl(url);
+      if (siteForUa && siteForUa.desktopMode !== null) {
+        this.desktopMode = siteForUa.desktopMode;
+      }
+    } catch (e) {
+      // 忽略，按会话模式走
+    }
+    const ua: string = SettingsStore.getInstance().getBrowserUserAgentFor(this.desktopMode, url);
+    if (this.uaApplied && ua === this.appliedUa) {
+      return;
+    }
+    this.uaApplied = true;
+    this.appliedUa = ua;
+    try {
+      this.webController.setCustomUserAgent(ua);
+      logInfo(`浏览器 UA 已按站点切换: ${ua.length > 0 ? ua.substring(0, 60) : '系统默认'} ← ${url}`);
+    } catch (e) {
+      logWarn(`设置 UA 失败: ${(e as Error).message}`);
+    }
+  }
+
+  private goToAddress(input: string): void {
+    let text: string = input.trim();
+    if (text.length === 0) {
+      return;
+    }
+    // 停止编辑，避免输入法状态干扰
+    try {
+      this.inputController.stopEditing();
+    } catch (e) {
+      // 忽略
+    }
+    // 按当前搜索引擎/主页设置解析输入
+    text = SettingsStore.getInstance().resolveAddressInput(text);
+    // 本站被屏蔽（按站点设置）：不打开
+    const site: SiteSettings | null = SiteSettingsStore.getInstance().getForUrl(text);
+    if (site && site.blockWebsite === true) {
+      promptAction.showToast({ message: '该网站已被屏蔽（按站点设置）' });
+      return;
+    }
+    const idx: number = this.tabs.findIndex((t: TabInfo) => t.id === this.currentTabId);
+    if (idx >= 0) {
+      const tab: TabInfo = this.tabs[idx];
+      const updated: TabInfo = new TabInfo(tab.id, text);
+      updated.title = tab.title;
+      this.tabs.splice(idx, 1, updated);
+    }
+    this.currentUrl = text;
+    this.addressText = text;
+    try {
+      this.loadUrlApp(text);
+    } catch (e) {
+      logWarn(`打开地址失败: ${(e as Error).message}`);
+    }
+  }
+
+  /** 新标签页（主页） */
+  /** r179 M-18：在新标签页打开指定地址 */
+  private openInNewTab(url: string): void {
+    const id: number = this.nextTabId++;
+    const tab: TabInfo = new TabInfo(id, url);
+    this.tabs.push(tab);
+    this.tabs = this.tabs.slice();
+    this.currentTabId = id;
+    this.currentUrl = url;
+    this.addressText = url;
+    this.saveTabs();
+    try {
+      this.loadUrlApp(url);
+    } catch (e) {
+      logWarn(`新标签打开失败: ${(e as Error).message}`);
+    }
+  }
+
+  private newTab(): void {
+    const id: number = this.nextTabId++;
+    const home: string = SettingsStore.getInstance().homepageUrl;
+    const tab: TabInfo = new TabInfo(id, home);
+    this.tabs.push(tab);
+    this.tabs = this.tabs.slice();
+    this.currentTabId = id;
+    this.currentUrl = tab.url;
+    this.addressText = tab.url;
+    try {
+      this.loadUrlApp(tab.url);
+    } catch (e) {
+      logWarn(`打开新标签失败: ${(e as Error).message}`);
+    }
+  }
+
+  /**
+   * 页面加载后的探测：一次 JS 拿三样东西。
+   * - t/b：标题 + 正文前 400 字，用来认“人机验证页”和 Google 那种“浏览器已不再受支持”；
+   * - u：performance 资源计时里已经拉过的 m3u8/mp4。播放器常常在我们注入钩子之前就把清单拉了，
+   *   靠这个补漏，比只等 XHR/fetch 钩子可靠。
+   */
+  private probePageAfterLoad(): void {
+    const js: string = `(function(){var r={t:'',b:'',u:[],v:[]};try{r.t=document.title||'';}catch(e){}` +
+      `try{r.b=document.body?document.body.innerText.slice(0,400):'';}catch(e){}` +
+      `try{var l=performance.getEntriesByType('resource')||[];for(var i=0;i<l.length;i++){var u=l[i].name||'';` +
+      `if(/\.(m3u8|mp4)(\?|#|$)/i.test(u)&&r.u.length<20){r.u.push(u);}}}catch(e){}` +
+      // 页面里真正在播的视频：时长用来分辨正片（几千秒）和广告/预览（几十秒），
+      // 最大的那个 video 的地址（http 直链时）直接当候选
+      `try{var vs=document.querySelectorAll('video');for(var j=0;j<vs.length;j++){var vv=vs[j];` +
+      `r.v.push({d:(vv.duration||0),w:(vv.clientWidth||0),h:(vv.clientHeight||0),s:(vv.currentSrc||vv.src||''),` +
+      `r:(vv.readyState||0),e:(vv.error&&vv.error.code?vv.error.code:0)});}}catch(e){}` +
+      // r221：上面这段之前一直没生效——r 里没初始化 v，r.v.push 第一次就抛错被 catch 吃掉，
+      // 页面时长恒为 0，广告时长过滤全程不跑（首行已补 v:[]）。播放器还常在同源 iframe 里，
+      // 顶层文档查不到 <video>；同源 iframe 的 contentDocument 能读就扫一遍，
+      // 跨域 iframe 读它会抛错，直接跳过；资源计时也一样补（iframe 里的 m3u8/mp4 请求顶层看不到）。
+      `try{var frs=document.querySelectorAll('iframe');for(var k=0;k<frs.length;k++){try{var fd=frs[k].contentDocument;if(!fd)continue;` +
+      `var vs2=fd.querySelectorAll('video');for(var j2=0;j2<vs2.length;j2++){var vv2=vs2[j2];` +
+      `r.v.push({d:(vv2.duration||0),w:(vv2.clientWidth||0),h:(vv2.clientHeight||0),s:(vv2.currentSrc||vv2.src||''),` +
+      `r:(vv2.readyState||0),e:(vv2.error&&vv2.error.code?vv2.error.code:0)});}` +
+      `try{var fp=frs[k].contentWindow.performance;if(fp){var l2=fp.getEntriesByType('resource')||[];for(var i2=0;i2<l2.length;i2++){var u2=l2[i2].name||'';` +
+      `var u2l=u2.toLowerCase().split('?')[0].split('#')[0];` +
+      `if((u2l.slice(-5)==='.m3u8'||u2l.slice(-4)==='.mp4')&&r.u.length<20){r.u.push(u2);}}}}catch(e3){}}catch(e2){}}}catch(e){}` +
+      `return JSON.stringify(r);})()`;
+    try {
+      this.webController.runJavaScript(js).then((raw: string) => {
+        // ArkWeb 的 runJavaScript 会把字符串结果再包一层引号并转义（"{\"t\":…}"），
+        // 直接 JSON.parse 得到的是一个字符串而不是对象——之前 r93 的自动切 UA 就是栽在这里，
+        // 解析失败直接 return，Google 的“浏览器已不再受支持”永远识别不到。先解开这层再解析。
+        let payload: string = (raw ?? '').trim();
+        if (payload.startsWith('"')) {
+          try {
+            payload = JSON.parse(payload) as string;
+          } catch (e) {
+            payload = '';
+          }
+        }
+        let info: PageProbeInfo | null = null;
+        try {
+          info = JSON.parse(payload.length > 0 ? payload : '{}') as PageProbeInfo;
+        } catch (e) {
+          info = null;
+        }
+        // 解析不出来也不要紧：标题从标签页状态拿，照样能认出“更新浏览器”这类页
+        const tabTitle: string = this.currentPageTitle();
+        const title: string = info ? (info.t ?? tabTitle) : tabTitle;
+        const body: string = info ? (info.b ?? '') : '';
+        const text: string = `${title} ${body}`;
+        if (BrowserLite.looksLikeChallengePage(title) ||
+          text.toLowerCase().includes('just a moment') || text.includes('正在进行安全验证')) {
+          this.challengePage = true;
+        }
+        // 补漏：资源计时里的媒体地址（已经去重，onMediaFound 内部还有一层去重）
+        const urls: string[] = info ? (info.u ?? []) : [];
+        for (const u of urls) {
+          this.onMediaFound(u, u.indexOf('.m3u8') >= 0 ? 'm3u8' : 'video', '', '');
+        }
+        // 页面里 <video> 的最长时长：抓取时用它区分正片与几十秒的广告/预览
+        let maxDur: number = 0;
+        let biggestSrc: string = '';
+        const vids: PageProbeVideo[] = info ? (info.v ?? []) : [];
+        for (const v of vids) {
+          const d: number = v.d ?? 0;
+          if (d > maxDur) {
+            maxDur = d;
+          }
+          const s: string = v.s ?? '';
+          if (s.startsWith('http') && (v.w ?? 0) >= 200 && biggestSrc.length === 0) {
+            biggestSrc = s;
+          }
+        }
+        this.pageMaxVideoDuration = maxDur;
+        // 摘要写给人看：一直缓冲时，readyState 0 + 错误 0 说明“没数据”（清单/分片没下来），
+        // 错误 4 说明“源不支持/被 CORS 拒”，错误 3 是解码问题——三种修法完全不同。
+        if (vids.length > 0) {
+          let maxReady: number = 0;
+          let errCode: number = 0;
+          for (const v of vids) {
+            if ((v.r ?? 0) > maxReady) {
+              maxReady = v.r ?? 0;
+            }
+            if (errCode === 0 && (v.e ?? 0) > 0) {
+              errCode = v.e ?? 0;
+            }
+          }
+          this.pageVideoSummary =
+            `页面视频 ${vids.length} 个，最长 ${Math.round(maxDur)} 秒，readyState ${maxReady}，错误码 ${errCode}`;
+        } else {
+          this.pageVideoSummary = '页面里没有 <video>（播放器可能在跨域 iframe 里）';
+        }
+        if (biggestSrc.length > 0) {
+          this.onMediaFound(biggestSrc, biggestSrc.indexOf('.m3u8') >= 0 ? 'm3u8' : 'video', '', '');
+        }
+        logInfo(`页面探测: ${this.pageVideoSummary} | ${this.currentUrl.substring(0, 100)}`);
+        this.autoFixUserAgent(text);
+      }).catch(() => {
+        // 探测失败不影响浏览
+      });
+    } catch (e) {
+      // 忽略
+    }
+  }
+
+  /**
+   * 需要时给这个站点换另一种 UA 再试一次。
+   * Google 认“UA 里的 Chrome 版本”，版本旧就整页只显示“更新浏览器”；
+   * Cloudflare 认“UA 与 UA-CH 是否自洽”，伪装 UA 就对不上。
+   * 两个要求互斥，所以按站点记住：哪个站自动切过，下次直接用对的那种（SettingsStore.siteUaModes）。
+   */
+  private autoFixUserAgent(text: string): void {
+    const host: string = BrowserLite.hostOf(this.currentUrl);
+    if (host.length === 0 || text.length === 0) {
+      return;
+    }
+    const lower: string = text.toLowerCase();
+    let want: string = '';
+    if (lower.includes('just a moment') || lower.includes('security verification') ||
+      lower.includes('attention required') || lower.includes('checking your browser') ||
+      lower.includes('正在进行安全验证') || lower.includes('正在验证') ||
+      lower.includes('验证成功') || lower.includes('正在等待') || lower.includes('cf-mitigated')) {
+      want = 'native';
+    } else if (lower.includes('不再受支持') || lower.includes('更新浏览器') ||
+      lower.includes('update your browser') || lower.includes('unsupported browser') ||
+      lower.includes('browser is not supported') || lower.includes('out of date')) {
+      want = 'fake';
+    }
+    if (want.length === 0) {
+      return;
+    }
+    const settings: SettingsStore = SettingsStore.getInstance();
+    if (settings.getUaModeForUrl(this.currentUrl) === want) {
+      return;
+    }
+    const key: string = `${host}|${want}`;
+    if (this.uaAutoTried[key] === true) {
+      return;
+    }
+    this.uaAutoTried[key] = true;
+    settings.setUaModeForUrl(this.currentUrl, want);
+    logInfo(`站点 ${host} 的 UA 自动切到 ${want}，重新加载`);
+    // 先切 UA（会重载一次），再显式加载一次保证一定重新请求
+    this.applyUserAgent(true);
+    const reloadUrl: string = this.currentUrl;
+    setTimeout(() => {
+      try {
+        this.loadUrlApp(reloadUrl);
+      } catch (e) {
+        // 忽略
+      }
+    }, 300);
+    promptAction.showToast({
+      message: want === 'native' ? '该站点需人机验证，已改用系统 UA 重试' : '该站点不支持旧内核，已改用兼容 UA 重试'
+    });
+  }
+
+  /** 站内广告跳转器页的路径特征（不吃谷歌的 /url?q=，那是正常的搜索结果跳转） */
+  private static isAdRedirectorUrl(url: string): boolean {
+    const path: string = (url ?? '').split('?')[0].toLowerCase();
+    return /\/(pop|popup|popunder|out|go|away|exit|jump|redirect|redir)(\/|$)/.test(path);
+  }
+
+  /**
+   * r221：这次地址变化是不是广告跳转/跟踪中间页（不要因此清空嗅探记录）。
+   * 通用判定，不针对具体站点：已知广告域、跳转器路径（/pop、/go、/redirect…）、
+   * 广告联盟的点击跟踪参数（clickid）。误判的代价只是多留几条旧记录，
+   * 漏判的代价是主视频被清掉，所以宁可多留。
+   */
+  private static isAdHopUrl(url: string): boolean {
+    if (url.length === 0) {
+      return false;
+    }
+    if (isKnownAdHost(url)) {
+      return true;
+    }
+    if (BrowserLite.isAdRedirectorUrl(url)) {
+      return true;
+    }
+    return url.toLowerCase().includes('clickid=');
+  }
+
+  /** r221：两个地址是不是同一个页面（忽略 ? 查询串和 # 锚点）：广告跳转回来后地址可能多个参数 */
+  private static samePageUrl(a: string, b: string): boolean {
+    const norm = (u: string): string => (u ?? '').split('#')[0].split('?')[0].toLowerCase();
+    return norm(a).length > 0 && norm(a) === norm(b);
+  }
+
+  /** 标题像不像人机验证页（Cloudflare / 通用安全验证） */
+  private static looksLikeChallengePage(title: string): boolean {
+    const t: string = (title ?? '').toLowerCase();
+    if (t.length === 0) {
+      return false;
+    }
+    return t.includes('just a moment') || t.includes('attention required') ||
+      t.includes('security verification') || t.includes('checking your browser') ||
+      t.includes('正在进行安全验证') || t.includes('安全验证');
+  }
+
+  /** 当前站的 JavaScript 是否开启（本站设置优先，其次全局） */
+  private effectiveJavascript(): boolean {
+    const site: SiteSettings | null = SiteSettingsStore.getInstance().getForUrl(this.currentUrl);
+    if (site && site.javascript !== null) {
+      return site.javascript;
+    }
+    return SettingsStore.getInstance().javascriptEnabled;
+  }
+
+  /** 当前站的桌面模式是否开启（本站设置优先，其次全局默认） */
+  private effectiveDesktopMode(): boolean {
+    const site: SiteSettings | null = SiteSettingsStore.getInstance().getForUrl(this.currentUrl);
+    if (site && site.desktopMode !== null) {
+      return site.desktopMode;
+    }
+    return this.desktopMode;
+  }
+
+  /** 当前站是否开启捕获（本站设置优先，其次全局嗅探开关） */
+  private effectiveCaptureEnabled(): boolean {
+    const site: SiteSettings | null = SiteSettingsStore.getInstance().getForUrl(this.currentUrl);
+    if (site && site.captureAudioVideo !== null) {
+      return site.captureAudioVideo;
+    }
+    return SettingsStore.getInstance().sniffEnabled;
+  }
+
+  /** r183 M-25：当前站是否强制允许缩放（本站设置优先，其次全局） */
+  private effectiveForceZoom(): boolean {
+    const site: SiteSettings | null = SiteSettingsStore.getInstance().getForUrl(this.currentUrl);
+    if (site && site.forceZoom !== null) {
+      return site.forceZoom;
+    }
+    return SettingsStore.getInstance().forceZoom;
+  }
+
+  /** r183 M-25：当前站是否加载图片（本站省流量开着就不加载；其次全局图片开关与数据节省） */
+  private effectiveImageAccess(): boolean {
+    // r254：底部菜单“无图”开着就不加载图片（会话内有效）
+    if (this.noImageMode) {
+      return false;
+    }
+    const site: SiteSettings | null = SiteSettingsStore.getInstance().getForUrl(this.currentUrl);
+    if (site && site.saveData === true) {
+      return false;
+    }
+    return SettingsStore.getInstance().imagesEnabled && !SettingsStore.getInstance().dataSaver;
+  }
+
+  /** r183 M-25：当前站是否强制允许文本选择/右键菜单（本站设置任一开着就注入） */
+  private effectiveForceSelection(): boolean {
+    const site: SiteSettings | null = SiteSettingsStore.getInstance().getForUrl(this.currentUrl);
+    if (!site) {
+      return false;
+    }
+    return site.forceTextSelection === true || site.forceContextMenu === true;
+  }
+
+  /** 当前站是否被屏蔽（按站点设置） */
+  private isSiteBlocked(): boolean {
+    const site: SiteSettings | null = SiteSettingsStore.getInstance().getForUrl(this.currentUrl);
+    return site !== null && site.blockWebsite === true;
+  }
+
+  /** 域名→App 映射：当前地址有映射就弹提示（同一地址只提示一次） */
+  private checkUrlMapping(): void {
+    const mapping: UrlAppMapping | null = UrlAppMappingStore.getInstance().findForUrl(this.currentUrl);
+    if (!mapping) {
+      return;
+    }
+    if (this.lastMappingPromptUrl === this.currentUrl) {
+      return;
+    }
+    this.lastMappingPromptUrl = this.currentUrl;
+    this.pendingMappingUrl = this.currentUrl;
+    this.pendingMappingPackages = mapping.mapping;
+    this.openUrlMappingPrompt();
+  }
+
+  /** 用映射的 App 打开当前地址 */
+  private async openInMappedApp(): Promise<void> {
+    this.showUrlMappingPrompt = false;
+    const first: string = this.pendingMappingPackages.split(',')[0].trim();
+    if (first.length === 0) {
+      return;
+    }
+    try {
+      const context: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+      await context.startAbility({
+        bundleName: first,
+        action: 'ohos.want.action.viewData',
+        uri: this.pendingMappingUrl
+      });
+    } catch (e) {
+      promptAction.showToast({ message: `打不开该应用: ${(e as Error).message}` });
+    }
+  }
+
+  /** 把当前页加到快捷方式条 */
+  private async addCurrentPageShortcut(): Promise<void> {
+    const idx: number = this.tabs.findIndex((t: TabInfo) => t.id === this.currentTabId);
+    const title: string = idx >= 0 && this.tabs[idx].title.length > 0
+      ? this.tabs[idx].title : BrowserLite.hostOf(this.currentUrl);
+    const ok: boolean = await ShortcutStore.getInstance().add(title, this.currentUrl, '#1A73E8');
+    if (ok) {
+      this.shortcuts = ShortcutStore.getInstance().getAll();
+      promptAction.showToast({ message: '已添加到快捷方式' });
+    } else {
+      promptAction.showToast({ message: '添加失败' });
+    }
+  }
+
+  /** 保存当前标签页地址（供下次启动恢复） */
+  private saveTabs(): void {
+    try {
+      // r217：连返回栈一起存，只存地址的话重启后侧滑直接回下载列表
+      const data: SavedTab[] = this.tabs.map((t: TabInfo): SavedTab => {
+        return { url: t.url, history: t.history.slice() };
+      });
+      const context: Context = getContext(this) as Context;
+      // 用偏好存标签页列表
+      const prefs = preferences.getPreferencesSync(context, { name: 'onedm_lite_tabs' });
+      prefs.putSync('saved_tabs', JSON.stringify(data));
+      // r219：同时存当前标签是哪个，恢复时回到同一个标签，而不是永远第一个
+      prefs.putSync('saved_current_tab_id', this.currentTabId);
+      prefs.flushSync();
+    } catch (e) {
+      // 忽略
+    }
+  }
+
+  private loadSavedTabs(): SavedTab[] {
+    try {
+      const context: Context = getContext(this) as Context;
+      const prefs = preferences.getPreferencesSync(context, { name: 'onedm_lite_tabs' });
+      const text: string = prefs.getSync('saved_tabs', '[]') as string;
+      const parsed: Object = JSON.parse(text);
+      if (!(parsed instanceof Array)) {
+        return [];
+      }
+      const arr: Array<Object> = parsed as Array<Object>;
+      const out: SavedTab[] = [];
+      for (let i: number = 0; i < arr.length; i++) {
+        const item: Object = arr[i];
+        if (typeof item === 'string') {
+          // 旧格式：只有地址，返回栈为空
+          out.push({ url: item as string, history: [] });
+        } else if (item !== null && typeof item === 'object') {
+          const o: SavedTab = item as SavedTab;
+          const url: string = typeof o.url === 'string' ? o.url : '';
+          const hist: string[] = Array.isArray(o.history) ? (o.history as string[]) : [];
+          if (url.length > 0) {
+            out.push({ url: url, history: hist });
+          }
+        }
+      }
+      return out;
+    } catch (e) {
+      return [];
+    }
+  }
+
+  /** 保存当前网页（HTML 源码存到下载目录） */
+  private async saveWebPage(): Promise<void> {
+    try {
+      const html: string = await this.webController.runJavaScript(
+        'document.documentElement.outerHTML') as string;
+      const context: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+      const host: string = BrowserLite.hostOf(this.currentUrl).replace(/[^a-zA-Z0-9.-]/g, '_');
+      const path: string = MediaHelper.writeTextFile(context, `webpage_${host}_${Date.now()}.html`, html);
+      promptAction.showToast({ message: `网页已保存到 ${path}` });
+    } catch (e) {
+      promptAction.showToast({ message: `保存网页失败: ${(e as Error).message}` });
+    }
+  }
+
+  /** 打开本站设置弹窗（先读当前站的设置） */
+  private openSiteSettings(): void {
+    const host: string = BrowserLite.hostOf(this.currentUrl);
+    const site: SiteSettings | null = SiteSettingsStore.getInstance().getForUrl(this.currentUrl);
+    this.siteAdblock = site ? site.adblock : null;
+    this.siteDesktop = site ? site.desktopMode : null;
+    this.siteJavascript = site ? site.javascript : null;
+    this.sitePopupBlock = site ? site.popupBlock : null;
+    this.siteCapture = site ? site.captureAudioVideo : null;
+    this.siteBlockWebsite = site ? site.blockWebsite : null;
+    // r183 M-25：按站点新增项
+    this.siteForceZoom = site ? site.forceZoom : null;
+    this.siteForceTextSelection = site ? site.forceTextSelection : null;
+    this.siteForceContextMenu = site ? site.forceContextMenu : null;
+    this.siteSaveData = site ? site.saveData : null;
+    this.siteDoNotTrack = site ? site.doNotTrack : null;
+    this.siteRemoveIdentifyingHeaders = site ? site.removeIdentifyingHeaders : null;
+    this.siteUserAgent = site ? site.userAgent : '';
+    this.openSiteSettingsDialog();
+  }
+
+  /** 保存本站设置 */
+  private async saveSiteSettings(): Promise<void> {
+    const host: string = BrowserLite.hostOf(this.currentUrl);
+    if (host.length === 0) {
+      this.showSiteSettings = false;
+      return;
+    }
+    const site: SiteSettings = SiteSettingsStore.getInstance().getOrCreate(host);
+    site.adblock = this.siteAdblock;
+    site.desktopMode = this.siteDesktop;
+    site.javascript = this.siteJavascript;
+    site.popupBlock = this.sitePopupBlock;
+    site.captureAudioVideo = this.siteCapture;
+    site.blockWebsite = this.siteBlockWebsite;
+    // r183 M-25：按站点新增项
+    site.forceZoom = this.siteForceZoom;
+    site.forceTextSelection = this.siteForceTextSelection;
+    site.forceContextMenu = this.siteForceContextMenu;
+    site.saveData = this.siteSaveData;
+    site.doNotTrack = this.siteDoNotTrack;
+    site.removeIdentifyingHeaders = this.siteRemoveIdentifyingHeaders;
+    site.userAgent = this.siteUserAgent;
+    await SiteSettingsStore.getInstance().set(host, site);
+    this.showSiteSettings = false;
+    promptAction.showToast({ message: '本站设置已保存' });
+    // 桌面模式变了就按新模式重载
+    if (site.desktopMode !== null && site.desktopMode !== this.desktopMode) {
+      this.toggleDesktopMode();
+    }
+  }
+
+  /** r178 M-03：边缘滑动切标签。左边缘（<24vp）右滑→上一个标签；右边缘（>宽-24vp）左滑→下一个。
+   * 触发后置 edgeSwipeHandled，onBackPress 见到就直接消费，不再回退，避免一次滑动又切标签又回退。 */
+  private handleEdgeSwipeTouch(event: TouchEvent): void {
+    const touches: TouchObject[] = event.touches;
+    if (touches.length === 0) {
+      return;
+    }
+    const t: TouchObject = touches[0];
+    if (event.type === TouchType.Down) {
+      this.edgeTouchStartX = t.windowX;
+      this.edgeTouchStartY = t.windowY;
+      this.edgeSwipeDone = false;
+      return;
+    }
+    if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+      this.edgeTouchStartX = -1;
+      this.edgeTouchStartY = -1;
+      this.edgeSwipeDone = false;
+      return;
+    }
+    // Move：起点在边缘内且横向位移够大才触发，一次触摸只触发一次
+    if (event.type !== TouchType.Move || this.edgeSwipeDone || this.edgeTouchStartX < 0) {
+      return;
+    }
+    const dx: number = t.windowX - this.edgeTouchStartX;
+    const dy: number = t.windowY - this.edgeTouchStartY;
+    if (Math.abs(dy) > Math.abs(dx)) {
+      return;
+    }
+    if (this.edgeTouchStartX < 24 && dx > 60) {
+      // 左边缘右滑 → 上一个标签
+      this.edgeSwipeDone = true;
+      this.edgeSwipeHandled = true;
+      this.switchTab(-1);
+    } else if (this.webWidthVp > 0 && this.edgeTouchStartX > this.webWidthVp - 24 && dx < -60) {
+      // 右边缘左滑 → 下一个标签
+      this.edgeSwipeDone = true;
+      this.edgeSwipeHandled = true;
+      this.switchTab(1);
+    }
+  }
+
+  /** 切换到上一个/下一个标签页（地址栏滑动手势用） */
+  private switchTab(delta: number): void {
+    const idx: number = this.tabs.findIndex((t: TabInfo) => t.id === this.currentTabId);
+    if (idx < 0 || this.tabs.length <= 1) {
+      return;
+    }
+    const next: number = (idx + delta + this.tabs.length) % this.tabs.length;
+    const tab: TabInfo = this.tabs[next];
+    this.currentTabId = tab.id;
+    this.currentUrl = tab.url;
+    this.addressText = tab.url;
+    try {
+      this.loadUrlApp(tab.url);
+    } catch (e) {
+      // 忽略
+    }
+  }
+
+  /** 关闭一个标签页（r178 M-04：关后 5 秒内可在底部撤销条里恢复） */
+  private closeTab(index: number): void {
+    if (this.tabs.length <= 1) {
+      return;
+    }
+    const closing: TabInfo = this.tabs[index];
+    // r178 M-04：记下被关的标签（连同它自己的返回栈），供撤销恢复
+    this.lastClosedTab = closing;
+    this.lastClosedTabIndex = index;
+    this.lastClosedWasCurrent = closing.id === this.currentTabId;
+    this.tabs.splice(index, 1);
+    this.tabs = this.tabs.slice();
+    if (closing.id === this.currentTabId) {
+      const tab: TabInfo = this.tabs[Math.max(0, index - 1)];
+      this.currentTabId = tab.id;
+      this.currentUrl = tab.url;
+      this.addressText = tab.url;
+      try {
+        this.loadUrlApp(tab.url);
+      } catch (e) {
+        // 忽略
+      }
+    }
+    this.saveTabs();
+    // r178 M-04：弹出撤销条，5 秒后自动消失；再关一个标签就刷新它
+    if (this.undoTimerId !== 0) {
+      clearTimeout(this.undoTimerId);
+      this.undoTimerId = 0;
+    }
+    const label: string = closing.title.length > 0 ? closing.title : closing.url;
+    this.undoBarText = `已关闭标签：${label.length > 24 ? label.slice(0, 24) + '…' : label}`;
+    this.showUndoBar = true;
+    this.undoTimerId = setTimeout(() => {
+      this.showUndoBar = false;
+      this.lastClosedTab = null;
+      this.undoTimerId = 0;
+    }, 5000);
+  }
+
+  /** r178 M-04：撤销刚才关闭的标签，恢复到原来的位置 */
+  /** r179 M-14：打开页内查找条 */
+  private openFindBar(): void {
+    this.showFindBar = true;
+    this.findQuery = '';
+    this.findResult = '';
+  }
+
+  /** r179 M-14：关闭页内查找条并清除页面高亮 */
+  private closeFindBar(): void {
+    this.showFindBar = false;
+    this.findQuery = '';
+    this.findResult = '';
+    if (this.controllerReady) {
+      try {
+        this.webController.runJavaScript(FIND_SCRIPT + `;window.__onedmFindClear && window.__onedmFindClear();`).catch(() => {});
+      } catch (e) {
+        // 忽略
+      }
+    }
+  }
+
+  /** r179 M-14：执行查找（定义 + 调用拼成一段发过去，页面跳转后函数不丢） */
+  private runFind(query: string): void {
+    if (!this.controllerReady) {
+      return;
+    }
+    const q: string = query.trim();
+    if (q.length === 0) {
+      this.findResult = '';
+      return;
+    }
+    const safe: string = q.replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/\n/g, ' ');
+    try {
+      this.webController.runJavaScript(FIND_SCRIPT + `;window.__onedmFind('${safe}');`).then((r: string) => {
+        const count: number = Number(r);
+        if (isNaN(count) || count <= 0) {
+          this.findResult = '未找到';
+        } else {
+          this.findResult = `1/${count}`;
+        }
+      }).catch(() => {
+        this.findResult = '';
+      });
+    } catch (e) {
+      // 忽略
+    }
+  }
+
+  /** r179 M-14：上一个（dir=-1）/下一个（dir=1）匹配 */
+  private findNav(dir: number): void {
+    if (!this.controllerReady || this.findQuery.trim().length === 0) {
+      return;
+    }
+    try {
+      this.webController.runJavaScript(FIND_SCRIPT + `;window.__onedmFindNav(${dir});`).then((r: string) => {
+        const s: string = (r ?? '').replace(/^\"|\"$/g, '');
+        this.findResult = s.length > 0 ? s : '';
+      }).catch(() => {});
+    } catch (e) {
+      // 忽略
+    }
+  }
+
+  /**
+   * r197：按原版 AdBlock 的资源类型判定（Accept 头优先，URL 后缀兜底）。
+   * 类型只影响带 $script/$image/$stylesheet/$font/$xmlhttprequest 等选项的规则；
+   * 无类型选项的规则（绝大多数 ||域名^）对所有类型都生效。
+   */
+  private static resourceTypeOf(reqUrl: string, acceptValue: string): ResourceType {
+    const a: string = (acceptValue ?? '').toLowerCase();
+    if (a.length > 0) {
+      if (a.includes('text/html')) {
+        return 'subdocument';
+      }
+      if (a.includes('image/')) {
+        return 'image';
+      }
+      if (a.includes('text/css')) {
+        return 'stylesheet';
+      }
+      if (a.includes('javascript') || a.includes('ecmascript')) {
+        return 'script';
+      }
+      if (a.includes('video/') || a.includes('audio/') || a.includes('mpegurl') || a.includes('dash+xml')) {
+        return 'media';
+      }
+      if (a.includes('font/')) {
+        return 'font';
+      }
+      if (a.includes('json') || a.includes('xml') || a.includes('text/plain')) {
+        return 'xmlhttprequest';
+      }
+    }
+    const lower: string = reqUrl.toLowerCase().split('?')[0].split('#')[0];
+    if (/\.(css)(\.|$)/.test(lower) || lower.endsWith('.css')) {
+      return 'stylesheet';
+    }
+    if (lower.endsWith('.js') || lower.endsWith('.mjs')) {
+      return 'script';
+    }
+    if (/\.(png|jpg|jpeg|gif|webp|svg|ico|bmp|avif)$/.test(lower)) {
+      return 'image';
+    }
+    if (/\.(woff|woff2|ttf|otf|eot)$/.test(lower)) {
+      return 'font';
+    }
+    if (/\.(mp4|webm|mov|mp3|m4a|aac|flv|m3u8|ts|m4s)$/.test(lower)) {
+      return 'media';
+    }
+    if (lower.endsWith('.html') || lower.endsWith('.htm')) {
+      return 'subdocument';
+    }
+    if (lower.endsWith('.json') || lower.endsWith('.xml')) {
+      return 'xmlhttprequest';
+    }
+    return 'other';
+  }
+
+  /** r180 M-06：化妆品过滤器——把隐藏规则注成 <style id="__onedm-cosmetic">，后加载的广告元素也会被 CSS 藏掉。
+   * 开关关着时把已注入的 <style> 删掉（恢复被藏的元素）。页面加载完和回到浏览器时各调一次。 */
+  private injectCosmeticFilter(): void {
+    if (!this.controllerReady) {
+      return;
+    }
+    const s: SettingsStore = SettingsStore.getInstance();
+    if (!s.cosmeticFilterEnabled) {
+      try {
+        this.webController.runJavaScript(`(function(){var st=document.getElementById('__onedm-cosmetic');if(st)st.remove();})();`).catch(() => {});
+      } catch (e) {
+        // 忽略
+      }
+      return;
+    }
+    const selectors: string[] = COSMETIC_BUILTIN_SELECTORS.concat(s.customCosmeticRules)
+      .concat(FilterSourceStore.getInstance().getEnabledCosmeticSelectors());
+    if (selectors.length === 0) {
+      return;
+    }
+    const css: string = selectors.join(',') + '{display:none !important;}';
+    const safe: string = css.replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/\n/g, ' ');
+    const js: string = `(function(){var st=document.getElementById('__onedm-cosmetic');if(!st){st=document.createElement('style');st.id='__onedm-cosmetic';(document.head||document.documentElement).appendChild(st);}st.textContent='${safe}';})();`;
+    try {
+      this.webController.runJavaScript(js).catch(() => {});
+    } catch (e) {
+      // 忽略
+    }
+  }
+
+  /** r181 M-10：视频全屏横屏切换（true=横屏，false=恢复竖屏） */
+  private async setVideoOrientation(landscape: boolean): Promise<void> {
+    try {
+      const win: window.Window = await window.getLastWindow(getContext(this) as common.UIAbilityContext);
+      await win.setPreferredOrientation(landscape ? window.Orientation.LANDSCAPE : window.Orientation.PORTRAIT);
+      logInfo(`视频方向已切为${landscape ? '横屏' : '竖屏'}`);
+    } catch (e) {
+      logWarn(`视频横屏切换失败: ${(e as Error).message}`);
+    }
+  }
+
+  /** r181 M-09：打开页内视频预览（直接播嗅探到的视频地址，不下载） */
+  private openVideoPreview(url: string): void {
+    if (url.length === 0) {
+      return;
+    }
+    this.previewVideoUrl = url;
+    this.showVideoPreview = true;
+  }
+
+  /** r181 M-09：关闭页内视频预览 */
+  private closeVideoPreview(): void {
+    try {
+      this.previewVideoController.stop();
+    } catch (e) {
+      // 忽略
+    }
+    this.showVideoPreview = false;
+    this.previewVideoUrl = '';
+  }
+
+  /** r182 M-24：允许复制粘贴选择（全局）——设置开着时注入强制选择脚本 */
+  private injectSelectionCopyPaste(): void {
+    if (!this.controllerReady || !SettingsStore.getInstance().allowSelectionCopyPaste) {
+      return;
+    }
+    try {
+      this.webController.runJavaScript(SELECTION_SCRIPT).catch(() => {});
+    } catch (e) {
+      // 忽略
+    }
+  }
+
+  /** r182 M-27：全局 Cookie 开关——关着时清掉全部 Cookie（ArkWeb 没有禁 Cookie 的开关，清掉是现有 API 能做的最接近的） */
+  private applyCookieSetting(): void {
+    if (SettingsStore.getInstance().cookiesEnabled) {
+      return;
+    }
+    try {
+      webview.WebCookieManager.clearAllCookies();
+      logInfo('Cookie 开关已关，已清除全部 Cookie');
+    } catch (e) {
+      // 忽略
+    }
+  }
+
+  private undoCloseTab(): void {
+    const tab: TabInfo | null = this.lastClosedTab;
+    if (tab === null) {
+      this.showUndoBar = false;
+      return;
+    }
+    if (this.undoTimerId !== 0) {
+      clearTimeout(this.undoTimerId);
+      this.undoTimerId = 0;
+    }
+    const idx: number = Math.min(Math.max(0, this.lastClosedTabIndex), this.tabs.length);
+    this.tabs.splice(idx, 0, tab);
+    this.tabs = this.tabs.slice();
+    if (this.lastClosedWasCurrent) {
+      this.currentTabId = tab.id;
+      this.currentUrl = tab.url;
+      this.addressText = tab.url;
+      try {
+        this.loadUrlApp(tab.url);
+      } catch (e) {
+        // 忽略
+      }
+    }
+    this.saveTabs();
+    this.lastClosedTab = null;
+    this.showUndoBar = false;
+  }
+}

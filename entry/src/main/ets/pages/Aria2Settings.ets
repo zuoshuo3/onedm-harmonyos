@@ -1,0 +1,336 @@
+/**
+ * Aria2 设置页（r253）
+ * 分组与默认值照搬奇妙下载实测能下通的那套参数。改完即保存，下一次 Aria2 下载就用新值。
+ * BT/磁力不做（本应用不下载 BT）；check-certificate 不放出来（C++ 里硬编码 false）。
+ */
+import { SettingsStore } from '../services/SettingsStore';
+import { Theme } from '../services/Theme';
+import { Immersive } from '../services/Immersive';
+import { logWarn } from '../utils/Logger';
+
+/** 文本/数字编辑弹窗（点行右侧的值打开，输完点保存） */
+@CustomDialog
+struct Aria2EditDialog {
+  controller?: CustomDialogController;
+  title: string = '';
+  value: string = '';
+  isNumber: boolean = true;
+  onSave: (text: string) => void = () => {};
+  onDismiss: () => void = () => {};
+  @State local: string = '';
+
+  aboutToAppear(): void {
+    this.local = this.value;
+  }
+
+  aboutToDisappear(): void {
+    this.onDismiss();
+  }
+
+  build() {
+    Column({ space: 8 }) {
+      Text(this.title).fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text())
+      TextInput({ text: this.local, placeholder: this.value }).height(44).borderRadius(22)
+        .padding({ left: 16, right: 16 })
+        .type(this.isNumber ? InputType.Number : InputType.Normal)
+        .onChange((v: string) => {
+          this.local = v;
+        })
+      Row({ space: 8 }) {
+        Button('保存').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40).borderRadius(20).fontSize(15)
+          .systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
+          .onClick(() => {
+            this.onSave(this.local);
+          })
+        // r290：「取消」按钮已按用户要求删除（本页唯一获准改动），取消走点弹窗外/侧滑
+      }
+    }.padding(16).width('100%')
+  }
+}
+
+/** 单选弹窗（文件预分配方式：选中只靠蓝字） */
+@CustomDialog
+struct Aria2OptionDialog {
+  controller?: CustomDialogController;
+  title: string = '';
+  items: string[] = [];
+  current: string = '';
+  onPick: (item: string) => void = () => {};
+  onDismiss: () => void = () => {};
+
+  aboutToDisappear(): void {
+    this.onDismiss();
+  }
+
+  build() {
+    Column({ space: 8 }) {
+      Text(this.title).fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text())
+      ForEach(this.items, (item: string) => {
+        Button(item).width('100%').height(44).fontSize(15)
+          .fontColor(item === this.current ? '#007AFF' : Theme.text())
+          .backgroundColor(Color.Transparent)
+          .onClick(() => {
+            this.onPick(item);
+          })
+      })
+    }.padding(16).width('100%')
+  }
+}
+
+/** r288 A6：HdsNavigation 目标页（原生标题栏给标题，返回走导航栈），不再是 @Entry 路由页 */
+@Component
+export struct Aria2Settings {
+  @State maxConcurrent: number = 5;
+  @State maxConnectionPerServer: number = 16;
+  @State split: number = 16;
+  @State minSplitSizeMB: number = 20;
+  @State maxOverallDownloadLimitKBps: number = 0;
+  @State maxDownloadLimitKBps: number = 0;
+  @State continueDownload: boolean = true;
+  @State fileAllocation: string = 'none';
+  @State diskCacheMB: number = 16;
+  @State userAgent: string = 'Transmission/2.94';
+  @State connectTimeoutSec: number = 60;
+  @State timeoutSec: number = 60;
+  @State maxTries: number = 5;
+  @State retryWaitSec: number = 0;
+
+  private editController: CustomDialogController | null = null;
+  private optionController: CustomDialogController | null = null;
+
+  aboutToAppear(): void {
+    const s: SettingsStore = SettingsStore.getInstance();
+    this.maxConcurrent = s.aria2MaxConcurrent;
+    this.maxConnectionPerServer = s.aria2MaxConnectionPerServer;
+    this.split = s.aria2Split;
+    this.minSplitSizeMB = s.aria2MinSplitSizeMB;
+    this.maxOverallDownloadLimitKBps = s.aria2MaxOverallDownloadLimitKBps;
+    this.maxDownloadLimitKBps = s.aria2MaxDownloadLimitKBps;
+    this.continueDownload = s.aria2Continue;
+    this.fileAllocation = s.aria2FileAllocation;
+    this.diskCacheMB = s.aria2DiskCacheMB;
+    this.userAgent = s.aria2UserAgent;
+    this.connectTimeoutSec = s.aria2ConnectTimeoutSec;
+    this.timeoutSec = s.aria2TimeoutSec;
+    this.maxTries = s.aria2MaxTries;
+    this.retryWaitSec = s.aria2RetryWaitSec;
+  }
+
+  /** 改完即落盘（Settings.ets 的 autoSave 同款做法） */
+  private apply(): void {
+    const s: SettingsStore = SettingsStore.getInstance();
+    s.aria2MaxConcurrent = this.maxConcurrent;
+    s.aria2MaxConnectionPerServer = this.maxConnectionPerServer;
+    s.aria2Split = this.split;
+    s.aria2MinSplitSizeMB = this.minSplitSizeMB;
+    s.aria2MaxOverallDownloadLimitKBps = this.maxOverallDownloadLimitKBps;
+    s.aria2MaxDownloadLimitKBps = this.maxDownloadLimitKBps;
+    s.aria2Continue = this.continueDownload;
+    s.aria2FileAllocation = this.fileAllocation;
+    s.aria2DiskCacheMB = this.diskCacheMB;
+    s.aria2UserAgent = this.userAgent;
+    s.aria2ConnectTimeoutSec = this.connectTimeoutSec;
+    s.aria2TimeoutSec = this.timeoutSec;
+    s.aria2MaxTries = this.maxTries;
+    s.aria2RetryWaitSec = this.retryWaitSec;
+    s.save().catch((e: Error) => {
+      logWarn(`保存 Aria2 设置失败: ${e.message}`);
+    });
+  }
+
+  /** 数字行：点开弹窗输入，非法输入回落默认值，超范围夹到边界 */
+  private editNumber(title: string, current: number, min: number, max: number,
+    fallback: number, set: (v: number) => void): void {
+    this.editController = new CustomDialogController({
+      builder: Aria2EditDialog({
+        title: title,
+        value: `${current}`,
+        isNumber: true,
+        onSave: (text: string) => {
+          const n: number = parseInt(text, 10);
+          const v: number = isNaN(n) ? fallback : Math.min(max, Math.max(min, n));
+          set(v);
+          this.apply();
+          this.editController?.close();
+        },
+        onDismiss: () => {}
+      }),
+      alignment: DialogAlignment.Center,
+      autoCancel: true,
+      customStyle: false,
+      backgroundColor: Color.Transparent,
+      cornerRadius: 24,
+      maskColor: 'rgba(0, 0, 0, 0.22)',
+      systemMaterial: Theme.materialOrFallback()
+    });
+    this.editController.open();
+  }
+
+  /** User-Agent 行：点开弹窗输入，空着回落默认值 */
+  private editUserAgent(): void {
+    this.editController = new CustomDialogController({
+      builder: Aria2EditDialog({
+        title: 'User-Agent',
+        value: this.userAgent,
+        isNumber: false,
+        onSave: (text: string) => {
+          const v: string = text.trim();
+          this.userAgent = v.length > 0 ? v : 'Transmission/2.94';
+          this.apply();
+          this.editController?.close();
+        },
+        onDismiss: () => {}
+      }),
+      alignment: DialogAlignment.Center,
+      autoCancel: true,
+      customStyle: false,
+      backgroundColor: Color.Transparent,
+      cornerRadius: 24,
+      maskColor: 'rgba(0, 0, 0, 0.22)',
+      systemMaterial: Theme.materialOrFallback()
+    });
+    this.editController.open();
+  }
+
+  /** 文件预分配方式：点开单选（none / prealloc / falloc） */
+  private editFileAllocation(): void {
+    this.optionController = new CustomDialogController({
+      builder: Aria2OptionDialog({
+        title: '文件预分配方式',
+        items: ['none', 'prealloc', 'falloc'],
+        current: this.fileAllocation,
+        onPick: (item: string) => {
+          this.fileAllocation = item;
+          this.apply();
+          this.optionController?.close();
+        },
+        onDismiss: () => {}
+      }),
+      alignment: DialogAlignment.Center,
+      autoCancel: true,
+      customStyle: false,
+      backgroundColor: Color.Transparent,
+      cornerRadius: 24,
+      maskColor: 'rgba(0, 0, 0, 0.22)',
+      systemMaterial: Theme.materialOrFallback()
+    });
+    this.optionController.open();
+  }
+
+  build(): void {
+    Scroll() {
+      Column() {
+        Text('基础设置').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text())
+          .width('100%').textAlign(TextAlign.Center).padding({ top: 20, bottom: 8 })
+        Column() {
+          this.valueRow('最大同时下载数', `${this.maxConcurrent}`, () => {
+            this.editNumber('最大同时下载数', this.maxConcurrent, 1, 10, 5, (v: number) => {
+              this.maxConcurrent = v;
+            });
+          })
+          this.valueRow('单服务器最大连接数', `${this.maxConnectionPerServer}`, () => {
+            this.editNumber('单服务器最大连接数', this.maxConnectionPerServer, 1, 16, 16, (v: number) => {
+              this.maxConnectionPerServer = v;
+            });
+          })
+          this.valueRow('单任务最大线程数', `${this.split}`, () => {
+            this.editNumber('单任务最大线程数', this.split, 1, 16, 16, (v: number) => {
+              this.split = v;
+            });
+          })
+          this.valueRow('最小分片大小', `${this.minSplitSizeMB.toFixed(2)} MB`, () => {
+            this.editNumber('最小分片大小（MB）', this.minSplitSizeMB, 1, 100, 20, (v: number) => {
+              this.minSplitSizeMB = v;
+            });
+          })
+        }.padding(12).backgroundColor(Theme.surface()).borderRadius(8).alignItems(HorizontalAlign.Start)
+
+        Text('下载设置').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text())
+          .width('100%').textAlign(TextAlign.Center).padding({ top: 20, bottom: 8 })
+        Column() {
+          this.valueRow('全局最大下载速度', this.maxOverallDownloadLimitKBps === 0 ? '不限制' : `${this.maxOverallDownloadLimitKBps} KB/s`, () => {
+            this.editNumber('全局最大下载速度（KB/s，0 = 不限制）', this.maxOverallDownloadLimitKBps, 0, 1000000, 0, (v: number) => {
+              this.maxOverallDownloadLimitKBps = v;
+            });
+          })
+          this.valueRow('单任务最大下载速度', this.maxDownloadLimitKBps === 0 ? '不限制' : `${this.maxDownloadLimitKBps} KB/s`, () => {
+            this.editNumber('单任务最大下载速度（KB/s，0 = 不限制）', this.maxDownloadLimitKBps, 0, 1000000, 0, (v: number) => {
+              this.maxDownloadLimitKBps = v;
+            });
+          })
+          this.toggleRow('断点续传', this.continueDownload, (v: boolean) => {
+            this.continueDownload = v;
+          })
+          this.valueRow('文件预分配方式', this.fileAllocation, () => {
+            this.editFileAllocation();
+          })
+          this.valueRow('磁盘缓存', `${this.diskCacheMB.toFixed(2)} MB`, () => {
+            this.editNumber('磁盘缓存（MB）', this.diskCacheMB, 0, 64, 16, (v: number) => {
+              this.diskCacheMB = v;
+            });
+          })
+        }.padding(12).backgroundColor(Theme.surface()).borderRadius(8).alignItems(HorizontalAlign.Start)
+
+        Text('高级设置').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text())
+          .width('100%').textAlign(TextAlign.Center).padding({ top: 20, bottom: 8 })
+        Column() {
+          this.valueRow('User-Agent', this.userAgent, () => {
+            this.editUserAgent();
+          })
+          this.valueRow('连接超时时间', `${this.connectTimeoutSec} 秒`, () => {
+            this.editNumber('连接超时时间（秒）', this.connectTimeoutSec, 10, 300, 60, (v: number) => {
+              this.connectTimeoutSec = v;
+            });
+          })
+          this.valueRow('下载超时时间', `${this.timeoutSec} 秒`, () => {
+            this.editNumber('下载超时时间（秒）', this.timeoutSec, 10, 600, 60, (v: number) => {
+              this.timeoutSec = v;
+            });
+          })
+          this.valueRow('最大重试次数', `${this.maxTries}`, () => {
+            this.editNumber('最大重试次数（0 = 不限制）', this.maxTries, 0, 20, 5, (v: number) => {
+              this.maxTries = v;
+            });
+          })
+          this.valueRow('重试等待时间', `${this.retryWaitSec} 秒`, () => {
+            this.editNumber('重试等待时间（秒）', this.retryWaitSec, 0, 60, 0, (v: number) => {
+              this.retryWaitSec = v;
+            });
+          })
+        }.padding(12).backgroundColor(Theme.surface()).borderRadius(8).alignItems(HorizontalAlign.Start)
+      }.padding({ left: 16, right: 16, bottom: Immersive.navBarHeightVp }).backgroundColor(Theme.background())
+    }.width('100%').height('100%').backgroundColor(Theme.background())
+  }
+
+  /** 一行“文字 + 当前值 + ›”，点开改（Settings.ets 的 toggleRow 同款结构） */
+  @Builder
+  valueRow(label: string, valueText: string, onTap: () => void) {
+    Column() {
+      Row() {
+        Text(label).layoutWeight(1).fontColor(Theme.text())
+        Text(valueText).fontColor(Theme.muted()).maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis }).constraintSize({ maxWidth: 180 })
+        Text('›').fontSize(20).fontColor(Theme.muted())
+      }.padding({ top: 6, bottom: 6 }).onClick(() => {
+        onTap();
+      })
+      Divider().strokeWidth(0.5).color('rgba(128,128,128,0.18)')
+    }
+  }
+
+  /** 一行“文字 + 开关”（Settings.ets 的 toggleRow 同款） */
+  @Builder
+  toggleRow(label: string, value: boolean, onChange: (v: boolean) => void) {
+    Column() {
+      Row() {
+        Text(label).layoutWeight(1).fontColor(Theme.text())
+        Toggle({ type: ToggleType.Switch, isOn: value })
+          .onChange((v: boolean) => {
+            onChange(v);
+            this.apply();
+          })
+      }.padding({ top: 6, bottom: 6 })
+      Divider().strokeWidth(0.5).color('rgba(128,128,128,0.18)')
+    }
+  }
+}

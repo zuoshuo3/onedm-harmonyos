@@ -1,0 +1,1773 @@
+/**
+ * 下载引擎（原创实现）
+ * 复刻原 1DM 的核心下载逻辑：多线程分段下载（Range）、断点续传、HLS 走 HlsDownloader、
+ * 任务落库、进度/状态事件通知列表页。
+ *
+ * 关键（1DM 的做法）：新建任务时就把 Referer、Cookie、原请求头、清单正文一起存下来，
+ * 下载时（清单、分片、密钥、普通分段）全部带上，认浏览器身份；建完任务立即发状态事件，
+ * 列表页马上能看到；启动失败要变成“失败”并显示原因，不能无声地卡在“等待中”。
+ *
+ * 3.1.80 起的可靠性改动：
+ * - 任务级排队：同时最多 maxParallelTasks 个任务在跑，其余排队（之前抓取 200 条链接会同时开跑）。
+ * - 分段并发数读设置里的 maxThreads（之前写死 4，设置项是死的）。
+ * - 每段写完前校验长度；整文件下完校验磁盘大小与 totalSize 一致，不符就判失败，
+ *   不再“显示下载完成但文件是坏的”。
+ * - 续传带 If-Range；远端文件变了自动重置分段重下一次。
+ * - 服务器不支持 Range（分段请求返回 200）时自动降级为单次整文件下载，并给用户写明原因。
+ * - 限速开启时自动缩小分段粒度，限速更平滑、暂停响应更快。
+ */
+import fs from '@ohos.file.fs';
+import connection from '@ohos.net.connection';
+import { DownloadTaskInfo, ProgressEvent, SegmentInfo, SegmentStatus, TaskStatus } from '../models/DownloadTask';
+import { DownloadStore } from './DownloadStore';
+import { HlsDownloader } from './HlsDownloader';
+import { SettingsStore } from './SettingsStore';
+import { SpeedLimiter } from './SpeedLimiter';
+import { DownloadNotifier } from './DownloadNotifier';
+import { BackgroundRunner } from './BackgroundRunner';
+import { MediaHelper } from './MediaHelper';
+import { MediaConverter } from './MediaConverter';
+import promptAction from '@ohos.promptAction';
+import { HttpClient, ERR_RANGE_UNSUPPORTED, ERR_SHORT_READ, ERR_REMOTE_CHANGED, ERR_WEBVIEW_UNAVAILABLE } from '../utils/HttpClient';
+import { WebViewFetcher } from './WebViewFetcher';
+import { guessFileName, sanitizeFileName, isM3u8ContentType, maskUrlPassword } from '../utils/UrlUtils';
+import { logInfo, logWarn } from '../utils/Logger';
+import { PublicDownloadDir } from './PublicDownloadDir';
+import common from '@ohos.app.ability.common';
+import util from '@ohos.util';
+
+const MAX_RETRY = 3;
+const SEGMENT_SIZE = 4 * 1024 * 1024;
+const MIN_SEGMENT_SIZE = 256 * 1024;
+const MAX_SEGMENTS = 16;
+
+function newTaskId(): string {
+  return `${Date.now()}_${Math.floor(Math.random() * 100000)}`;
+}
+
+/** 单个 worker 的错误收集（一个 worker 失败不要立刻中断其它 worker 的写盘） */
+class WorkerError {
+  error: Error;
+
+  constructor(error: Error) {
+    this.error = error;
+  }
+}
+
+/** r342：实时速度滑动窗口的采样点（emitProgress 每次落点，取近 2 秒首尾算速率） */
+interface SpeedSample {
+  t: number;
+  bytes: number;
+}
+
+export class DownloadEngine {
+  private static instance: DownloadEngine | null = null;
+  private store: DownloadStore | null = null;
+  private context: Context | null = null;
+  private tasks: Map<string, DownloadTaskInfo> = new Map<string, DownloadTaskInfo>();
+  private running: Set<string> = new Set<string>();
+  private pauseFlags: Set<string> = new Set<string>();
+  private cancelFlags: Set<string> = new Set<string>();
+  private progressListeners: Array<(e: ProgressEvent) => void> = [];
+  private statusListeners: Array<(task: DownloadTaskInfo) => void> = [];
+  private removeListeners: Array<(taskId: string) => void> = [];
+  private lastEmitTime: Map<string, number> = new Map<string, number>();
+  private lastEmitBytes: Map<string, number> = new Map<string, number>();
+  /** r342：速度滑动窗口采样（{时刻, 已下载字节}）——与下方速度历史是两套数据：
+   * 窗口采样只为算实时速率，历史存的是算好的速率值本身 */
+  private speedSamples: Map<string, Array<SpeedSample>> = new Map<string, Array<SpeedSample>>();
+  /** r342：速度历史（详情页图表用，单位 B/s、旧→新）：下载中逐 emit 记录、
+   * 超 240 条抽稀；完成/失败保留、任务删除才清。内存是运行时数据源，
+   * filesDir/speed-history.json 是持久镜像（完成/失败/暂停/删除时及下载中
+   * 每 20 次 emit 落盘），重启后 init 时载入并剪掉任务已不存在的条目 */
+  private speedHistory: Map<string, number[]> = new Map<string, number[]>();
+  /** r342：速度历史是否已从 JSON 载入（只载一次） */
+  private speedHistoryLoaded: boolean = false;
+  /** r342：每任务 emit 计数（速度历史下载中落盘节流用） */
+  private speedHistoryEmitCounts: Map<string, number> = new Map<string, number>();
+  /** 正在跑的任务数（排队上限用） */
+  private activeCount: number = 0;
+  /** 等空位的任务唤醒函数 */
+  private waiters: Array<() => void> = [];
+  /** 正在自动转码的任务 id（防重复触发） */
+  private autoTranscoding: Set<string> = new Set<string>();
+  /** 走过 WebView 兜底的任务 id（和 HLS 一致）：原生被 CDN 按指纹拦过一次后，
+   * 后续分段默认直接走 WebView，不再浪费时间原生重试。 */
+  private webViewPreferredTasks: Set<string> = new Set<string>();
+  // r247：Aria2 桥接模块缓存（动态 import，.so 缺失/加载失败时为 null，不抛错）。
+  private static aria2Bridge: typeof import('./Aria2Bridge') | null | undefined = undefined;
+
+  static getInstance(): DownloadEngine {
+    if (!DownloadEngine.instance) {
+      DownloadEngine.instance = new DownloadEngine();
+    }
+    return DownloadEngine.instance;
+  }
+
+  /** 初始化：加载数据库里的任务，未完成的统一置为已暂停 */
+  async init(context: Context): Promise<void> {
+    if (this.store) {
+      return;
+    }
+    this.context = context;
+    this.store = DownloadStore.getInstance();
+    await this.store.init(context);
+    // 列表不读清单正文（省内存），HLS 任务启动前再按 id 补读
+    const tasks: DownloadTaskInfo[] = await this.store.getAllTasks(false);
+    for (const task of tasks) {
+      if (task.status === TaskStatus.DOWNLOADING || task.status === TaskStatus.QUEUED) {
+        // 上次是被关掉应用打断的（不是用户点的暂停）：打上标记，供“启动自动续传”判断。
+        // 用户主动暂停的任务库里本来就是 PAUSED，走不到这里，所以下次启动不会被偷偷续上。
+        task.interruptedByRestart = true;
+        task.status = TaskStatus.PAUSED;
+        task.errorMessage = '';
+        await this.store.updateTask(task);
+      }
+      if (!task.isM3u8) {
+        task.segments = await this.store.getSegments(task.id);
+        if (task.status === TaskStatus.COMPLETED) {
+          // 已完成的任务：已下载就是总量。别用分段的和——降级单次拉取后库里还留着 downloaded=0
+          // 的旧分段，用它会把 35.7 MB 盖回 0 B，列表就显示“已完成却 0 B”、进度条也是空的。
+          if (task.totalSize > 0) {
+            task.downloadedSize = task.totalSize;
+          }
+        } else {
+          // 未完成：已下载字节以分段记录为准，避免库里的总数与分段累计漂移
+          let sum = 0;
+          for (const seg of task.segments) {
+            sum += seg.downloaded;
+          }
+          if (task.segments.length > 0) {
+            task.downloadedSize = sum;
+          }
+        }
+      }
+      this.tasks.set(task.id, task);
+    }
+    // r342：任务表就位后载入持久化的速度历史（详情页图表用），顺带剪掉任务已不存在的条目
+    this.ensureSpeedHistoryLoaded();
+    logInfo(`DownloadEngine 初始化完成，载入 ${tasks.length} 个任务`);
+  }
+
+  /** 任务列表（返回副本：页面拿到的对象不能反写引擎状态） */
+  getAllTasks(): DownloadTaskInfo[] {
+    const list: DownloadTaskInfo[] = Array.from(this.tasks.values());
+    list.sort((a: DownloadTaskInfo, b: DownloadTaskInfo) => b.createdAt - a.createdAt);
+    return list.map((t: DownloadTaskInfo) => t.clone());
+  }
+
+  getTask(taskId: string): DownloadTaskInfo | undefined {
+    const task: DownloadTaskInfo | undefined = this.tasks.get(taskId);
+    return task ? task.clone() : undefined;
+  }
+
+  /** r342：速度历史副本（B/s、旧→新），详情页速度图播种用；无记录返回空数组 */
+  getSpeedHistory(taskId: string): number[] {
+    this.ensureSpeedHistoryLoaded();
+    const history: number[] | undefined = this.speedHistory.get(taskId);
+    return history ? history.slice() : [];
+  }
+
+  addProgressListener(fn: (e: ProgressEvent) => void): void {
+    this.progressListeners.push(fn);
+  }
+
+  removeProgressListener(fn: (e: ProgressEvent) => void): void {
+    this.progressListeners = this.progressListeners.filter((f) => f !== fn);
+  }
+
+  addStatusListener(fn: (task: DownloadTaskInfo) => void): void {
+    this.statusListeners.push(fn);
+  }
+
+  removeStatusListener(fn: (task: DownloadTaskInfo) => void): void {
+    this.statusListeners = this.statusListeners.filter((f) => f !== fn);
+  }
+
+  addRemoveListener(fn: (taskId: string) => void): void {
+    this.removeListeners.push(fn);
+  }
+
+  removeRemoveListener(fn: (taskId: string) => void): void {
+    this.removeListeners = this.removeListeners.filter((f) => f !== fn);
+  }
+
+  /** 通知页面：这个任务已被删掉，从列表里拿掉 */
+  private emitRemoved(taskId: string): void {
+    for (const fn of this.removeListeners) {
+      fn(taskId);
+    }
+  }
+
+  /** r342：速度历史 JSON 路径（filesDir 下，与 MediaHelper 的 gallery-copies.json 同口径） */
+  private speedHistoryPath(): string {
+    return this.context ? `${this.context.filesDir}/speed-history.json` : '';
+  }
+
+  /** r342：懒载速度历史（只读一次）：文件缺失/解析失败一律按空处理；
+   * 载入时剪掉任务已不存在的条目，避免陈年垃圾越积越多 */
+  private ensureSpeedHistoryLoaded(): void {
+    if (this.speedHistoryLoaded) {
+      return;
+    }
+    this.speedHistoryLoaded = true;
+    const path: string = this.speedHistoryPath();
+    if (path.length === 0) {
+      return;
+    }
+    try {
+      const stat: fs.Stat = fs.statSync(path);
+      if (stat.size <= 0) {
+        return;
+      }
+      const file: fs.File = fs.openSync(path, fs.OpenMode.READ_ONLY);
+      try {
+        const buf: ArrayBuffer = new ArrayBuffer(stat.size);
+        fs.readSync(file.fd, buf, { offset: 0, length: stat.size });
+        const text: string = new util.TextDecoder().decodeToString(new Uint8Array(buf));
+        const obj: Record<string, number[]> = JSON.parse(text) as Record<string, number[]>;
+        for (const id of Object.keys(obj)) {
+          if (!this.tasks.has(id)) {
+            continue;
+          }
+          const raw: number[] = obj[id];
+          if (!Array.isArray(raw)) {
+            continue;
+          }
+          const clean: number[] = [];
+          for (const v of raw) {
+            if (typeof v === 'number' && v >= 0) {
+              clean.push(v);
+            }
+          }
+          if (clean.length > 0) {
+            this.speedHistory.set(id, clean.slice(0, 240));
+          }
+        }
+      } finally {
+        fs.closeSync(file);
+      }
+    } catch (e) {
+      // 文件不存在或已损坏：空表重来（与 MediaHelper 映射同口径）
+      this.speedHistory.clear();
+    }
+  }
+
+  /** r342：速度历史整表落盘（同步写、量小：每任务至多 240 个数）；
+   * 失败只记一行、绝不影响下载 */
+  private flushSpeedHistory(): void {
+    this.ensureSpeedHistoryLoaded();
+    const path: string = this.speedHistoryPath();
+    if (path.length === 0) {
+      return;
+    }
+    try {
+      const obj: Record<string, number[]> = {};
+      this.speedHistory.forEach((arr: number[], id: string): void => {
+        obj[id] = arr;
+      });
+      const file: fs.File = fs.openSync(path,
+        fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+      try {
+        fs.writeSync(file.fd, JSON.stringify(obj));
+      } finally {
+        fs.closeSync(file);
+      }
+    } catch (e) {
+      logWarn(`速度历史落盘失败: ${(e as Error).message}`);
+    }
+  }
+
+  private emitProgress(task: DownloadTaskInfo, force: boolean): void {
+    // 已删的任务不再发进度
+    if (!this.tasks.has(task.id)) {
+      return;
+    }
+    const now: number = Date.now();
+    const lastTime: number = this.lastEmitTime.get(task.id) ?? 0;
+    // 500ms 一次（r4 曾提到 1 秒：列表每刷新一次都要重算整屏进度条/文字，
+    // 多任务同时下载时高频重绘占 CPU；但用户反馈 1 秒看着不实时，改回 500ms）。
+    if (!force && now - lastTime < 500) {
+      return;
+    }
+    // r342：速度改滑动窗口——旧口径按上次 emit 以来的增量算，500ms 窗口太短，
+    // 数字在 0 与尖峰之间跳（用户：「速度要实时的」）。改成每次 emit 落一个
+    // {时刻, 已下载字节} 采样、只留近 2 秒，速度取窗口首尾的均值：平稳且实时。
+    // 窗口跨度 <300ms 时样本不够，保持上次速度（首个样本时为 0）。
+    if (task.status === TaskStatus.DOWNLOADING) {
+      let samples: Array<SpeedSample> = this.speedSamples.get(task.id) ?? [];
+      const prevSample: SpeedSample | undefined =
+        samples.length > 0 ? samples[samples.length - 1] : undefined;
+      if (prevSample !== undefined && task.downloadedSize < prevSample.bytes) {
+        // 进度被重置（HLS 重新开始等）：旧采样作废，从当前点重新采样
+        samples = [];
+      }
+      samples.push({ t: now, bytes: task.downloadedSize });
+      while (samples.length > 0 && now - samples[0].t > 2000) {
+        samples.shift();
+      }
+      this.speedSamples.set(task.id, samples);
+      const oldest: SpeedSample = samples[0];
+      const span: number = now - oldest.t;
+      if (span >= 300) {
+        const delta: number = task.downloadedSize - oldest.bytes;
+        task.speed = delta > 0 ? Math.floor(delta * 1000 / span) : 0;
+      }
+      // r342：速度历史（详情页图表，与窗口采样是两套数据）：记算好的速度值，
+      // 超 240 条抽稀（隔条保留），曲线始终覆盖整个下载过程；完成/失败不清，
+      // 任务删除才清（见 deleteTask）。落盘节流：每 20 次 emit 写一次 JSON，
+      // 完成/失败/暂停另有 emitStatus 的落点（见彼处）。
+      let history: number[] = this.speedHistory.get(task.id) ?? [];
+      history.push(task.speed);
+      if (history.length > 240) {
+        const halved: number[] = [];
+        for (let i = 0; i < history.length; i += 2) {
+          halved.push(history[i]);
+        }
+        history = halved;
+      }
+      this.speedHistory.set(task.id, history);
+      const emitCount: number = (this.speedHistoryEmitCounts.get(task.id) ?? 0) + 1;
+      if (emitCount >= 20) {
+        this.speedHistoryEmitCounts.set(task.id, 0);
+        this.flushSpeedHistory();
+      } else {
+        this.speedHistoryEmitCounts.set(task.id, emitCount);
+      }
+    } else {
+      // 非下载中：清窗口采样（暂停/完成/失败后重下不带旧窗口）；历史保留给图表
+      this.speedSamples.delete(task.id);
+    }
+    this.lastEmitTime.set(task.id, now);
+    this.lastEmitBytes.set(task.id, task.downloadedSize);
+    const event: ProgressEvent = new ProgressEvent(
+      task.id, task.downloadedSize, task.totalSize, task.speed, task.status);
+    for (const fn of this.progressListeners) {
+      fn(event);
+    }
+    // 下载进度通知（内部节流到 1 秒一次）
+    if (task.status === TaskStatus.DOWNLOADING) {
+      DownloadNotifier.getInstance().notifyProgress(
+        task.id, task.fileName, task.downloadedSize, task.totalSize, task.speed).catch(() => {
+        // 通知失败不影响下载
+      });
+    }
+  }
+
+  private emitStatus(task: DownloadTaskInfo): void {
+    // 已删的任务不再发状态（否则正在跑的循环收尾时会把删掉的任务又推回列表）
+    if (!this.tasks.has(task.id)) {
+      return;
+    }
+    // r342：速度历史落盘点——完成/失败/暂停时整表刷进 JSON（下载中另有
+    // emitProgress 每 20 次 emit 的节流落盘），重启后详情页仍能画出速度曲线
+    if (task.status === TaskStatus.COMPLETED || task.status === TaskStatus.FAILED ||
+      task.status === TaskStatus.PAUSED) {
+      this.flushSpeedHistory();
+    }
+    for (const fn of this.statusListeners) {
+      fn(task.clone());
+    }
+  }
+
+  /**
+   * 新建下载任务：探测后写入数据库，不自动开始。
+   *
+   * HLS 判定不能只看地址后缀：嗅探层（r81 起）已经按清单正文 / Content-Type 认无后缀的流地址，
+   * 这里如果又退回只看 `.m3u8` 后缀，嗅探到的无后缀正片就会被当普通文件处理——
+   * probe 拿到的是清单本身那几百字节，最后“下载完成”的其实是一个内容是 #EXTM3U 的 .ts 文件。
+   * 所以这里按 后缀 / 清单正文 / Content-Type / 调用方显式标记 四者取或。
+   */
+  async addTask(url: string, fileName?: string, referer?: string, cookies?: string,
+    additionalHeaders?: string, playlistText?: string, isHls?: boolean,
+    contentType?: string, uiContext?: common.UIAbilityContext): Promise<DownloadTaskInfo> {
+    if (!this.store || !this.context) {
+      throw new Error('DownloadEngine 未初始化');
+    }
+    // r171：每次新下载都新取一次公共目录 URI（DOWNLOAD 模式临时授权不能跨多次写复用，
+    // r170 的会话内复用正好撞上这一点；新取是静默的、无弹窗）。
+    // r167 的沙箱保底仍在：确立失败就先存应用专属目录，完成后点“导出”可移到
+    // 系统下载目录。公共目录一旦确立，新下载自动走公共目录。
+    if (uiContext) {
+      await PublicDownloadDir.ensurePublicDirPath(uiContext);
+    }
+    if (PublicDownloadDir.resolveDir().length === 0) {
+      logWarn('系统下载目录未确立，下载先存应用专属目录，完成后点“导出”可移到系统下载目录');
+    }
+    const suffixM3u8: boolean = url.split('?')[0].toLowerCase().endsWith('.m3u8');
+    const bodyM3u8: boolean = (playlistText ?? '').trim().startsWith('#EXTM3U');
+    const typeM3u8: boolean = isM3u8ContentType(contentType ?? '');
+    const nameM3u8: boolean = (fileName ?? '').toLowerCase().endsWith('.m3u8');
+    const isM3u8: boolean = isHls === true || suffixM3u8 || bodyM3u8 || typeM3u8 || nameM3u8;
+    const task: DownloadTaskInfo = new DownloadTaskInfo();
+    task.id = newTaskId();
+    task.url = url;
+    task.createdAt = Date.now();
+    task.isM3u8 = isM3u8;
+    task.status = TaskStatus.QUEUED;
+    task.referer = referer ?? '';
+    task.cookies = cookies ?? '';
+    task.additionalHeaders = additionalHeaders ?? '';
+    task.playlistText = playlistText ?? '';
+    task.playlistLoaded = task.playlistText.length > 0;
+    task.fileName = sanitizeFileName(fileName ?? guessFileName(url));
+    if (isM3u8) {
+      // fMP4 流（嗅探到的清单里有 #EXT-X-MAP）：成品是 MP4，直接叫 .mp4；
+      // 清单还没拉到的，在 HlsDownloader 开始下载、认出 fMP4 后再改名。
+      const targetExt: string = (playlistText ?? '').includes('#EXT-X-MAP') ? '.mp4' : '.ts';
+      let hidName: string = task.fileName.replace(/\.m3u8$/i, targetExt);
+      const lowerName: string = hidName.toLowerCase();
+      if (!lowerName.endsWith('.ts') && !lowerName.endsWith('.mp4')) {
+        // 无后缀的流地址（嗅探出来的正片）：不补后缀，文件管理器和播放器都认不出类型
+        hidName = `${hidName}${targetExt}`;
+      }
+      task.fileName = sanitizeFileName(hidName);
+    }
+    // 同名文件唯一化：两条任务写同一个路径会并发写坏，删其中一个还会把另一个的文件删掉
+    // r185 M-41：保持文件夹结构时把链接传进去，按链接路径建子文件夹
+    task.filePath = this.uniquePathFor(task.fileName, task.id, task.url);
+    const slash: number = task.filePath.lastIndexOf('/');
+    if (slash >= 0) {
+      task.fileName = task.filePath.substring(slash + 1);
+    }
+    // 非 HLS：先探测大小、Range 支持与版本标识，再切分段
+    // r340：FTP 例外——探测是 HTTP 语义（HEAD/Range），FTP 应答码（350/226）会被
+    // 误读成 HTTP 状态，FTP 任务直接跳过探测：totalSize 留 -1、segments 留空，
+    // 下载时走 Aria2 的 FTP 客户端（runOnce 的 aria2 尝试已放开到 ftp://）。
+    if (!isM3u8 && url.toLowerCase().startsWith('ftp://')) {
+      logInfo('FTP 任务跳过 HTTP 探测');
+    } else if (!isM3u8) {
+      try {
+        const probe = await HttpClient.probe(url,
+          HttpClient.buildDownloadHeaders(task.referer, task.cookies, task.additionalHeaders, task.url));
+        task.totalSize = probe.totalSize;
+        task.etag = probe.etag;
+        task.lastModified = probe.lastModified;
+        if (probe.acceptRanges && probe.totalSize > DownloadEngine.segmentSize()) {
+          task.segments = DownloadEngine.splitSegments(probe.totalSize);
+        }
+      } catch (e) {
+        logWarn(`探测失败，按单次拉取处理: ${(e as Error).message}`);
+        task.totalSize = -1;
+      }
+    }
+    await this.store.insertTask(task);
+    if (task.segments.length > 0) {
+      await this.store.saveSegments(task.id, task.segments);
+    }
+    this.tasks.set(task.id, task);
+    // 建完立即通知列表页，任务马上可见
+    this.emitStatus(task);
+    return task;
+  }
+
+  // ---------------- 排队（任务级并发上限） ----------------
+
+  private async acquireSlot(task: DownloadTaskInfo): Promise<boolean> {
+    const limit: number = Math.max(1, SettingsStore.getInstance().maxParallelTasks);
+    while (this.activeCount >= limit) {
+      if (this.pauseFlags.has(task.id) || this.cancelFlags.has(task.id)) {
+        return false;
+      }
+      if (task.status !== TaskStatus.QUEUED) {
+        task.status = TaskStatus.QUEUED;
+        await this.persistTask(task);
+        this.emitStatus(task);
+      }
+      await new Promise<void>((resolve: () => void) => {
+        this.waiters.push(resolve);
+      });
+    }
+    if (this.pauseFlags.has(task.id) || this.cancelFlags.has(task.id)) {
+      return false;
+    }
+    this.activeCount++;
+    return true;
+  }
+
+  private releaseSlot(): void {
+    if (this.activeCount > 0) {
+      this.activeCount--;
+    }
+    const next: (() => void) | undefined = this.waiters.shift();
+    if (next) {
+      next();
+    }
+  }
+
+  /** 唤醒所有排队中的任务（暂停/取消时用，让它们重新判断标志位退出等待） */
+  private wakeWaiters(): void {
+    const list: Array<() => void> = this.waiters;
+    this.waiters = [];
+    for (const w of list) {
+      w();
+    }
+  }
+
+  /** 开始（或继续）一个任务；没空位就排队等着 */
+  async startTask(taskId: string): Promise<void> {
+    const task: DownloadTaskInfo | undefined = this.tasks.get(taskId);
+    if (!task) {
+      return;
+    }
+    if (this.running.has(taskId)) {
+      return;
+    }
+    // 仅 Wi-Fi 设置：当前不是 Wi-Fi 就不开始，任务置为已暂停并写明原因
+    if (SettingsStore.getInstance().wifiOnly && !(await DownloadEngine.isWifiConnected())) {
+      task.status = TaskStatus.PAUSED;
+      task.errorMessage = '仅 Wi-Fi 下载已开启，当前不是 Wi-Fi 网络';
+      await this.persistTask(task);
+      this.emitStatus(task);
+      return;
+    }
+    this.pauseFlags.delete(taskId);
+    this.cancelFlags.delete(taskId);
+    // r231：手动开始（含用户点“继续”）就清掉“因 WebView 暂停”的标记，避免之后
+    // 用户手动暂停的任务被回到前台时误续传。
+    task.pausedByWebView = false;
+    this.running.add(taskId);
+    let slotAcquired = false;
+    try {
+      // HLS：启动前把清单正文按 id 补读（启动时为了省内存没读）
+      if (task.isM3u8 && !task.playlistLoaded && this.store) {
+        const full: DownloadTaskInfo | null = await this.store.getTaskById(task.id);
+        if (full) {
+          task.playlistText = full.playlistText;
+          task.playlistLoaded = true;
+        }
+      }
+      slotAcquired = await this.acquireSlot(task);
+      if (!slotAcquired) {
+        // 排队期间被暂停/取消
+        if (this.pauseFlags.has(taskId) && !this.cancelFlags.has(taskId)) {
+          await this.onTaskPaused(task);
+        }
+        return;
+      }
+      task.status = TaskStatus.DOWNLOADING;
+      task.errorMessage = '';
+      await this.persistTask(task);
+      this.emitStatus(task);
+      this.refreshBackgroundState();
+      await this.runTaskWithRecovery(task);
+      if (task.status === TaskStatus.DOWNLOADING) {
+        if (this.pauseFlags.has(taskId)) {
+          // 暂停时文件还没下完才算暂停；单次下载在暂停前已拉完的，仍算完成
+          const finished: boolean = task.totalSize > 0 && task.downloadedSize >= task.totalSize;
+          if (finished) {
+            await this.onTaskCompleted(task);
+          } else {
+            await this.onTaskPaused(task);
+          }
+        } else if (!this.cancelFlags.has(taskId)) {
+          await this.onTaskCompleted(task);
+        }
+      }
+    } catch (e) {
+      if (task.status === TaskStatus.DOWNLOADING) {
+        await this.onTaskFailed(task, (e as Error).message);
+      }
+    } finally {
+      this.running.delete(taskId);
+      // 任务真正停下来了才清标志：删任务/取消时设的标志要活到 worker 退出为止（见 deleteTask）
+      this.pauseFlags.delete(taskId);
+      this.cancelFlags.delete(taskId);
+      if (slotAcquired) {
+        this.releaseSlot();
+      }
+    }
+  }
+
+  /**
+   * 跑一次下载，并处理两类可自动恢复的错误：
+   * - 远端文件变了（REMOTE_CHANGED）：重置分段重下一次；
+   * - 服务器不支持 Range（RANGE_UNSUPPORTED）：降级单次整文件下载。
+   */
+  private async runTaskWithRecovery(task: DownloadTaskInfo): Promise<void> {
+    try {
+      await this.runOnce(task);
+      return;
+    } catch (e) {
+      // r216：别直接取 (e as Error).message——非 Error 对象或 message 是对象时，
+      // 拼进日志/失败原因就变成 “[object Object]”，真实原因全丢了。
+      let msg: string;
+      if (e instanceof Error) {
+        msg = e.message;
+      } else if (typeof e === 'string') {
+        msg = e;
+      } else {
+        try {
+          msg = JSON.stringify(e);
+        } catch (err) {
+          msg = '未知错误';
+        }
+      }
+      if (msg.startsWith(ERR_REMOTE_CHANGED)) {
+        logWarn(`远端文件已变化，整任务重下: ${task.fileName}`);
+        await this.resetForFullRestart(task);
+        await this.runOnce(task);
+        return;
+      }
+      // r231：应用切到后台，WebView 不可用（控制器已和 Web 组件分离）——这不是下载失败，
+      // 是暂时没法用浏览器。任务暂停、不算失败、不耗重试次数，回到前台后自动续传。
+      if (msg.startsWith(ERR_WEBVIEW_UNAVAILABLE)) {
+        logWarn(`应用在后台，WebView 不可用，已暂停（回到前台自动继续）: ${task.fileName}`);
+        task.pausedByWebView = true;
+        await this.onTaskPaused(task);
+        return;
+      }
+      if (msg.startsWith(ERR_RANGE_UNSUPPORTED) && task.segments.length > 0) {
+        logWarn(`服务器不支持 Range，降级为单次整文件下载: ${task.fileName}`);
+        task.segments = [];
+        task.downloadedSize = 0;
+        // 库里分段还是 downloaded=0 的旧记录，一起删掉，别让下次启动加载时把已下载盖回 0。
+        if (this.store) {
+          await this.store.resetSegments(task.id, []).catch(() => {
+            // 忽略
+          });
+        }
+        try {
+          fs.truncateSync(task.filePath, 0);
+        } catch (err) {
+          // 文件还不存在，忽略
+        }
+        this.emitStatus(task);
+        await this.runOnce(task);
+        return;
+      }
+      throw e instanceof Error ? e : new Error(msg);
+    }
+  }
+
+  /**
+   * r247：MP4 直链先试 Aria2（抓取列表里的 MP4 直链就是完整视频，542MB，带 flbk=1 的那条；
+   * 奇妙下载用 Aria2 实测能下通）。只对直链视频文件（mp4/mov/mkv/webm/m4v）生效，
+   * 成功返回 true（任务已完成）；任何失败都返回 false（删掉残留文件），调用方落回
+   * 原有分段/单次流程——原有逻辑一行不动。
+   * r340（用户定向，引擎路由例外）：放开到全部 http/https/ftp 任务，不再只限视频——
+   * 全 App 下载统一先走 Aria2（多连接/续传/进度口径一致），FTP 也由此走通
+   * （aria2 内置 FTP 客户端；r339 真机实证 FTP 任务被 HTTP 流程误判 226 失败）。
+   * 兜底语义不变：尝试失败返回 false，原有分段/单次流程照旧接手。其余协议
+   * （magnet 等）不进本函数、直接落回原有流程。flbk 试探仍只对视频（见下方候选）。
+   */
+  private async tryAria2DirectVideo(task: DownloadTaskInfo): Promise<boolean> {
+    const lowerUrl: string = task.url.toLowerCase();
+    if (!lowerUrl.startsWith('http://') && !lowerUrl.startsWith('https://') &&
+      !lowerUrl.startsWith('ftp://')) {
+      return false;
+    }
+    const lower: string = task.url.split('?')[0].toLowerCase();
+    const isVideo: boolean = lower.endsWith('.mp4') || lower.endsWith('.mov') ||
+      lower.endsWith('.mkv') || lower.endsWith('.webm') || lower.endsWith('.m4v');
+    if (this.pauseFlags.has(task.id) || this.cancelFlags.has(task.id)) {
+      return false;
+    }
+    let bridge: typeof import('./Aria2Bridge') | null = null;
+    if (DownloadEngine.aria2Bridge !== undefined) {
+      bridge = DownloadEngine.aria2Bridge;
+    } else {
+      try {
+        bridge = await import('./Aria2Bridge');
+        DownloadEngine.aria2Bridge = bridge;
+      } catch (e) {
+        logWarn(`Aria2 桥接加载失败，MP4 直链走原有流程: ${(e as Error).message}`);
+        DownloadEngine.aria2Bridge = null;
+        return false;
+      }
+    }
+    if (!bridge) {
+      return false;
+    }
+    const headers: Record<string, string> = HttpClient.downloadHeaders(
+      task.referer, task.cookies, task.additionalHeaders, task.url);
+    // r252：MP4 直链先试带 flbk=1 的地址（奇妙下载用 Aria2 实测能下通完整视频的正是这形式），
+    // 再试原地址；两个都失败才落回原有流程。地址里已有 flbk= 就只试一次。
+    // r340：flbk 试探只对视频保留（上方逻辑一字不动）；非视频只试原地址一次——
+    // 给普通文件乱加参数会污染带签名的链接。
+    let candidates: string[];
+    if (isVideo) {
+      const flbkUrl: string = task.url.includes('flbk=')
+        ? task.url
+        : task.url + (task.url.includes('?') ? '&flbk=1' : '?flbk=1');
+      candidates = flbkUrl === task.url ? [task.url] : [flbkUrl, task.url];
+    } else {
+      candidates = [task.url];
+    }
+    let aria2Ok: boolean = false;
+    for (const cand of candidates) {
+      // r340：日志脱敏——FTP 地址里嵌着密码，先过 maskUrlPassword 再截断打印
+      logInfo(`Aria2 下载开始: ${maskUrlPassword(cand).substring(0, 100)} -> ${task.filePath}`);
+      try {
+        // r253：进度实时化——native 约每 200ms 报一次已下载/总字节（绝对值，
+        // 续传时含已落盘部分），这里直接对齐到 task.downloadedSize 再走现有
+        // 500ms 节流发给列表；下载完成仍以收尾的 stat 大小为准。
+        await bridge.download(cand, task.filePath, headers, undefined,
+          (completed: number, total: number): void => {
+            task.downloadedSize = completed;
+            if (total > 0 && task.totalSize <= 0) {
+              task.totalSize = total;
+            }
+            this.emitProgress(task, false);
+          });
+        aria2Ok = true;
+        break;
+      } catch (e) {
+        logWarn(`Aria2 下载失败: ${(e as Error).message}`);
+        try {
+          fs.unlinkSync(task.filePath);
+        } catch (err) {
+          // 残留文件删不掉也不阻塞（单次下载会 TRUNC 覆盖）
+        }
+      }
+    }
+    if (!aria2Ok) {
+      logWarn(`Aria2 下载失败，落回原有流程`);
+      return false;
+    }
+    let size: number = 0;
+    try {
+      size = fs.statSync(task.filePath).size;
+    } catch (e) {
+      logWarn(`Aria2 下载完成但文件不存在，落回原有流程`);
+      return false;
+    }
+    if (size <= 0) {
+      logWarn(`Aria2 下载完成但文件是空的，落回原有流程`);
+      try {
+        fs.unlinkSync(task.filePath);
+      } catch (e) {
+        // 忽略
+      }
+      return false;
+    }
+    if (task.totalSize > 0 && size !== task.totalSize) {
+      logWarn(`Aria2 下载文件大小不符（应为 ${task.totalSize}，实际 ${size}），落回原有流程`);
+      try {
+        fs.unlinkSync(task.filePath);
+      } catch (e) {
+        // 忽略
+      }
+      return false;
+    }
+    // 成功：文件已完整，清掉分段记录（Aria2 内部已多线程分段下完），进度收尾。
+    task.downloadedSize = size;
+    if (task.totalSize < 0) {
+      task.totalSize = size;
+    }
+    task.segments = [];
+    if (this.store) {
+      await this.store.resetSegments(task.id, []).catch(() => {
+        // 忽略
+      });
+    }
+    await this.persistTask(task);
+    this.emitProgress(task, true);
+    logInfo(`Aria2 下载完成: ${task.filePath}（${size} B）`);
+    return true;
+  }
+
+  private async runOnce(task: DownloadTaskInfo): Promise<void> {
+    if (task.isM3u8) {
+      await HlsDownloader.getInstance().start(task, {
+        onProgress: (t: DownloadTaskInfo, done: number, total: number): void => {
+          this.emitProgress(t, false);
+        },
+        onComplete: (t: DownloadTaskInfo): void => {
+          // 完成收尾统一由 startTask 的尾巴做（这里再收一次会重复落库/重复通知）
+        },
+        onFailed: (t: DownloadTaskInfo, error: string): void => {
+          // 失败由 HlsDownloader 自己抛给上层，这里只记日志（回调里抛会打乱它的收尾）
+          logWarn(`HLS 下载失败: ${error}`);
+        }
+      });
+      return;
+    }
+    // r247：直链视频文件先试 Aria2（实测能过 CDN）；失败落回原有流程。
+    // r340：aria2 尝试已放开到全部 http/https/ftp 任务（函数内按协议把关），位置不变。
+    if (await this.tryAria2DirectVideo(task)) {
+      return;
+    }
+    if (task.segments.length > 0) {
+      await this.runSegmented(task);
+    } else {
+      await this.downloadSingleShot(task);
+    }
+  }
+
+  /** 暂停一个任务 */
+  async pauseTask(taskId: string): Promise<void> {
+    const task: DownloadTaskInfo | undefined = this.tasks.get(taskId);
+    if (!task) {
+      return;
+    }
+    if (task.status === TaskStatus.QUEUED) {
+      // 排队中：直接置暂停并叫醒排队循环
+      this.pauseFlags.add(taskId);
+      task.status = TaskStatus.PAUSED;
+      task.errorMessage = '';
+      await this.persistTask(task);
+      this.emitStatus(task);
+      this.wakeWaiters();
+      return;
+    }
+    if (task.status !== TaskStatus.DOWNLOADING) {
+      return;
+    }
+    this.pauseFlags.add(taskId);
+    // m3u8 也要通知 HLS 下载器停下
+    HlsDownloader.getInstance().pause(taskId);
+    // 正在跑的分段会自己停下来；状态由 startTask 的尾巴收尾（见 onTaskPaused）
+  }
+
+  /**
+   * r231：回到前台时自动续传“因 WebView 不可用而暂停”的任务。
+   * 只续传带 pausedByWebView 标记的——用户手动暂停的任务绝不会带这个标记，不会被误续传。
+   * 由 EntryAbility.onForeground 调。
+   */
+  resumeWebViewPausedTasks(): void {
+    this.tasks.forEach((task: DownloadTaskInfo) => {
+      if (task.pausedByWebView && task.status === TaskStatus.PAUSED) {
+        task.pausedByWebView = false;
+        logInfo(`回到前台，自动续传: ${task.fileName}`);
+        this.startTask(task.id).catch(() => {
+          // 忽略：失败原因已由 startTask 的 onTaskFailed 记录
+        });
+      }
+    });
+  }
+
+  /** 取消一个任务（删文件） */
+  async cancelTask(taskId: string): Promise<void> {
+    const task: DownloadTaskInfo | undefined = this.tasks.get(taskId);
+    if (!task) {
+      return;
+    }
+    this.cancelFlags.add(taskId);
+    this.pauseFlags.add(taskId);
+    HlsDownloader.getInstance().cancel(taskId);
+    this.wakeWaiters();
+    task.status = TaskStatus.CANCELED;
+    await this.persistTask(task);
+    this.emitStatus(task);
+    this.refreshBackgroundState();
+    DownloadNotifier.getInstance().cancel(taskId).catch(() => {
+      // 忽略
+    });
+    try {
+      fs.unlinkSync(task.filePath);
+    } catch (e) {
+      // 文件不存在就忽略
+    }
+  }
+
+  /** 删除一个任务（连同文件和数据库记录） */
+  async deleteTask(taskId: string): Promise<void> {
+    const task: DownloadTaskInfo | undefined = this.tasks.get(taskId);
+    if (!task) {
+      return;
+    }
+    // 正在跑的任务：只设标志，不能在这里清。
+    // 以前设完立刻 delete，worker 循环里 `pauseFlags.has()` 就永远为 false，
+    // 用户删掉任务后它还会把剩下的分段全下完（写进已 unlink 的 fd，纯耗流量和电）。
+    // 标志统一由 startTask 的 finally 在下载真正停下来之后清理。
+    const wasRunning: boolean = this.running.has(taskId);
+    if (wasRunning) {
+      this.cancelFlags.add(taskId);
+      this.pauseFlags.add(taskId);
+      HlsDownloader.getInstance().cancel(taskId);
+      this.wakeWaiters();
+    }
+    this.tasks.delete(taskId);
+    if (!wasRunning) {
+      // 排队/暂停态没有 worker 在跑，直接清；否则会留在集合里越积越多
+      this.pauseFlags.delete(taskId);
+      this.cancelFlags.delete(taskId);
+    }
+    this.lastEmitTime.delete(taskId);
+    this.lastEmitBytes.delete(taskId);
+    // r342：速度窗口采样与历史一并清，并立即落盘防止文件里的旧条目复活
+    this.speedSamples.delete(taskId);
+    this.speedHistory.delete(taskId);
+    this.speedHistoryEmitCounts.delete(taskId);
+    this.flushSpeedHistory();
+    SpeedLimiter.getInstance().clear(taskId);
+    DownloadNotifier.getInstance().cancel(taskId).catch(() => {
+      // 忽略
+    });
+    if (this.store) {
+      await this.store.deleteTask(taskId);
+    }
+    // 删磁盘文件：本体 + 公共目录里的导出副本一起删。
+    // 默认下载位置是沙箱（文件管理器看不到），用户点过“导出”后公共目录里会多一份同名副本；
+    // 以前只删本体，导出的副本就留在文件管理器里，看起来像“删了文件还在”。
+    DownloadEngine.deleteFileIfExists(task.filePath);
+    const pubDir: string = PublicDownloadDir.resolveDir();
+    if (pubDir.length > 0) {
+      const pubPath: string = `${pubDir}/${task.fileName}`;
+      if (pubPath !== task.filePath) {
+        DownloadEngine.deleteFileIfExists(pubPath);
+      }
+      // 导出时优先导转好的 MP4：原文件是 .ts 这类时，公共目录里留的是同名 .mp4，也一起清掉。
+      const dot: number = task.fileName.lastIndexOf('.');
+      if (dot > 0) {
+        const mp4Name: string = task.fileName.substring(0, dot) + '.mp4';
+        if (mp4Name !== task.fileName) {
+          const pubMp4: string = `${pubDir}/${mp4Name}`;
+          if (pubMp4 !== task.filePath) {
+            DownloadEngine.deleteFileIfExists(pubMp4);
+          }
+        }
+      }
+    }
+    this.emitRemoved(taskId);
+    this.refreshBackgroundState();
+  }
+
+  /** 删一个文件：不存在就跳过；删失败记一条警告（以前是静默吞掉，文件还在用户也不知道）。 */
+  private static deleteFileIfExists(path: string): void {
+    let exists: boolean = false;
+    try {
+      exists = fs.accessSync(path);
+    } catch (e) {
+      exists = false;
+    }
+    if (!exists) {
+      return;
+    }
+    try {
+      fs.unlinkSync(path);
+    } catch (e) {
+      logWarn(`删除文件失败: ${path}，${(e as Error).message}`);
+    }
+  }
+
+  /**
+   * 重试一个失败的任务。
+   * resetCount=true 是用户手动重试（清零重试计数）；自动重试必须传 false，
+   * 否则每轮都把 failCount 清回 0，日志永远是“第 1 次”，会无限重试（实机日志里就是这个现象）。
+   */
+  async retryTask(taskId: string, resetCount: boolean = true): Promise<void> {
+    const task: DownloadTaskInfo | undefined = this.tasks.get(taskId);
+    if (!task) {
+      return;
+    }
+    if (resetCount) {
+      task.failCount = 0;
+    }
+    task.errorMessage = '';
+    if (!task.isM3u8) {
+      for (const seg of task.segments) {
+        if (seg.status === SegmentStatus.FAILED) {
+          seg.status = SegmentStatus.PENDING;
+          seg.downloaded = 0;
+        }
+      }
+    }
+    await this.startTask(taskId);
+  }
+
+  /** 把任务的文件移到另一个目录（同沙箱内） */
+  async moveTask(taskId: string, newDirName: string): Promise<boolean> {
+    const task: DownloadTaskInfo | undefined = this.tasks.get(taskId);
+    if (!task || !this.context) {
+      return false;
+    }
+    const safeDir: string = sanitizeFileName(newDirName);
+    const dir: string = `${this.context.filesDir}/${safeDir}`;
+    try {
+      fs.mkdirSync(dir);
+    } catch (e) {
+      // 已存在
+    }
+    const newPath: string = `${dir}/${task.fileName}`;
+    try {
+      if (fs.accessSync(task.filePath)) {
+        fs.renameSync(task.filePath, newPath);
+      }
+    } catch (e) {
+      logWarn(`移动文件失败: ${(e as Error).message}`);
+      return false;
+    }
+    task.filePath = newPath;
+    await this.persistTask(task);
+    this.emitStatus(task);
+    return true;
+  }
+
+  /**
+   * r196：导出成功后把任务指到公共副本（并删掉沙箱里的旧文件，和 M-52 自动移动一致）。
+   * 这样下次点“导出”/“打开”直接认出文件已在公共目录，不再重写、不再弹选择器。
+   * 只在导出的文件确实存在、且路径和任务原来指的不同时才动；删旧文件只删沙箱里的、
+   * 且只删和导出文件同名的那个（导出的是转好的 mp4/m4a 时不删原文件，用户可能还要）。
+   */
+  async repointTaskFile(taskId: string, exportedPath: string): Promise<void> {
+    const task: DownloadTaskInfo | undefined = this.tasks.get(taskId);
+    if (!task || exportedPath.length === 0 || exportedPath === task.filePath) {
+      return;
+    }
+    let exists: boolean = false;
+    try {
+      exists = fs.accessSync(exportedPath);
+    } catch (e) {
+      exists = false;
+    }
+    if (!exists) {
+      return;
+    }
+    const original: string = task.filePath;
+    const exportedName: string = exportedPath.substring(exportedPath.lastIndexOf('/') + 1);
+    task.filePath = exportedPath;
+    if (exportedName.length > 0) {
+      task.fileName = exportedName;
+    }
+    if (original.length > 0 && original !== exportedPath && this.context) {
+      try {
+        const filesDir: string = this.context.filesDir ?? '';
+        const origName: string = original.substring(original.lastIndexOf('/') + 1);
+        if (filesDir.length > 0 && original.startsWith(filesDir) && origName === exportedName) {
+          fs.unlinkSync(original);
+        }
+      } catch (e) {
+        // 删不掉就留着，不阻塞
+      }
+    }
+    await this.persistTask(task);
+    this.emitStatus(task);
+    logInfo(`导出后任务已指到公共副本: ${original} -> ${exportedPath}`);
+  }
+
+  /** 按设置清理 N 天前的旧下载记录（只删记录与文件） */
+  async cleanupOldTasks(): Promise<number> {
+    const settings: SettingsStore = SettingsStore.getInstance();
+    const days: number = settings.deleteLinksAfterDays;
+    if (days <= 0 || !this.store) {
+      return 0;
+    }
+    const cutoff: number = Date.now() - days * 24 * 60 * 60 * 1000;
+    let removed = 0;
+    const all: DownloadTaskInfo[] = await this.store.getAllTasks(false);
+    for (const task of all) {
+      if (task.createdAt >= cutoff) {
+        continue;
+      }
+      if (settings.deleteOnlyFinished && task.status !== TaskStatus.COMPLETED) {
+        continue;
+      }
+      if (task.status === TaskStatus.DOWNLOADING || task.status === TaskStatus.QUEUED) {
+        continue;
+      }
+      await this.deleteTask(task.id);
+      removed++;
+    }
+    if (removed > 0) {
+      logInfo(`自动清理旧下载记录 ${removed} 条`);
+    }
+    return removed;
+  }
+
+  /** 一个任务被暂停：置为已暂停并落库，不算完成 */
+  private async onTaskPaused(task: DownloadTaskInfo): Promise<void> {
+    task.status = TaskStatus.PAUSED;
+    task.speed = 0;
+    task.errorMessage = '';
+    await this.persistTask(task);
+    this.emitStatus(task);
+    this.refreshBackgroundState();
+    logInfo(`下载已暂停: ${task.fileName}`);
+  }
+
+  private async onTaskCompleted(task: DownloadTaskInfo): Promise<void> {
+    task.status = TaskStatus.COMPLETED;
+    task.speed = 0;
+    // 完成时已下载就是总量：分段/单次路径都可能留下一个中间值，写死总量再落库，列表不再显示 0 B。
+    if (task.totalSize > 0) {
+      task.downloadedSize = task.totalSize;
+    }
+    await this.persistTask(task);
+    this.emitStatus(task);
+    this.emitProgress(task, true);
+    DownloadNotifier.getInstance().notifyComplete(task.id, task.fileName).catch(() => {
+      // 忽略
+    });
+    logInfo(`下载完成: ${task.fileName}`);
+    this.refreshBackgroundState();
+    SpeedLimiter.getInstance().clear(task.id);
+    // 下载完成后自动转 MP4（非 MP4 视频）：转完删原文件；失败保留原文件（不阻塞下载收尾）
+    // r192 M-52：转码完（或不需转码）再自动移到系统下载目录——转码会换 filePath，先移就移错文件。
+    // r223：移完再把 mp4 登记进相册（只写下载目录相册看不见）；登记失败不影响下载收尾。
+    this.autoTranscodeToMp4(task).then(() => {
+      return this.autoMoveToPublicDir(task);
+    }).then(() => {
+      if (this.context && task.fileName.toLowerCase().endsWith('.mp4')) {
+        return MediaHelper.registerVideoInGallery(
+          this.context as common.UIAbilityContext, task.filePath, task.fileName);
+      }
+      return false;
+    }).catch((e: Error) => {
+      logWarn(`自动转码/移动/相册登记失败: ${e.message}`);
+    });
+  }
+
+  /**
+   * r192 M-52：下载完成自动移动文件——文件还在沙箱里（下载时公共目录未确立才落沙箱），
+   * 且公共目录现在已确立，就直接拷过去、删沙箱原文件、更新任务路径。
+   * 静默拷（不弹保存选择器，自动的不该打扰用户）：下载本身就能直接写进公共目录，
+   * 同一个目录的拷入不需要再过选择器；拷失败就留沙箱里、记一条日志，用户仍可手动导出。
+   */
+  private async autoMoveToPublicDir(task: DownloadTaskInfo): Promise<void> {
+    if (!SettingsStore.getInstance().autoMoveOnComplete) {
+      return;
+    }
+    if (!this.tasks.has(task.id)) {
+      return;
+    }
+    let publicDir: string = PublicDownloadDir.resolveDir();
+    if (publicDir.length === 0) {
+      if (!this.context) {
+        return;
+      }
+      // init 时传进来的是 EntryAbility 的 UIAbilityContext（见 EntryAbility:79），这里只是声明类型是基类 Context
+      publicDir = await PublicDownloadDir.ensurePublicDirPath(this.context as common.UIAbilityContext);
+      if (publicDir.length === 0) {
+        return;
+      }
+    }
+    if (task.filePath.startsWith(publicDir + '/')) {
+      return;
+    }
+    let exists: boolean = false;
+    try {
+      exists = fs.accessSync(task.filePath);
+    } catch (e) {
+      exists = false;
+    }
+    if (!exists) {
+      return;
+    }
+    const dest: string = `${publicDir}/${task.fileName}`;
+    try {
+      fs.copyFileSync(task.filePath, dest);
+    } catch (e) {
+      logWarn(`自动移动失败（已留沙箱，可手动导出）: ${(e as Error).message}`);
+      return;
+    }
+    const original: string = task.filePath;
+    task.filePath = dest;
+    try {
+      fs.unlinkSync(original);
+    } catch (e) {
+      // 原文件删不掉就留着，不阻塞
+    }
+    await this.persistTask(task);
+    this.emitStatus(task);
+    logInfo(`下载完成自动移动: ${original} -> ${dest}`);
+  }
+
+  /** 可自动转 MP4 的视频后缀（不含 mp4 本身） */
+  private static readonly VIDEO_EXTS: Array<string> = ['ts', 'mkv', 'avi', 'mov', 'flv', 'wmv', 'webm',
+    'm4v', '3gp', 'mpg', 'mpeg', 'rm', 'rmvb', 'f4v', 'vob', 'asf'];
+
+  /**
+   * 下载完成后自动转 MP4：非 MP4 的视频转完后删原文件；转码失败保留原文件。
+   */
+  private async autoTranscodeToMp4(task: DownloadTaskInfo): Promise<void> {
+    if (!SettingsStore.getInstance().autoTranscodeMp4) {
+      return;
+    }
+    const dot: number = task.filePath.lastIndexOf('.');
+    const ext: string = dot >= 0 ? task.filePath.substring(dot + 1).toLowerCase() : '';
+    if (ext.length === 0 || !DownloadEngine.VIDEO_EXTS.includes(ext)) {
+      return;
+    }
+    if (this.autoTranscoding.has(task.id) || !this.tasks.has(task.id)) {
+      return;
+    }
+    let exists: boolean = false;
+    try {
+      exists = fs.accessSync(task.filePath);
+    } catch (e) {
+      exists = false;
+    }
+    if (!exists) {
+      return;
+    }
+    const dst: string = task.filePath.substring(0, dot) + '.mp4';
+    this.autoTranscoding.add(task.id);
+    promptAction.showToast({ message: `正在自动转 MP4：${task.fileName}` });
+    task.transcodeProgress = 0;
+    this.emitStatus(task);
+    try {
+      // 带进度：AVTranscoder 没有进度事件，用输出文件大小 / 源文件大小估算，
+      // 每 500ms 回一次（和手动转码同一套数据），任务卡片上就能看到进度条
+      await MediaConverter.convertToMp4(task.filePath, dst,
+        (dstSize: number, srcSize: number, elapsedMs: number): void => {
+          if (!this.tasks.has(task.id)) {
+            return;
+          }
+          const percent: number = srcSize > 0 ? Math.floor((dstSize / srcSize) * 100) : 0;
+          task.transcodeProgress = Math.min(99, Math.max(1, percent));
+          this.emitStatus(task);
+        });
+      if (!this.tasks.has(task.id)) {
+        // 任务中途被删了：刚转好的也清掉
+        try {
+          fs.unlinkSync(dst);
+        } catch (e) {
+          // 忽略
+        }
+        return;
+      }
+      const original: string = task.filePath;
+      task.transcodeProgress = -1;
+      task.filePath = dst;
+      task.fileName = dst.substring(dst.lastIndexOf('/') + 1);
+      task.transcodeError = '';
+      try {
+        const size: number = fs.statSync(dst).size;
+        task.downloadedSize = size;
+        task.totalSize = size;
+      } catch (e) {
+        // 读不到大小就保持原值
+      }
+      await this.persistTask(task);
+      this.emitStatus(task);
+      try {
+        fs.unlinkSync(original);
+        logInfo(`自动转码完成，已删原文件: ${original}`);
+      } catch (e) {
+        logWarn(`自动转码完成，但删原文件失败: ${(e as Error).message}`);
+      }
+      promptAction.showToast({ message: '已自动转成 MP4，原文件已删除' });
+    } catch (e) {
+      const reason: string = `转码失败：${(e as Error).message}`;
+      logWarn(`自动转码失败，已保留原文件: ${(e as Error).message}`);
+      task.transcodeProgress = -1;
+      task.transcodeError = reason;
+      promptAction.showToast({ message: '转码失败，已保留原文件' });
+      try {
+        await this.persistTask(task);
+        this.emitStatus(task);
+      } catch (err) {
+        logWarn(`保存转码失败标记失败: ${(err as Error).message}`);
+      }
+    } finally {
+      this.autoTranscoding.delete(task.id);
+    }
+  }
+
+  /** 设置/清除任务的转码失败标记（供下载列表页手动转码调用），会持久化并刷新列表。 */
+  async setTranscodeError(taskId: string, error: string): Promise<void> {
+    const task: DownloadTaskInfo | undefined = this.tasks.get(taskId);
+    if (!task) {
+      return;
+    }
+    task.transcodeError = error;
+    try {
+      await this.persistTask(task);
+    } catch (e) {
+      logWarn(`保存转码失败标记失败: ${(e as Error).message}`);
+    }
+    this.emitStatus(task);
+  }
+
+  private async onTaskFailed(task: DownloadTaskInfo, error: string): Promise<void> {
+    if (this.pauseFlags.has(task.id) || this.cancelFlags.has(task.id)) {
+      task.status = TaskStatus.PAUSED;
+      task.errorMessage = '';
+    } else {
+      task.status = TaskStatus.FAILED;
+      task.failCount++;
+      // 403 多半是站点限速/风控（不是链接失效）：把“该怎么办”直接写进失败原因，
+      // 用户不用去猜要等多久、要不要换网络。
+      task.errorMessage = error.indexOf('403') >= 0
+        ? `${error}（站点限速/风控，建议等 10–30 分钟再点重试，或换 Wi-Fi/流量）`
+        : error;
+    }
+    task.speed = 0;
+    await this.persistTask(task);
+    this.emitStatus(task);
+    logWarn(`下载失败: ${task.fileName} - ${error}`);
+    this.refreshBackgroundState();
+    SpeedLimiter.getInstance().clear(task.id);
+    if (task.status === TaskStatus.FAILED) {
+      DownloadNotifier.getInstance().notifyFailed(task.id, task.fileName, error).catch(() => {
+        // 忽略
+      });
+      // 自动重试：次数按设置、间隔指数退避（5s → 10s → 20s …，最多 5 分钟）。
+      // 站点限速/风控导致的 403 往往要等一会儿才恢复，等太短只会把封禁拖长。
+      const settings: SettingsStore = SettingsStore.getInstance();
+      if (settings.autoRetry && task.failCount <= settings.retryCount) {
+        const baseSec: number = Math.max(5, settings.retryIntervalSec);
+        const backoff: number = Math.min(300, baseSec * Math.pow(2, Math.min(task.failCount - 1, 4)));
+        logInfo(`自动重试 ${task.fileName}，${backoff} 秒后（第 ${task.failCount}/${settings.retryCount} 次）`);
+        setTimeout(() => {
+          const t: DownloadTaskInfo | undefined = this.tasks.get(task.id);
+          if (t && t.status === TaskStatus.FAILED) {
+            this.retryTask(task.id, false).catch((e: Error) => {
+              logWarn(`自动重试失败: ${e.message}`);
+            });
+          }
+        }, backoff * 1000);
+      } else if (settings.autoRetry) {
+        logWarn(`自动重试已达上限（${settings.retryCount} 次），停止重试: ${task.fileName}`);
+      }
+    }
+  }
+
+  private async persistTask(task: DownloadTaskInfo): Promise<void> {
+    if (this.store) {
+      await this.store.updateTask(task);
+    }
+  }
+
+  /** 下载路径（r167）：公共目录优先；未确立走应用专属目录保底，不再返回 '' 拦下载。
+   * r185 M-41：保持文件夹结构下载开着时，按链接路径建子文件夹（去掉文件名那段，只留目录段） */
+  private getDownloadPath(fileName: string, url: string = ''): string {
+    if (!this.context) {
+      return '';
+    }
+    const base: string = MediaHelper.downloadDirForDownload(this.context);
+    if (SettingsStore.getInstance().keepFolderStructure && url.length > 0) {
+      const folders: string = DownloadEngine.folderSegmentsOf(url);
+      if (folders.length > 0) {
+        const fullDir: string = `${base}/${folders}`;
+        try {
+          fs.mkdirSync(fullDir, true);
+        } catch (e) {
+          // 已存在或建失败就退回扁平
+          return `${base}/${fileName}`;
+        }
+        return `${fullDir}/${fileName}`;
+      }
+    }
+    return `${base}/${fileName}`;
+  }
+
+  /** 从链接里取目录段（去掉协议、域名、查询串和文件名那段），每段只留安全字符 */
+  private static folderSegmentsOf(url: string): string {
+    try {
+      const noProto: string = url.replace(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//, '');
+      const slash: number = noProto.indexOf('/');
+      if (slash < 0) {
+        return '';
+      }
+      let path: string = noProto.substring(slash + 1);
+      const q: number = path.indexOf('?');
+      if (q >= 0) {
+        path = path.substring(0, q);
+      }
+      const hash: number = path.indexOf('#');
+      if (hash >= 0) {
+        path = path.substring(0, hash);
+      }
+      const segs: string[] = path.split('/').filter((s: string) => s.length > 0);
+      if (segs.length <= 1) {
+        return '';
+      }
+      // 最后一项是文件名，去掉；前面的是目录
+      const dirs: string[] = segs.slice(0, segs.length - 1).map((s: string) => {
+        try {
+          s = decodeURIComponent(s);
+        } catch (e) {
+          // 解码失败就用原样
+        }
+        return s.replace(/[\\/:*?"<>|]/g, '_').trim();
+      }).filter((s: string) => s.length > 0 && s !== '.' && s !== '..');
+      return dirs.join('/');
+    } catch (e) {
+      return '';
+    }
+  }
+
+  /** 这个路径是否已被别的任务占用、或磁盘上已存在同名文件 */
+  private static pathTaken(candidate: string, excludeTaskId: string,
+    tasks: Map<string, DownloadTaskInfo>): boolean {
+    let taken: boolean = false;
+    tasks.forEach((t: DownloadTaskInfo) => {
+      if (!taken && t.id !== excludeTaskId && t.filePath === candidate) {
+        taken = true;
+      }
+    });
+    if (taken) {
+      return true;
+    }
+    try {
+      return fs.accessSync(candidate);
+    } catch (e) {
+      return false;
+    }
+  }
+
+  /**
+   * 给文件名找一个不冲突的完整路径：同名任务 / 同名文件已存在时依次加 " (1)"、" (2)"…
+   * excludeTaskId 传自己的任务 id（HLS 改后缀时排除自己），新建任务时传新 id 即可。
+   */
+  uniquePathFor(fileName: string, excludeTaskId: string = '', url: string = ''): string {
+    const clean: string = sanitizeFileName(fileName);
+    const dir: string = this.context ? MediaHelper.downloadDirForDownload(this.context) : '';
+    if (dir.length === 0) {
+      return '';
+    }
+    const dot: number = clean.lastIndexOf('.');
+    const base: string = dot > 0 ? clean.substring(0, dot) : clean;
+    const ext: string = dot > 0 ? clean.substring(dot) : '';
+    let candidate: string = this.getDownloadPath(clean, url);
+    // r185 M-41：保持文件夹结构时，同名去重也要在子文件夹里算
+    const parentDir: string = candidate.substring(0, candidate.lastIndexOf('/'));
+    let n: number = 1;
+    while (DownloadEngine.pathTaken(candidate, excludeTaskId, this.tasks) && n <= 999) {
+      candidate = `${parentDir}/${base} (${n})${ext}`;
+      n++;
+    }
+    return candidate;
+  }
+
+  /** 按当前活动任务刷新后台常驻任务 */
+  refreshBackgroundState(): void {
+    if (!this.context) {
+      return;
+    }
+    let active = false;
+    this.tasks.forEach((task: DownloadTaskInfo) => {
+      if (task.status === TaskStatus.DOWNLOADING || task.status === TaskStatus.QUEUED) {
+        active = true;
+      }
+    });
+    if (active) {
+      BackgroundRunner.start(this.context).catch((e: Error) => {
+        logWarn(`申请后台常驻失败: ${e.message}`);
+      });
+    } else {
+      BackgroundRunner.stop(this.context).catch((e: Error) => {
+        logWarn(`释放后台常驻失败: ${e.message}`);
+      });
+    }
+  }
+
+  /**
+   * 分段粒度：开了限速就按“约 3 秒的额度”缩小分段（256 KB – 4 MB），
+   * 让令牌桶平滑消耗，暂停也更快生效。
+   */
+  private static segmentSize(): number {
+    let limitKBps = 0;
+    try {
+      limitKBps = SettingsStore.getInstance().speedLimitKBps;
+    } catch (e) {
+      limitKBps = 0;
+    }
+    if (limitKBps <= 0) {
+      return SEGMENT_SIZE;
+    }
+    const bytes = Math.floor(limitKBps * 1024 * 3);
+    return Math.max(MIN_SEGMENT_SIZE, Math.min(SEGMENT_SIZE, bytes));
+  }
+
+  /** 按分段粒度切段，最多 16 段 */
+  private static splitSegments(totalSize: number): SegmentInfo[] {
+    const segments: SegmentInfo[] = [];
+    const segSizeTarget: number = DownloadEngine.segmentSize();
+    const count: number = Math.min(MAX_SEGMENTS, Math.ceil(totalSize / segSizeTarget));
+    const segSize: number = Math.ceil(totalSize / count);
+    for (let i = 0; i < count; i++) {
+      const start: number = i * segSize;
+      const end: number = Math.min(totalSize - 1, (i + 1) * segSize - 1);
+      segments.push(new SegmentInfo(i, start, end));
+    }
+    return segments;
+  }
+
+  /** 远端文件变化后整任务重下：清空文件、重置分段与版本标识 */
+  private async resetForFullRestart(task: DownloadTaskInfo): Promise<void> {
+    try {
+      fs.truncateSync(task.filePath, 0);
+    } catch (e) {
+      // 文件不存在，忽略
+    }
+    task.downloadedSize = 0;
+    task.etag = '';
+    task.lastModified = '';
+    for (const seg of task.segments) {
+      seg.downloaded = 0;
+      seg.status = SegmentStatus.PENDING;
+      seg.failCount = 0;
+    }
+    if (this.store && task.segments.length > 0) {
+      await this.store.resetSegments(task.id, task.segments);
+    }
+    await this.persistTask(task);
+    this.emitStatus(task);
+  }
+
+  /** 多线程分段下载 */
+  private async runSegmented(task: DownloadTaskInfo): Promise<void> {
+    const file: fs.File = fs.openSync(task.filePath, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE);
+    const fd: number = file.fd;
+    try {
+      let nextIndex = 0;
+      const pending: SegmentInfo[] = task.segments.filter((s) => s.status !== SegmentStatus.DONE);
+      const workers: Promise<void>[] = [];
+      const errors: WorkerError[] = [];
+      const threadSetting: number = SettingsStore.getInstance().maxThreads;
+      const maxThreads: number = Math.max(1, Math.min(8, threadSetting));
+      // r187 M-43：高级下载方式开着时分片排队逐个下载（并发 1），不开时按 maxThreads 并行
+      const workerCount: number = SettingsStore.getInstance().advanceDownloadMethod ?
+        1 : Math.min(maxThreads, pending.length);
+      for (let w = 0; w < workerCount; w++) {
+        workers.push((async () => {
+          while (true) {
+            if (this.pauseFlags.has(task.id) || this.cancelFlags.has(task.id)) {
+              return;
+            }
+            const seg: SegmentInfo | undefined = pending[nextIndex++];
+            if (!seg) {
+              return;
+            }
+            try {
+              await this.downloadSegment(task, seg, fd);
+            } catch (e) {
+              // 记下来但不立刻抛出：让其它 worker 把当前段安全写完再统一报错
+              errors.push(new WorkerError(e as Error));
+              return;
+            }
+          }
+        })());
+      }
+      await Promise.all(workers);
+      if (this.pauseFlags.has(task.id) || this.cancelFlags.has(task.id)) {
+        return;
+      }
+      if (errors.length > 0) {
+        throw errors[0].error;
+      }
+      const allDone: boolean = task.segments.every((s) => s.status === SegmentStatus.DONE);
+      if (!allDone) {
+        throw new Error('部分分段下载失败，请重试');
+      }
+      // 收尾校验：磁盘上的文件必须正好等于声明的总大小，否则宁可判失败也不报“完成”
+      if (task.totalSize > 0) {
+        let size = -1;
+        try {
+          size = fs.statSync(task.filePath).size;
+        } catch (e) {
+          size = -1;
+        }
+        if (size !== task.totalSize) {
+          throw new Error(`文件大小不符（应为 ${task.totalSize} 字节，实际 ${size} 字节），已停止并标记失败`);
+        }
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+
+  /** 下载单个分段（含断点续传与重试），直接写盘到对应偏移 */
+  /** 经 WebView 拉一个分段的字节区间（浏览器 TLS 指纹 + Cookie）：带 Range 头只拉该区间。
+   * fetchArrayBuffer 的进度按 base64 估算，末尾补位有零头，拉完按实际字节数校准一次。 */
+  private async fetchSegmentRangeViaWebView(task: DownloadTaskInfo, from: number, to: number,
+    headers: Record<string, string>, onProgress?: (received: number) => void): Promise<ArrayBuffer> {
+    const webHeaders: Record<string, string> = {};
+    for (const k of Object.keys(headers)) {
+      webHeaders[k] = headers[k];
+    }
+    webHeaders['Range'] = `bytes=${from}-${to}`;
+    let lastReceived = 0;
+    const buf: ArrayBuffer = await WebViewFetcher.fetchArrayBuffer(task.url, webHeaders,
+      (received: number) => {
+        lastReceived = received;
+        if (onProgress) {
+          onProgress(received);
+        }
+      });
+    // base64 估算的零头（末尾补位）在这里校准成实际字节数
+    if (buf.byteLength > lastReceived && onProgress) {
+      onProgress(buf.byteLength);
+    }
+    const expected: number = to - from + 1;
+    if (buf.byteLength !== expected) {
+      throw new Error(`${ERR_SHORT_READ}: WebView 返回长度不符（期望 ${expected}，实际 ${buf.byteLength}）`);
+    }
+    return buf;
+  }
+
+  /** 分段拉到后的共享收尾：长度校验、写盘、记段进度、持久化、限速、发进度。 */
+  private async finishSegment(task: DownloadTaskInfo, seg: SegmentInfo, fd: number,
+    buffer: ArrayBuffer, from: number, expected: number): Promise<void> {
+    const bytes: Uint8Array = new Uint8Array(buffer);
+    // HttpClient / WebView 都已校验，这里再兜一层：长度不对绝不写盘
+    if (bytes.byteLength !== expected) {
+      throw new Error(`${ERR_SHORT_READ}: 分段长度不符（期望 ${expected}，实际 ${bytes.byteLength}）`);
+    }
+    fs.writeSync(fd, bytes.buffer, { offset: from, length: bytes.byteLength });
+    seg.downloaded += bytes.byteLength;
+    seg.status = SegmentStatus.DONE;
+    if (this.store) {
+      await this.store.updateSegment(task.id, seg);
+      await this.store.updateTask(task);
+    }
+    // 限速：本段下载完后按限额等待（全局令牌桶）
+    await SpeedLimiter.getInstance().throttle(task.id, task.url, bytes.byteLength);
+    this.emitProgress(task, false);
+  }
+
+  private async downloadSegment(task: DownloadTaskInfo, seg: SegmentInfo, fd: number): Promise<void> {
+    seg.status = SegmentStatus.DOWNLOADING;
+    const ifRange: string = task.etag.length > 0 ? task.etag : task.lastModified;
+    let attempt = 0;
+    // 本段是否已试过 WebView 兜底（只试一次；成功后记到 webViewPreferredTasks，后续分段直接走 WebView）
+    let webViewTried: boolean = false;
+    while (attempt < MAX_RETRY) {
+      if (this.pauseFlags.has(task.id) || this.cancelFlags.has(task.id)) {
+        seg.status = SegmentStatus.PENDING;
+        return;
+      }
+      const from: number = seg.start + seg.downloaded;
+      const expected: number = seg.end - from + 1;
+      const headers: Record<string, string> =
+        HttpClient.buildDownloadHeaders(task.referer, task.cookies, task.additionalHeaders, task.url);
+      let lastReceived = 0;
+      const trackProgress = (received: number): void => {
+        const delta: number = received - lastReceived;
+        lastReceived = received;
+        if (delta > 0) {
+          task.downloadedSize += delta;
+          this.emitProgress(task, false);
+        }
+      };
+      try {
+        let buffer: ArrayBuffer;
+        // 这条任务之前走过 WebView 兜底：默认后续分段直接走 WebView（和 HLS 一致），不再浪费时间原生重试。
+        // WebView 也会失败——记日志并退回原生再试，别直接抛。
+        if (this.webViewPreferredTasks.has(task.id)) {
+          webViewTried = true;
+          try {
+            buffer = await this.fetchSegmentRangeViaWebView(task, from, seg.end, headers, trackProgress);
+          } catch (e) {
+            logWarn(`分段 ${seg.index} WebView 拉取失败（${(e as Error).message}），改回原生再试`);
+            this.webViewPreferredTasks.delete(task.id);
+            // WebView 已计的进度扣掉，再走原生（trackProgress 从 0 重新计）
+            task.downloadedSize = Math.max(0, task.downloadedSize - lastReceived);
+            lastReceived = 0;
+            buffer = await HttpClient.fetchRange(task.url, from, seg.end, headers,
+              (received: number) => { trackProgress(received); }, ifRange, task.totalSize);
+          }
+        } else {
+          buffer = await HttpClient.fetchRange(task.url, from, seg.end, headers,
+            (received: number) => { trackProgress(received); }, ifRange, task.totalSize);
+        }
+        await this.finishSegment(task, seg, fd, buffer, from, expected);
+        return;
+      } catch (e) {
+        const msg: string = (e as Error).message;
+        // 远端变化 / 不支持 Range 属于“需要整任务重来”，交给上层处理，别在这里空转重试
+        if (msg.startsWith(ERR_REMOTE_CHANGED) || msg.startsWith(ERR_RANGE_UNSUPPORTED)) {
+          throw e instanceof Error ? e : new Error(msg);
+        }
+        // 这次失败前已收到的字节已经算进已下载里，扣掉再重试，否则重试会重复计
+        task.downloadedSize = Math.max(0, task.downloadedSize - lastReceived);
+        // 原生被 CDN 拦（连接直接挂住直到超时 / 403）且浏览器页还在、本段还没试过 WebView：
+        // 改走 WebView 再拉一次（浏览器指纹），不用等 3 次原生重试都耗完。
+        if (!webViewTried && (HttpClient.isConnectionError(e as Error) || HttpClient.is403(e as Error)) &&
+          WebViewFetcher.hasWebController()) {
+          webViewTried = true;
+          let webReceived = 0;
+          try {
+            const webFrom: number = seg.start + seg.downloaded;
+            const webExpected: number = seg.end - webFrom + 1;
+            const webBuffer: ArrayBuffer = await this.fetchSegmentRangeViaWebView(task, webFrom, seg.end,
+              headers, (received: number) => {
+                const delta: number = received - webReceived;
+                webReceived = received;
+                if (delta > 0) {
+                  task.downloadedSize += delta;
+                  this.emitProgress(task, false);
+                }
+              });
+            logWarn(`分段 ${seg.index} 原生拉取失败（${msg}），改走 WebView 已拉到`);
+            await this.finishSegment(task, seg, fd, webBuffer, webFrom, webExpected);
+            this.webViewPreferredTasks.add(task.id);
+            return;
+          } catch (webErr) {
+            task.downloadedSize = Math.max(0, task.downloadedSize - webReceived);
+            logWarn(`分段 ${seg.index} WebView 兜底也失败: ${(webErr as Error).message}`);
+          }
+        }
+        attempt++;
+        seg.failCount = attempt;
+        logWarn(`分段 ${seg.index} 第 ${attempt} 次失败: ${msg}`);
+        if (attempt >= MAX_RETRY) {
+          seg.status = SegmentStatus.FAILED;
+          if (this.store) {
+            await this.store.updateSegment(task.id, seg);
+          }
+          throw e instanceof Error ? e : new Error('分段下载失败');
+        }
+        await DownloadEngine.sleep(1000 * Math.pow(2, attempt - 1));
+      }
+    }
+  }
+
+  /** 不可续传链接：单次整文件拉取 */
+  private async downloadSingleShot(task: DownloadTaskInfo): Promise<void> {
+    if (this.pauseFlags.has(task.id) || this.cancelFlags.has(task.id)) {
+      return;
+    }
+    // 统一走 HttpClient 的请求头出口：自定义 UA / Cookie / Referer 与分段下载保持一致
+    const headers: Record<string, string> = HttpClient.downloadHeaders(
+      task.referer, task.cookies, task.additionalHeaders, task.url);
+    const timeoutMs: number = Math.max(30000, SettingsStore.getInstance().downloadTimeoutSec * 1000);
+    const onProgress = (received: number): void => {
+      task.downloadedSize = received;
+      this.emitProgress(task, false);
+    };
+    let buffer: ArrayBuffer;
+    try {
+      buffer = await HttpClient.fetchArrayBufferWithProgress(task.url, headers, onProgress,
+        { connect: 30000, read: timeoutMs });
+    } catch (e) {
+      const err: Error = e instanceof Error ? e : new Error(`${e}`);
+      // 原生被 CDN 拦（连接挂住直到超时 / 403）且浏览器页还在：改走 WebView 再拉一次（浏览器指纹）
+      if ((HttpClient.isConnectionError(err) || HttpClient.is403(err)) && WebViewFetcher.hasWebController()) {
+        logWarn(`单次下载原生拉取失败（${err.message}），改走 WebView: ${maskUrlPassword(task.url).substring(0, 100)}`);
+        task.downloadedSize = 0;
+        buffer = await WebViewFetcher.fetchArrayBuffer(task.url, headers, onProgress);
+      } else {
+        throw err;
+      }
+    }
+    const file: fs.File = fs.openSync(task.filePath, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+    const fd: number = file.fd;
+    try {
+      fs.writeSync(fd, buffer);
+    } finally {
+      fs.closeSync(fd);
+    }
+    task.downloadedSize = buffer.byteLength;
+    if (task.totalSize < 0) {
+      task.totalSize = buffer.byteLength;
+    }
+    if (task.totalSize > 0 && buffer.byteLength !== task.totalSize) {
+      throw new Error(`文件大小不符（应为 ${task.totalSize} 字节，实际 ${buffer.byteLength} 字节）`);
+    }
+    await this.persistTask(task);
+    this.emitProgress(task, true);
+  }
+
+  /** 当前是否连着 Wi-Fi（仅 Wi-Fi 下载设置用） */
+  private static async isWifiConnected(): Promise<boolean> {
+    try {
+      const netHandle: connection.NetHandle = await connection.getDefaultNet();
+      const caps: connection.NetCapabilities = await connection.getNetCapabilities(netHandle);
+      return caps.bearerTypes.includes(connection.NetBearType.BEARER_WIFI);
+    } catch (e) {
+      logWarn(`Wi-Fi 状态查询失败，按非 Wi-Fi 处理: ${(e as Error).message}`);
+      return false;
+    }
+  }
+
+  private static sleep(ms: number): Promise<void> {
+    return new Promise<void>((resolve: () => void) => {
+      setTimeout(resolve, ms);
+    });
+  }
+}

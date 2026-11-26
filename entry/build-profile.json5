@@ -1,0 +1,1 @@
+{"apiType":"stageMode","buildOption":{"externalNativeOptions":{"abiFilters":["arm64-v8a"],"arguments":"","cppFlags":"","path":"./src/main/cpp/CMakeLists.txt"}},"targets":[{"name":"default","runtimeOS":"HarmonyOS"}]}

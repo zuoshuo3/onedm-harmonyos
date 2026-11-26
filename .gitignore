@@ -1,0 +1,23 @@
+# DevEco Studio / HarmonyOS 构建产物
+/.hvigor
+**/.hvigor
+**/build
+**/.cxx
+/node_modules
+/oh_modules
+**/oh_modules
+*.hap
+*.app
+*.har
+*.hsp
+
+# 本地配置与 IDE
+local.properties
+/.idea
+*.iml
+.DS_Store
+**/.DS_Store
+
+# 日志与临时文件
+*.log
+*.tmp

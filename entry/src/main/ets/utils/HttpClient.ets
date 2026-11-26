@@ -1,0 +1,508 @@
+/**
+ * HTTP 客户端（原创实现）
+ * 基于 @ohos.net.http，统一处理文本/二进制拉取、Range 分段、HEAD 探测。
+ *
+ * 1DM 的做法（反编译 1DM+ 18.2 得出）：下载请求要带上整套“浏览器身份”——
+ * Referer（来源页）+ Origin + Cookie（浏览器的 Cookie）+ 页面原请求头 +
+ * 和浏览器一致的 UA + Accept-Encoding: identity（强制不压缩，Range 分段才不会错）+
+ * Cache-Control: no-cache。很多视频 CDN 靠这些认是不是浏览器在拉流，缺了就 403。
+ *
+ * 3.1.80 起的关键变化（修复“静默产出坏文件”）：
+ * - fetchRange 只接受 206；服务器返回 200（忽略了 Range）直接抛 RANGE_UNSUPPORTED。
+ * - fetchRange 校验 Content-Range 起点与返回字节数，短读抛 SHORT_READ 交给上层重试，
+ *   不再把半段数据当成功写盘。
+ * - 续传请求可带 If-Range；远端文件变了（返回 200 或 total 变化）抛 REMOTE_CHANGED，
+ *   由下载引擎把分段回退重下，避免新旧内容拼成一个坏文件。
+ * - 所有请求的超时统一读设置里的 downloadTimeoutSec（之前是写死的）。
+ */
+import http from '@ohos.net.http';
+import { SettingsStore } from '../services/SettingsStore';
+import { SiteSettingsStore, SiteSettings } from '../services/SiteSettingsStore';
+import { logWarn } from './Logger';
+import { originOf, hostOf, registrableDomain, maskUrlPassword } from './UrlUtils';
+
+/** 错误前缀：上层按前缀判断类型，避免依赖自定义 Error 子类的 instanceof */
+export const ERR_RANGE_UNSUPPORTED: string = 'RANGE_UNSUPPORTED';
+export const ERR_SHORT_READ: string = 'SHORT_READ';
+export const ERR_REMOTE_CHANGED: string = 'REMOTE_CHANGED';
+/**
+ * r231：WebView 不可用（应用切到后台，浏览器组件已分离，WebviewController 不再关联 Web 组件）。
+ * ArkWeb 抛 "Init error. The WebviewController must be associated with a Web component"。
+ * 这不是下载失败，是暂时没法用浏览器——任务应暂停、回到前台后自动续传，而不是算失败重试。
+ */
+export const ERR_WEBVIEW_UNAVAILABLE: string = 'WEBVIEW_UNAVAILABLE';
+
+/** 是否是“WebView 不可用”错误（ArkWeb 控制器未关联 Web 组件，或已带上标记）。 */
+export function isWebViewUnavailableError(msg: string): boolean {
+  return msg.startsWith(ERR_WEBVIEW_UNAVAILABLE) ||
+    msg.indexOf('must be associated with a Web component') >= 0;
+}
+
+/** HEAD/Range 探测结果 */
+export interface ProbeResult {
+  totalSize: number;
+  acceptRanges: boolean;
+  contentType: string;
+  contentDisposition: string;
+  /** 远端版本标识：续传时用 If-Range 校验，文件被替换就不会把新旧内容拼一起 */
+  etag: string;
+  lastModified: string;
+}
+
+/** 超时（毫秒）：连接固定 15s，读超时取设置里的 downloadTimeoutSec */
+export interface Timeouts {
+  connect: number;
+  read: number;
+}
+
+export class HttpClient {
+  /**
+   * 浏览器（WebView）的真实 UA，由 BrowserLite 在页面加载后用 navigator.userAgent 抓回来。
+   * 下载必须发这个 UA：有些站（MissAV 的 CDN）把会话/Cookie 绑在 UA 上，下载器发写死的
+   * Pixel UA、浏览器发鸿蒙默认 UA，两边对不上就 403。有值时它优先于自定义 UA。
+   */
+  static webUserAgent: string = '';
+
+  /** 默认请求头。UA 与浏览器保持一致（Chrome 131，见 SettingsStore.DEFAULT_USER_AGENT）。 */
+  static defaultHeaders: Record<string, string> = {
+    'User-Agent': 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36',
+    // 浏览器拉媒体一定带 Accept: */*；不带会被严的 CDN 当成非浏览器客户端直接 403。
+    // Cache-Control: no-cache 去掉：浏览器拉媒体不发这个，显眼，且下载地址都是带签名的唯一地址，不怕缓存。
+    'Accept': '*/*',
+    // r225：补浏览器同款 Sec-CH-UA 三件套 + Accept-Language。r224 只改了
+    // Accept-Encoding，08:40:01 日志仍是 403，说明光改压缩头不够；Chrome 拉媒体
+    // 一定带这几样，缺了会被严的 CDN 当成非浏览器客户端。值要和 UA 对得上
+    //（Chrome 131 / Android / 移动版 / 中文）。
+    'Sec-CH-UA': '"Chromium";v="131", "Google Chrome";v="131", "Not-A.Brand";v="99"',
+    'Sec-CH-UA-Mobile': '?1',
+    'Sec-CH-UA-Platform': '"Android"',
+    'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+    // r224：改成浏览器同款 gzip, deflate, br。之前写死 identity（强制不压缩）是
+    // 为了 Range 分段不被压缩打乱，但 identity 是真浏览器从不发的头，Cloudflare 这类
+    // CDN 拿它当机器人信号直接 403（清单原生拉取 403 就是这么来的）。不带 Range 的
+    // 请求（清单、整文件、分片）走这套；带 Range 的 fetchRange 里再单独改回 identity。
+    'Accept-Encoding': 'gzip, deflate, br'
+  };
+
+  /** 读设置里的超时（设置未就绪或非法值时按 30s） */
+  private static timeouts(): Timeouts {
+    let sec: number = 30;
+    try {
+      const v: number = SettingsStore.getInstance().downloadTimeoutSec;
+      if (v >= 5 && v <= 3600) {
+        sec = v;
+      }
+    } catch (e) {
+      // 设置未初始化，用默认值
+    }
+    return { connect: 15000, read: sec * 1000 };
+  }
+
+  /** 是不是 HTTP 403：CDN 按指纹拦原生 / 签名过期都长这样（供下载引擎、HLS 共用）。 */
+  static is403(e: Error): boolean {
+    return (e.message ?? '').indexOf('HTTP 403') >= 0;
+  }
+
+  /** 是不是连接层失败（超时 / 连不上）：CDN 按 TLS 指纹拦原生客户端时就是这个表现——
+   * 连接直接挂住、一个字节都不回，直到读超时。原生重试多少次都没用，改走 WebView（浏览器指纹）才行。 */
+  static isConnectionError(e: Error): boolean {
+    const m: string = (e.message ?? '').toLowerCase();
+    return m.indexOf('timeout') >= 0 || m.indexOf('timed out') >= 0 ||
+      m.indexOf('failed to connect') >= 0 || m.indexOf('connection refused') >= 0 ||
+      m.indexOf('connection reset') >= 0 || m.indexOf('connection abort') >= 0 ||
+      m.indexOf('connection closed') >= 0 || m.indexOf('network') >= 0 ||
+      m.indexOf('econnrefused') >= 0 || m.indexOf('econnreset') >= 0;
+  }
+
+  /**
+   * 拼下载用的“身份”请求头（1DM 的做法）：Referer + Origin + Cookie +
+   * 页面原请求头（additionalHeaders，JSON）。additionalHeaders 里跳过
+   * Range / Accept-Encoding / Host / Content-Length（这几个由下载逻辑自己定，
+   * 由页面带进来的话会直接让请求失败）。
+   */
+  /**
+   * Sec-Fetch-Site 按目标地址和来源页的实际关系算（浏览器就是这么发的）：
+   * 同 host → same-origin；同注册域（子域）→ same-site；否则 cross-site。
+   * 以前写死 cross-site：正片 CDN 如果是页面同站的子域，浏览器发的是 same-site，
+   * 下载器发 cross-site 会被严的 CDN 当成伪造直接 403，而预览走的另一个 CDN 不查这个所以能下。
+   */
+  private static secFetchSite(targetUrl: string, referer: string): string {
+    try {
+      const tHost: string = hostOf(targetUrl);
+      const rHost: string = hostOf(referer);
+      if (tHost.length === 0 || rHost.length === 0) {
+        return 'cross-site';
+      }
+      if (tHost === rHost) {
+        return 'same-origin';
+      }
+      if (registrableDomain(tHost) === registrableDomain(rHost)) {
+        return 'same-site';
+      }
+      return 'cross-site';
+    } catch (e) {
+      return 'cross-site';
+    }
+  }
+
+  static buildDownloadHeaders(referer: string, cookies: string, additionalHeadersJson: string, targetUrl: string = ''): Record<string, string> {
+    const headers: Record<string, string> = {};
+    // r183 M-25：本站移除识别头开着时，不发 Referer/Origin（也不发 Cookie，避免身份识别）
+    let stripIdentifying: boolean = false;
+    let siteDnt: boolean = false;
+    try {
+      const siteUrl: string = targetUrl.length > 0 ? targetUrl : referer;
+      const site: SiteSettings | null = SiteSettingsStore.getInstance().getForUrl(siteUrl);
+      if (site) {
+        stripIdentifying = site.removeIdentifyingHeaders === true;
+        siteDnt = site.doNotTrack === true;
+      }
+    } catch (e) {
+      // 忽略，按默认发
+    }
+    if (referer.length > 0 && !stripIdentifying) {
+      headers['Referer'] = referer;
+      const origin: string = originOf(referer);
+      if (origin.length > 0) {
+        headers['Origin'] = origin;
+      }
+    }
+    if (cookies.length > 0 && !stripIdentifying) {
+      headers['Cookie'] = cookies;
+    }
+    // r183 M-25：本站 DNT 开着时发 DNT: 1（全局 DNT 在 mergeHeaders 里另行处理）
+    if (siteDnt) {
+      headers['DNT'] = '1';
+    }
+    // 浏览器 fetch/XHR 拉媒体时带的 Sec-Fetch 三件套：缺了会被严的 CDN（MissAV）当机器人 403。
+    // Dest=empty、Mode=cors（播放器拉流是跨站 CORS）；Site 按目标地址和来源页的实际关系算，不写死。
+    headers['Sec-Fetch-Dest'] = 'empty';
+    headers['Sec-Fetch-Mode'] = 'cors';
+    headers['Sec-Fetch-Site'] = HttpClient.secFetchSite(targetUrl, referer);
+    if (additionalHeadersJson.length > 0) {
+      try {
+        const extra: Record<string, string> = JSON.parse(additionalHeadersJson) as Record<string, string>;
+        for (const key of Object.keys(extra)) {
+          const lower: string = key.toLowerCase();
+          if (lower === 'range' || lower === 'accept-encoding' || lower === 'host' ||
+            lower === 'content-length' || lower === 'connection' || lower === 'if-range') {
+            continue;
+          }
+          headers[key] = extra[key];
+        }
+      } catch (e) {
+        // 请求头 JSON 解析失败就忽略，只用 Referer/Cookie
+      }
+    }
+    return headers;
+  }
+
+  /** 合并两个请求头表（后者覆盖前者），并注入 UA：浏览器真实 UA 优先，次之自定义 UA。 */
+  private static mergeHeaders(base: Record<string, string>, extra?: Record<string, string>): Record<string, string> {
+    const out: Record<string, string> = {};
+    HttpClient.copyInto(out, base);
+    if (extra) {
+      HttpClient.copyInto(out, extra);
+    }
+    // r180 M-17：数据节省开着时，所有下载请求带 Save-Data: on（标准省流信号，服务器可回轻量内容）
+    // r182 M-27：DNT 开关开着时，所有下载请求带 DNT: 1
+    try {
+      if (SettingsStore.getInstance().dataSaver) {
+        out['Save-Data'] = 'on';
+      }
+      if (SettingsStore.getInstance().doNotTrack) {
+        out['DNT'] = '1';
+      }
+    } catch (e) {
+      // 忽略
+    }
+    if (HttpClient.webUserAgent.length > 0) {
+      out['User-Agent'] = HttpClient.webUserAgent;
+      return out;
+    }
+    try {
+      const ua: string = SettingsStore.getInstance().customUserAgent;
+      if (ua.length > 0) {
+        out['User-Agent'] = ua;
+      }
+    } catch (e) {
+      // 忽略，用默认 UA
+    }
+    return out;
+  }
+
+  /**
+   * 对外统一的“下载请求头”出口：默认头 + 身份头 + 自定义 UA。
+   * 单次整文件下载、分段下载、HLS 全部走这里，避免各写一套导致 UA/Cookie 不一致。
+   */
+  static downloadHeaders(referer: string, cookies: string, additionalHeadersJson: string, targetUrl: string = ''): Record<string, string> {
+    return HttpClient.mergeHeaders(HttpClient.defaultHeaders,
+      HttpClient.buildDownloadHeaders(referer, cookies, additionalHeadersJson, targetUrl));
+  }
+
+  private static copyInto(dst: Record<string, string>, src: Record<string, string>): void {
+    for (const key of Object.keys(src)) {
+      dst[key] = src[key];
+    }
+  }
+
+  /** GET 拉取文本（如 m3u8 清单、HTML），非 200/206 抛错 */
+  static async fetchText(url: string, extraHeaders?: Record<string, string>): Promise<string> {
+    const request: http.HttpRequest = http.createHttp();
+    const t: Timeouts = HttpClient.timeouts();
+    try {
+      const response: http.HttpResponse = await request.request(url, {
+        method: http.RequestMethod.GET,
+        header: HttpClient.mergeHeaders(HttpClient.defaultHeaders, extraHeaders),
+        expectDataType: http.HttpDataType.STRING,
+        connectTimeout: t.connect,
+        readTimeout: t.read
+      });
+      if (response.responseCode !== 200 && response.responseCode !== 206) {
+        throw new Error(`HTTP ${response.responseCode}`);
+      }
+      return response.result as string;
+    } finally {
+      request.destroy();
+    }
+  }
+
+  /** GET 拉取二进制（如 TS 分片、密钥），非 200/206 抛错 */
+  static async fetchArrayBuffer(url: string, extraHeaders?: Record<string, string>): Promise<ArrayBuffer> {
+    const request: http.HttpRequest = http.createHttp();
+    const t: Timeouts = HttpClient.timeouts();
+    try {
+      const response: http.HttpResponse = await request.request(url, {
+        method: http.RequestMethod.GET,
+        header: HttpClient.mergeHeaders(HttpClient.defaultHeaders, extraHeaders),
+        expectDataType: http.HttpDataType.ARRAY_BUFFER,
+        connectTimeout: t.connect,
+        readTimeout: t.read
+      });
+      if (response.responseCode !== 200 && response.responseCode !== 206) {
+        throw new Error(`HTTP ${response.responseCode}`);
+      }
+      return response.result as ArrayBuffer;
+    } finally {
+      request.destroy();
+    }
+  }
+
+  /** GET 拉取二进制并按块报进度（分片下载时网速实时更新用） */
+  static async fetchArrayBufferWithProgress(url: string, extraHeaders?: Record<string, string>,
+    onProgress?: (received: number, total: number) => void, override?: Timeouts): Promise<ArrayBuffer> {
+    const request: http.HttpRequest = http.createHttp();
+    const t: Timeouts = override ?? HttpClient.timeouts();
+    const progressHandler = (info: http.DataReceiveProgressInfo): void => {
+      if (onProgress) {
+        onProgress(info.receiveSize, info.totalSize);
+      }
+    };
+    try {
+      request.on('dataReceiveProgress', progressHandler);
+      const response: http.HttpResponse = await request.request(url, {
+        method: http.RequestMethod.GET,
+        header: HttpClient.mergeHeaders(HttpClient.defaultHeaders, extraHeaders),
+        expectDataType: http.HttpDataType.ARRAY_BUFFER,
+        connectTimeout: t.connect,
+        readTimeout: t.read
+      });
+      if (response.responseCode !== 200 && response.responseCode !== 206) {
+        throw new Error(`HTTP ${response.responseCode}`);
+      }
+      return response.result as ArrayBuffer;
+    } finally {
+      request.off('dataReceiveProgress', progressHandler);
+      request.destroy();
+    }
+  }
+
+  /**
+   * Range 拉取指定字节区间，用于多线程分段下载。
+   * 严格校验：必须是 206、Content-Range 起点必须等于 from、返回字节数必须等于区间长度。
+   * 任何一个不满足都抛错（前缀见 ERR_* 常量），绝不把不确定的数据交给调用方写盘。
+   * @param ifRange 续传校验用（ETag 或 Last-Modified），传空则不校验
+   */
+  static async fetchRange(url: string, from: number, to: number,
+    extraHeaders?: Record<string, string>,
+    onProgress?: (received: number, total: number) => void,
+    ifRange?: string, expectedTotal: number = -1): Promise<ArrayBuffer> {
+    const expected: number = to - from + 1;
+    if (expected <= 0) {
+      throw new Error(`${ERR_SHORT_READ}: 分段区间非法 ${from}-${to}`);
+    }
+    const request: http.HttpRequest = http.createHttp();
+    const t: Timeouts = HttpClient.timeouts();
+    const progressHandler = (info: http.DataReceiveProgressInfo): void => {
+      if (onProgress) {
+        onProgress(info.receiveSize, info.totalSize);
+      }
+    };
+    try {
+      request.on('dataReceiveProgress', progressHandler);
+      const headers: Record<string, string> = HttpClient.mergeHeaders(HttpClient.defaultHeaders, extraHeaders);
+      headers['Range'] = `bytes=${from}-${to}`;
+      // r224：Range 分段必须 identity——服务器按压缩后的流算区间会把分段打乱，
+      // 只能强制不压缩（这是 identity 唯一合法的用途；不带 Range 的请求已改成浏览器同款）。
+      headers['Accept-Encoding'] = 'identity';
+      if (ifRange && ifRange.length > 0) {
+        headers['If-Range'] = ifRange;
+      }
+      const response: http.HttpResponse = await request.request(url, {
+        method: http.RequestMethod.GET,
+        header: headers,
+        expectDataType: http.HttpDataType.ARRAY_BUFFER,
+        connectTimeout: t.connect,
+        readTimeout: t.read
+      });
+      // 200 = 服务器忽略了 Range，或者 If-Range 校验失败（远端文件已变）把整份返回了。
+      // 这两种要分开报：带 If-Range 还回 200 说明文件变了，得整任务重下（REMOTE_CHANGED）；
+      // 没带 If-Range 才是真的不支持 Range，降级单次整文件下载。
+      if (response.responseCode !== 206) {
+        if (response.responseCode === 200) {
+          if (ifRange && ifRange.length > 0) {
+            throw new Error(`${ERR_REMOTE_CHANGED}: 远端文件已变化（If-Range 校验失败，返回 HTTP 200）`);
+          }
+          throw new Error(`${ERR_RANGE_UNSUPPORTED}: 服务器未按 Range 返回（HTTP 200）`);
+        }
+        throw new Error(`HTTP ${response.responseCode}`);
+      }
+      const respHeaders: Record<string, string> = response.header as Record<string, string>;
+      let contentRangeStart: number = -1;
+      let contentRangeTotal: number = -1;
+      for (const key of Object.keys(respHeaders)) {
+        if (key.toLowerCase() === 'content-range') {
+          const m: RegExpExecArray | null = /bytes\s+(\d+)-(\d+)\/(\d+|\*)/.exec(respHeaders[key]);
+          if (m) {
+            contentRangeStart = parseInt(m[1], 10);
+            contentRangeTotal = m[3] === '*' ? -1 : parseInt(m[3], 10);
+          }
+        }
+      }
+      if (contentRangeStart >= 0 && contentRangeStart !== from) {
+        throw new Error(`${ERR_SHORT_READ}: 返回区间起点不符（期望 ${from}，实际 ${contentRangeStart}）`);
+      }
+      const buffer: ArrayBuffer = response.result as ArrayBuffer;
+      if (buffer.byteLength !== expected) {
+        // 长度不符只可能是短读（长读说明服务器没照 Range 给）；都不许写盘
+        throw new Error(`${ERR_SHORT_READ}: 分段长度不符（期望 ${expected}，实际 ${buffer.byteLength}）`);
+      }
+      // 远端总大小和当初切分段时算的不一样 = 文件被换了，新旧内容拼一起就是坏文件
+      if (contentRangeTotal >= 0 && expectedTotal > 0 && contentRangeTotal !== expectedTotal) {
+        throw new Error(
+          `${ERR_REMOTE_CHANGED}: 远端文件大小已变化（${expectedTotal} → ${contentRangeTotal}）`);
+      }
+      return buffer;
+    } finally {
+      request.off('dataReceiveProgress', progressHandler);
+      request.destroy();
+    }
+  }
+
+  /** HEAD 探测：总大小、是否支持 Range、内容类型、ETag。失败时改用 Range 0-0 探测。 */
+  static async probe(url: string, extraHeaders?: Record<string, string>): Promise<ProbeResult> {
+    const request: http.HttpRequest = http.createHttp();
+    const t: Timeouts = HttpClient.timeouts();
+    try {
+      const response: http.HttpResponse = await request.request(url, {
+        method: http.RequestMethod.HEAD,
+        header: HttpClient.mergeHeaders(HttpClient.defaultHeaders, extraHeaders),
+        connectTimeout: t.connect,
+        readTimeout: t.connect
+      });
+      if (response.responseCode === 200 || response.responseCode === 206) {
+        const headers: Record<string, string> = response.header as Record<string, string>;
+        return HttpClient.probeResultFromHeaders(headers, response.responseCode === 206);
+      }
+      logWarn(`HEAD 探测返回 ${response.responseCode}，改用 Range 探测: ${maskUrlPassword(url)}`);
+      return await HttpClient.probeByRange(url, extraHeaders);
+    } catch (e) {
+      logWarn(`HEAD 探测失败，改用 Range 探测: ${maskUrlPassword(url).substring(0, 120)} | ${(e as Error).message}`);
+      return await HttpClient.probeByRange(url, extraHeaders);
+    } finally {
+      request.destroy();
+    }
+  }
+
+  /** 用 Range bytes=0-0 探测（部分服务器不支持 HEAD） */
+  private static async probeByRange(url: string, extraHeaders?: Record<string, string>): Promise<ProbeResult> {
+    const request: http.HttpRequest = createHttpSafe();
+    const t: Timeouts = HttpClient.timeouts();
+    try {
+      const headers: Record<string, string> = HttpClient.mergeHeaders(HttpClient.defaultHeaders, extraHeaders);
+      headers['Range'] = 'bytes=0-0';
+      const response: http.HttpResponse = await request.request(url, {
+        method: http.RequestMethod.GET,
+        header: headers,
+        expectDataType: http.HttpDataType.ARRAY_BUFFER,
+        connectTimeout: t.connect,
+        readTimeout: t.connect
+      });
+      const respHeaders: Record<string, string> = response.header as Record<string, string>;
+      const result: ProbeResult = HttpClient.probeResultFromHeaders(respHeaders, response.responseCode === 206);
+      if (response.responseCode === 206) {
+        result.acceptRanges = true;
+      }
+      return result;
+    } catch (e) {
+      logWarn(`Range 探测失败: ${maskUrlPassword(url).substring(0, 120)} | ${(e as Error).message}`);
+      return emptyProbe();
+    } finally {
+      request.destroy();
+    }
+  }
+
+  /** 从响应头解析探测结果 */
+  private static probeResultFromHeaders(headers: Record<string, string>, rangeOk: boolean): ProbeResult {
+    const result: ProbeResult = emptyProbe();
+    result.acceptRanges = rangeOk;
+    for (const key of Object.keys(headers)) {
+      const lower: string = key.toLowerCase();
+      const value: string = headers[key];
+      if (lower === 'content-length') {
+        const n: number = parseInt(value, 10);
+        if (!isNaN(n)) {
+          result.totalSize = n;
+        }
+      } else if (lower === 'content-range') {
+        // Content-Range: bytes 0-0/12345
+        const slash: number = value.lastIndexOf('/');
+        if (slash >= 0) {
+          const n: number = parseInt(value.substring(slash + 1), 10);
+          if (!isNaN(n)) {
+            result.totalSize = n;
+          }
+        }
+        result.acceptRanges = true;
+      } else if (lower === 'accept-ranges') {
+        result.acceptRanges = value.toLowerCase() !== 'none';
+      } else if (lower === 'content-type') {
+        result.contentType = value;
+      } else if (lower === 'content-disposition') {
+        result.contentDisposition = value;
+      } else if (lower === 'etag') {
+        result.etag = value;
+      } else if (lower === 'last-modified') {
+        result.lastModified = value;
+      }
+    }
+    return result;
+  }
+}
+
+/** 空探测结果 */
+function emptyProbe(): ProbeResult {
+  return {
+    totalSize: -1,
+    acceptRanges: false,
+    contentType: '',
+    contentDisposition: '',
+    etag: '',
+    lastModified: ''
+  };
+}
+
+/** 创建 http 请求对象（单独包一层，便于以后统一加代理等能力） */
+function createHttpSafe(): http.HttpRequest {
+  return http.createHttp();
+}

@@ -1,0 +1,136 @@
+/**
+ * 已捕获链接页（原创实现）
+ * 对应原 1DM 的“Captured links”：浏览器嗅探到的全部视频/媒体地址，
+ * 在这里查看、逐个下载或一键全部下载、删除、清空。
+ */
+import promptAction from '@ohos.promptAction';
+import { CapturedLinksStore, CapturedLink } from '../services/CapturedLinksStore';
+import { Grabber, GrabbedLink } from '../services/Grabber';
+import { Theme } from '../services/Theme';
+import { formatSize } from '../utils/UrlUtils';
+import { logWarn } from '../utils/Logger';
+import { Immersive } from '../services/Immersive';
+import common from '@ohos.app.ability.common';
+
+@Component
+export struct CapturedLinks {
+  @State links: CapturedLink[] = [];
+
+  aboutToAppear(): void {
+    this.links = CapturedLinksStore.getInstance().getAll();
+  }
+
+
+
+
+  build(): void {
+    Column() {
+      Row({ space: 8 }) {
+        Text('已捕获链接').fontSize(20).fontWeight(FontWeight.Bold)
+        Blank()
+        Button('全部下载').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).onClick(() => {
+          this.downloadAll();
+        }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
+        Button('清空').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).onClick(() => {
+          this.clearAll();
+        }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)}.padding({ left: 16, right: 16, top: 12, bottom: 12 })
+
+      if (this.links.length === 0) {
+        Text('还没有捕获到视频链接。去浏览器打开一个视频页面，播放后嗅探到的地址会出现在这里。')
+          .padding(24)
+          .layoutWeight(1)
+          .textAlign(TextAlign.Center)
+      } else {
+        List({ space: 8 }) {
+          ForEach(this.links, (link: CapturedLink) => {
+            ListItem() {
+              Column() {
+                Text(CapturedLinks.displayName(link.url))
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .fontSize(15)
+                Text(`${link.type === 'm3u8' ? 'HLS 视频' : '视频'} · ${CapturedLinks.timeText(link.capturedAt)}`)
+                  .fontSize(12)
+                  .fontColor(Color.Gray)
+                Text(`来源：${link.pageUrl}`)
+                  .fontSize(12)
+                  .fontColor(Color.Gray)
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                Row({ space: 8 }) {
+                  Button('下载').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).onClick(() => {
+                    this.downloadOne(link);
+                  }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
+        Button('删除').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).onClick(() => {
+                    this.removeOne(link.url);
+                  }).systemMaterial(Theme.material())
+                }.padding({ top: 4 })
+              }
+              .padding(12)
+              .backgroundColor(Theme.surface())
+              .borderRadius(8)
+              .alignItems(HorizontalAlign.Start)
+            }
+          })
+        }.layoutWeight(1).padding({ left: 16, right: 16 })
+      }
+    }.padding({ top: Immersive.statusBarHeightVp, bottom: Immersive.navBarHeightVp })
+  }
+
+  /** 下载一条（用抓取时记下的 Referer/请求头/清单正文，认浏览器身份） */
+  private downloadOne(link: CapturedLink): void {
+    const grabbed: GrabbedLink = new GrabbedLink(link.url, link.headersJson, link.playlistText);
+    Grabber.getInstance().addAllToQueue([grabbed], link.pageUrl, getContext(this) as common.UIAbilityContext).then((count: number) => {
+      promptAction.showToast({ message: count > 0 ? '已加入下载' : '加入下载失败' });
+    }).catch((e: Error) => {
+      logWarn(`下载失败: ${e.message}`);
+      promptAction.showToast({ message: `下载失败: ${e.message}` });
+    });
+  }
+
+  /** 全部下载 */
+  private downloadAll(): void {
+    const grabbed: GrabbedLink[] = this.links.map((l: CapturedLink) =>
+      new GrabbedLink(l.url, l.headersJson, l.playlistText));
+    if (grabbed.length === 0) {
+      return;
+    }
+    Grabber.getInstance().addAllToQueue(grabbed, '', getContext(this) as common.UIAbilityContext).then((count: number) => {
+      promptAction.showToast({ message: `已加入 ${count} 个下载任务` });
+    });
+  }
+
+  private removeOne(url: string): void {
+    CapturedLinksStore.getInstance().remove(url).then(() => {
+      this.links = CapturedLinksStore.getInstance().getAll();
+    });
+  }
+
+  private clearAll(): void {
+    CapturedLinksStore.getInstance().clear().then(() => {
+      this.links = [];
+      promptAction.showToast({ message: '已清空' });
+    });
+  }
+
+  /** 显示名：取 URL 最后一段文件名，去掉查询串 */
+  private static displayName(url: string): string {
+    try {
+      const clean: string = url.split('?')[0].split('#')[0];
+      const parts: string[] = clean.split('/').filter((p: string) => p.length > 0);
+      const last: string = parts.length > 0 ? parts[parts.length - 1] : url;
+      return decodeURIComponent(last);
+    } catch (e) {
+      return url;
+    }
+  }
+
+  /** 捕获时间文案 */
+  private static timeText(ts: number): string {
+    try {
+      return new Date(ts).toLocaleString();
+    } catch (e) {
+      return '';
+    }
+  }
+}

@@ -1,0 +1,402 @@
+/**
+ * 图片扩展名纠正（r321，原创实现）
+ *
+ * 背景：图片的扩展名是在解析/建任务时按地址猜的，经常猜错——抖音图片 CDN 对
+ * 下载栈（Aria2）按原图格式出字节（多半是 JPEG），文件名却可能被猜成 .webp /
+ * .png。内容与扩展名对不上时，鸿蒙文件管理器拒绝预览（用户实机报“打开显示
+ * 未知类型”），照片本身其实是好的。
+ *
+ * 做法（通用规则，不针对任何站点）：任务一完成，读文件头 12 字节按魔数认真实
+ * 格式；与当前扩展名不一致（.jpg/.jpeg 视为同一个）就把文件改名成正确扩展名，
+ * 再走 DownloadEngine.repointTaskFile 把引擎内存 + 落库的任务记录一起指到新名
+ * （打开/分享/详情/删除都按任务记录走，必须同步更新，只改盘上文件记录会对不上）。
+ *
+ * 挂载点：EntryAbility 在引擎 init 之后注册一个状态监听（进程级、与页面无关）。
+ * 引擎 onTaskCompleted 先 emitStatus 再跑自动转码/移动/相册登记链；本监听在
+ * emitStatus 里同步完成改名 + repoint（repoint 的内存字段更新在其首个 await
+ * 之前同步完成），所以后面的自动移动读到的已经是新路径/新名，不会移错。
+ * 幂等：repoint 与自动移动都会再 emitStatus，监听会再进一次，但此时扩展名已
+ * 与内容一致，直接 no-op，不会循环改名。
+ *
+ * 范围：只处理扩展名属于图片集合、且魔数认得出另一种已知图片格式的已完成任务。
+ * 视频/压缩包/未知魔数一律不动；目标文件名已存在就跳过（不覆盖别人的文件）。
+ *
+ * r330 追加：图片登记进系统相册。背景同视频的 r223——只写公共下载目录不会触发
+ * 媒体库登记，相册里看不见图（用户实机报“下载的图片在相册看不见”，且多为真
+ * WebP：服务器就出 WebP、扩展名没错，纠正帮不上忙，必须主动登记）。做法：纠正
+ * 收尾后，对最终文件（魔数确认是真图片）调 MediaHelper.registerImageInGallery
+ * 把内容拷进媒体库资产，口径与视频登记一致。登记是异步 best-effort：成功记
+ * “图片已登记进相册”；失败只记日志、文件与任务不动。按任务 id 做成功幂等
+ * （引擎自动移动会再 emitStatus，同一任务只登记成功一次；在途防并发重复）；
+ * 失败不置幂等，后续状态再来可重试（例如文件被引擎自动移动前读失败的那次）。
+ * r332 追加：真 WebP 转 JPEG（用户实机报“格式还是 webp”）。不走 FFmpeg
+ * （NAPI 面只有流复制入口、cpp 是红线），改用系统多媒体 @ohos.multimedia.image
+ * 纯 ArkTS 解码重编码：ImageSource 解码 → PixelMap → ImagePacker 以
+ * image/jpeg、质量 92 打包到临时文件，验非空才改名就位，再删原图、走同一套
+ * repoint 更新任务记录，最后登记 .jpg 进相册。转换在状态回调之后异步进行、
+ * 不阻塞收尾；任一步失败都保留原图按原格式登记，绝不丢文件。动图 WebP 只
+ * 取第一帧（createPixelMap 默认解第一帧）。详见 afterFix / convertWebpToJpeg。
+ */
+import fs from '@ohos.file.fs';
+import common from '@ohos.app.ability.common';
+import image from '@ohos.multimedia.image';
+import { DownloadEngine } from './DownloadEngine';
+import { MediaHelper } from './MediaHelper';
+import { DownloadTaskInfo, TaskStatus } from '../models/DownloadTask';
+import { logInfo, logWarn } from '../utils/Logger';
+
+/** 纠正后的最终文件（登记相册用）；null 表示这个任务不归图片流程管 */
+interface FinalImageFile {
+  path: string;
+  name: string;
+}
+
+export class ImageExtensionFixer {
+  private static registered: boolean = false;
+  /** register 时存下的 Ability 上下文（相册登记要用；引擎的上下文是私有的拿不到） */
+  private static abilityContext: common.UIAbilityContext | null = null;
+  /** 正在纠正的任务（防重入；纠正本身是同步的，这里只是双保险） */
+  private static fixing: Set<string> = new Set<string>();
+  /** 已成功登记进相册的任务 id（成功幂等：一任务一份相册拷贝） */
+  private static galleryDone: Set<string> = new Set<string>();
+  /** 正在登记中的任务 id（防并发重复登记） */
+  private static galleryInFlight: Set<string> = new Set<string>();
+  /** r332：正在转 JPEG 的「任务 id|路径」（防同一文件并发重复转） */
+  private static convertInFlight: Set<string> = new Set<string>();
+  /** r332：转 JPEG 失败过的「任务 id|路径」（不再重试，后续状态直接登记原图） */
+  private static convertFailed: Set<string> = new Set<string>();
+  /** 会被检查的图片扩展名集合（小写，不含点） */
+  private static readonly IMAGE_EXTS: Array<string> = ['jpg', 'jpeg', 'png', 'webp', 'gif', 'avif', 'bmp'];
+
+  /** 在 EntryAbility 里引擎 init 之后调用一次：挂进程级状态监听 */
+  static register(context?: common.UIAbilityContext): void {
+    if (context) {
+      ImageExtensionFixer.abilityContext = context;
+    }
+    if (ImageExtensionFixer.registered) {
+      return;
+    }
+    ImageExtensionFixer.registered = true;
+    DownloadEngine.getInstance().addStatusListener((task: DownloadTaskInfo): void => {
+      if (task.status === TaskStatus.COMPLETED) {
+        const finalFile: FinalImageFile | null = ImageExtensionFixer.fix(task);
+        if (finalFile !== null) {
+          ImageExtensionFixer.afterFix(task.id, finalFile);
+        }
+      }
+    });
+  }
+
+  /**
+   * r332：纠正收尾后的分流——最终文件是真 WebP 时先转 JPEG 再登记 .jpg，
+   * 其余格式与 r330 一致直接登记。转换异步进行、不阻塞状态回调；转成后
+   * repoint 会再发一次状态，那次 fix 看到 .jpg 直接走登记，登记本身有任务级
+   * 幂等，两条路撞上也不会重复登记。转换按「任务 id + 路径」防并发与防重试：
+   * 同一路径转失败过就不再转，后续状态回调直接登记原图（引擎自动移动换了
+   * 路径，会以新路径重新尝试）。转换进行中又来状态回调时直接跳过——在途的
+   * 那次收尾时会登记。
+   */
+  private static afterFix(taskId: string, finalFile: FinalImageFile): void {
+    if (ImageExtensionFixer.sniffImageExt(finalFile.path) !== 'webp') {
+      ImageExtensionFixer.registerInGallery(taskId, finalFile);
+      return;
+    }
+    const key: string = `${taskId}|${finalFile.path}`;
+    if (ImageExtensionFixer.convertInFlight.has(key)) {
+      return;
+    }
+    if (ImageExtensionFixer.convertFailed.has(key)) {
+      ImageExtensionFixer.registerInGallery(taskId, finalFile);
+      return;
+    }
+    ImageExtensionFixer.convertInFlight.add(key);
+    ImageExtensionFixer.convertWebpToJpeg(taskId, finalFile)
+      .then((jpg: FinalImageFile | null): void => {
+        if (jpg !== null) {
+          ImageExtensionFixer.registerInGallery(taskId, jpg);
+        } else {
+          ImageExtensionFixer.convertFailed.add(key);
+          ImageExtensionFixer.registerInGallery(taskId, finalFile);
+        }
+      })
+      .catch((e: Error): void => {
+        // convertWebpToJpeg 内部已全兜底，这里只是防漏网
+        ImageExtensionFixer.convertFailed.add(key);
+        logWarn(`图片转JPEG异常，保留原图: ${finalFile.name}，${e.message}`);
+        ImageExtensionFixer.registerInGallery(taskId, finalFile);
+      })
+      .finally((): void => {
+        ImageExtensionFixer.convertInFlight.delete(key);
+      });
+  }
+
+  /**
+   * r332：把真 WebP 转成 JPEG（纯 ArkTS：ImageSource 解码 → PixelMap →
+   * ImagePacker 以 image/jpeg、质量 92 打包）。先写临时文件、验非空才改名
+   * 就位，然后删原图、走 r321 同一套 repoint 更新任务记录，成功返回 .jpg 的
+   * 最终文件；目标 .jpg 已存在时照纠正流程的碰撞口径放弃转换（不覆盖别人的
+   * 文件）。任一步失败：清掉临时文件、记一行失败日志、返回 null（调用方保留
+   * 原图登记）。资源（PixelMap / ImageSource / ImagePacker / 文件句柄）在
+   * finally 里逐个释放。动图 WebP 只取第一帧。
+   */
+  private static async convertWebpToJpeg(taskId: string, finalFile: FinalImageFile): Promise<FinalImageFile | null> {
+    const srcPath: string = finalFile.path;
+    const srcName: string = finalFile.name;
+    const nameDot: number = srcName.lastIndexOf('.');
+    const pathDot: number = srcPath.lastIndexOf('.');
+    if (nameDot <= 0 || pathDot <= 0) {
+      return null;
+    }
+    const jpgName: string = `${srcName.substring(0, nameDot)}.jpg`;
+    const jpgPath: string = `${srcPath.substring(0, pathDot)}.jpg`;
+    let jpgExists: boolean = false;
+    try {
+      jpgExists = fs.accessSync(jpgPath);
+    } catch (e) {
+      jpgExists = false;
+    }
+    if (jpgExists) {
+      logInfo(`图片转JPEG跳过（目标已存在）: ${jpgName}`);
+      return null;
+    }
+    const tmpPath: string = `${jpgPath}.tmpconv`;
+    let srcFile: fs.File | null = null;
+    let dstFile: fs.File | null = null;
+    let source: image.ImageSource | null = null;
+    let pixelMap: image.PixelMap | null = null;
+    let packer: image.ImagePacker | null = null;
+    try {
+      srcFile = fs.openSync(srcPath, fs.OpenMode.READ_ONLY);
+      source = image.createImageSource(srcFile.fd);
+      pixelMap = await source.createPixelMap({ desiredPixelFormat: image.PixelMapFormat.RGBA_8888 });
+      packer = image.createImagePacker();
+      dstFile = fs.openSync(tmpPath, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+      await packer.packToFile(pixelMap, dstFile.fd, { format: 'image/jpeg', quality: 92 });
+      fs.closeSync(dstFile);
+      dstFile = null;
+      const size: number = fs.statSync(tmpPath).size;
+      if (size <= 0) {
+        throw new Error('转换输出为空文件');
+      }
+      fs.renameSync(tmpPath, jpgPath);
+      try {
+        fs.unlinkSync(srcPath);
+      } catch (e) {
+        // 原图删不掉不算转换失败：任务已改指 .jpg，原图至多在磁盘上多留一份
+        logWarn(`图片转JPEG后删除原图失败: ${srcName}，${(e as Error).message}`);
+      }
+      logInfo(`图片已转JPEG: ${jpgName}（${size} 字节）`);
+      DownloadEngine.getInstance().repointTaskFile(taskId, jpgPath).catch((e: Error) => {
+        logWarn(`图片转JPEG后更新任务记录失败: ${e.message}`);
+      });
+      const converted: FinalImageFile = { path: jpgPath, name: jpgName };
+      return converted;
+    } catch (e) {
+      const msg: string = (e as Error).message;
+      logWarn(`图片转JPEG失败，保留原图: ${srcName} ${msg.length > 80 ? msg.substring(0, 80) : msg}`);
+      try {
+        if (fs.accessSync(tmpPath)) {
+          fs.unlinkSync(tmpPath);
+        }
+      } catch (err) {
+        // 临时文件不在就算了
+      }
+      return null;
+    } finally {
+      if (pixelMap !== null) {
+        try {
+          await pixelMap.release();
+        } catch (e) {
+          // 忽略
+        }
+      }
+      if (packer !== null) {
+        try {
+          await packer.release();
+        } catch (e) {
+          // 忽略
+        }
+      }
+      if (source !== null) {
+        try {
+          source.release();
+        } catch (e) {
+          // 忽略
+        }
+      }
+      if (dstFile !== null) {
+        try {
+          fs.closeSync(dstFile);
+        } catch (e) {
+          // 忽略
+        }
+      }
+      if (srcFile !== null) {
+        try {
+          fs.closeSync(srcFile);
+        } catch (e) {
+          // 忽略
+        }
+      }
+    }
+  }
+
+  /**
+   * r330：把纠正后的最终图片登记进相册（异步 best-effort，不阻塞状态回调）。
+   * 成功才置幂等；失败留待下一次状态回调重试，在途时直接跳过防重复。
+   */
+  private static registerInGallery(taskId: string, finalFile: FinalImageFile): void {
+    const context: common.UIAbilityContext | null = ImageExtensionFixer.abilityContext;
+    if (context === null) {
+      return;
+    }
+    if (ImageExtensionFixer.galleryDone.has(taskId) ||
+      ImageExtensionFixer.galleryInFlight.has(taskId)) {
+      return;
+    }
+    ImageExtensionFixer.galleryInFlight.add(taskId);
+    MediaHelper.registerImageInGallery(context, finalFile.path, finalFile.name)
+      .then((ok: boolean): void => {
+        if (ok) {
+          ImageExtensionFixer.galleryDone.add(taskId);
+        }
+      })
+      .catch((e: Error): void => {
+        logWarn(`图片登记进相册失败: ${finalFile.name}，${e.message}`);
+      })
+      .finally((): void => {
+        ImageExtensionFixer.galleryInFlight.delete(taskId);
+      });
+  }
+
+  /** 读文件头 12 字节按魔数认真实扩展名；认不出返回 '' */
+  private static sniffImageExt(filePath: string): string {
+    let file: fs.File | null = null;
+    try {
+      file = fs.openSync(filePath, fs.OpenMode.READ_ONLY);
+      const buf: ArrayBuffer = new ArrayBuffer(12);
+      const read: number = fs.readSync(file.fd, buf, { offset: 0, length: 12 });
+      const b: Uint8Array = new Uint8Array(buf);
+      // JPEG: FF D8 FF
+      if (read >= 3 && b[0] === 0xFF && b[1] === 0xD8 && b[2] === 0xFF) {
+        return 'jpg';
+      }
+      // PNG: 89 50 4E 47 0D 0A 1A 0A
+      if (read >= 8 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4E && b[3] === 0x47 &&
+        b[4] === 0x0D && b[5] === 0x0A && b[6] === 0x1A && b[7] === 0x0A) {
+        return 'png';
+      }
+      // WebP: "RIFF" .... "WEBP"
+      if (read >= 12 && b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46 &&
+        b[8] === 0x57 && b[9] === 0x45 && b[10] === 0x42 && b[11] === 0x50) {
+        return 'webp';
+      }
+      // GIF: "GIF8"
+      if (read >= 4 && b[0] === 0x47 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x38) {
+        return 'gif';
+      }
+      // AVIF: bytes 4..8 = "ftyp"，品牌 bytes 8..12 = "avif" / "avis"
+      if (read >= 12 && b[4] === 0x66 && b[5] === 0x74 && b[6] === 0x79 && b[7] === 0x70 &&
+        b[8] === 0x61 && b[9] === 0x76 && b[10] === 0x69 && (b[11] === 0x66 || b[11] === 0x73)) {
+        return 'avif';
+      }
+      return '';
+    } catch (e) {
+      // 读不到文件头：静默 no-op（调用方还有一层兜底日志口径，这里不刷屏）
+      return '';
+    } finally {
+      if (file !== null) {
+        try {
+          fs.closeSync(file);
+        } catch (e) {
+          // 忽略
+        }
+      }
+    }
+  }
+
+  /**
+   * 对一个已完成任务做扩展名纠正（同步完成改名，任务记录经 repoint 同步更新内存后再异步落库）。
+   * 返回纠正后的最终文件（供 r330 登记相册）；不归图片流程管（非图片扩展名 /
+   * 文件不存在 / 魔数认不出是已知图片格式）时返回 null——与改名前口径一致，
+   * 这些情况改名与登记都不做。
+   */
+  private static fix(task: DownloadTaskInfo): FinalImageFile | null {
+    if (ImageExtensionFixer.fixing.has(task.id)) {
+      return null;
+    }
+    const oldPath: string = task.filePath;
+    const oldName: string = task.fileName;
+    if (!oldPath || !oldName) {
+      return null;
+    }
+    const dot: number = oldName.lastIndexOf('.');
+    if (dot <= 0) {
+      return null;
+    }
+    const curExt: string = oldName.substring(dot + 1).toLowerCase();
+    if (!ImageExtensionFixer.IMAGE_EXTS.includes(curExt)) {
+      return null;
+    }
+    ImageExtensionFixer.fixing.add(task.id);
+    try {
+      let exists: boolean = false;
+      try {
+        exists = fs.accessSync(oldPath);
+      } catch (e) {
+        exists = false;
+      }
+      if (!exists) {
+        return null;
+      }
+      const trueExt: string = ImageExtensionFixer.sniffImageExt(oldPath);
+      if (trueExt.length === 0) {
+        return null;
+      }
+      const asIs: FinalImageFile = { path: oldPath, name: oldName };
+      // .jpg 与 .jpeg 视为同一格式
+      const normalizedCur: string = curExt === 'jpeg' ? 'jpg' : curExt;
+      if (trueExt === normalizedCur) {
+        return asIs;
+      }
+      const pathDot: number = oldPath.lastIndexOf('.');
+      if (pathDot <= 0) {
+        return asIs;
+      }
+      const newPath: string = `${oldPath.substring(0, pathDot)}.${trueExt}`;
+      const newName: string = `${oldName.substring(0, dot)}.${trueExt}`;
+      let targetExists: boolean = false;
+      try {
+        targetExists = fs.accessSync(newPath);
+      } catch (e) {
+        targetExists = false;
+      }
+      if (targetExists) {
+        logInfo(`ImageRename 跳过（目标已存在）: ${oldName} -> ${newName}`);
+        return asIs;
+      }
+      fs.renameSync(oldPath, newPath);
+      logInfo(`ImageRename ${oldName} -> ${newName}`);
+      // repoint 同步更新引擎内存里的 filePath/fileName（其首个 await 之前完成），
+      // 随后异步落库并再发一次状态；那次监听重入时扩展名已对上，no-op。
+      DownloadEngine.getInstance().repointTaskFile(task.id, newPath).catch((e: Error) => {
+        logWarn(`ImageRename 后更新任务记录失败: ${e.message}`);
+      });
+      const renamed: FinalImageFile = { path: newPath, name: newName };
+      return renamed;
+    } catch (e) {
+      logWarn(`ImageRename 失败: ${oldName}，${(e as Error).message}`);
+      // 改名失败文件多半还在原地，原路径仍可登记（登记前还会再查存在性）
+      let stillThere: boolean = false;
+      try {
+        stillThere = fs.accessSync(oldPath);
+      } catch (err) {
+        stillThere = false;
+      }
+      const fallback: FinalImageFile = { path: oldPath, name: oldName };
+      return stillThere ? fallback : null;
+    } finally {
+      ImageExtensionFixer.fixing.delete(task.id);
+    }
+  }
+}

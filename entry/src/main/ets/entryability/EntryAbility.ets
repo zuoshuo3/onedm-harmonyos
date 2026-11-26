@@ -1,0 +1,297 @@
+/**
+ * 应用入口 Ability（原创实现）
+ * 启动时初始化设置、下载引擎、广告拦截、密码库、已捕获链接库、书签、历史、
+ * 按站点设置、拦截规则源、定时器，然后加载首页（下载列表）。
+ * 智能下载：其他应用分享/发来的链接（ACTION_SEND 或深链）会走 onNewWant，
+ * 按设置决定是否直接新建下载。
+ * 退出时按设置清除 Cookie/历史/网页存储。
+ */
+import UIAbility from '@ohos.app.ability.UIAbility';
+import { BusinessError } from '@ohos.base';
+import Want from '@ohos.app.ability.Want';
+import window from '@ohos.window';
+import webview from '@ohos.web.webview';
+import pasteboard from '@ohos.pasteboard';
+import promptAction from '@ohos.promptAction';
+import { DownloadEngine } from '../services/DownloadEngine';
+import { Theme } from '../services/Theme';
+import { ImageExtensionFixer } from '../services/ImageExtensionFixer';
+import { CdpFetcher } from '../services/CdpFetcher';
+import { SettingsStore } from '../services/SettingsStore';
+import { AdBlocker } from '../services/AdBlocker';
+import { PasswordStore } from '../services/PasswordStore';
+import { CapturedLinksStore } from '../services/CapturedLinksStore';
+import { BookmarkStore } from '../services/BookmarkStore';
+import { HistoryStore } from '../services/HistoryStore';
+import { SiteSettingsStore } from '../services/SiteSettingsStore';
+import { FilterSourceStore } from '../services/FilterSourceStore';
+import { UrlAppMappingStore } from '../services/UrlAppMappingStore';
+import { ShortcutStore } from '../services/ShortcutStore';
+import { NotificationOptOutStore } from '../services/NotificationOptOutStore';
+import { Scheduler } from '../services/Scheduler';
+import { Immersive } from '../services/Immersive';
+import { LightSensor } from '../services/LightSensor';
+import { PublicDownloadDir } from '../services/PublicDownloadDir';
+import { DownloadNotifier } from '../services/DownloadNotifier';
+import { logError, logInfo, logWarn, initLogger } from '../utils/Logger';
+import { CrashRecorder } from '../utils/CrashRecorder';
+import { MountTrace } from '../utils/MountTrace';
+import { MediaConverter } from '../services/MediaConverter';
+
+export default class EntryAbility extends UIAbility {
+  /** 待打开的主题链接（idmtheme 深链收到后由首页 onPageShow 消费） */
+  static pendingThemeUrl: string = '';
+
+  onCreate(): void {
+    // r249：日志落盘最先初始化（定下落盘路径，把上次运行的日志读回内存），
+    // 再注册崩溃监听——崩了重开，运行日志页里才能看到崩之前的行。
+    initLogger(this.context);
+    // 崩溃记录：越早注册越好（第一个页面崩也能被记到），并把上次运行留下的崩溃记录
+    // 倒进内存日志，打开“运行日志”页就能直接看到。
+    CrashRecorder.init(this.context);
+    CrashRecorder.loadIntoMemory();
+    // r143 临时诊断：把上次挂载留下的里程碑倒进内存日志（闪退前走到了哪一步）
+    MountTrace.init(this.context);
+    MountTrace.loadIntoMemory();
+    // r157：FFmpeg native 追踪（定位“点转码闪退”）：把上次重封装留下的里程碑倒进内存日志
+    MediaConverter.setTracePath(`${this.context.filesDir}/ffmpeg-trace.txt`);
+    MediaConverter.loadTraceIntoMemory();
+    logInfo('EntryAbility onCreate');
+  }
+
+  async onWindowStageCreate(windowStage: window.WindowStage): Promise<void> {
+    try {
+      // 首帧之前只做“首页渲染必须用到”的初始化：设置 + 下载引擎 + 公共下载目录缓存。
+      // 其余 store（广告拦截/密码/书签/历史/站点设置/过滤规则/映射/快捷方式/通知退订/定时任务）
+      // 挪到 loadContent 之后异步做 —— 启动页（startWindow）停留时间直接取决于这之前要等多久，
+      // 少 await 10 个 preferences 读盘，冷启动能明显快一截。
+      await SettingsStore.getInstance().init(this.context);
+      // r370：把应用上下文交给 Theme 并按已持久化的 themeMode 设一次应用级
+      // 颜色模式——HDS 原生组件（HdsTabs 悬浮底栏材质）与 sys.color 资源只认
+      // 窗口颜色模式，此前从未传播、切深色后底栏仍浅色（见 Theme.applyColorMode
+      // 注）。须在设置读盘之后、loadContent 之前，首帧即跟色；运行期切换由
+      // Theme.notifyThemeChanged 漏斗续传。
+      Theme.setAppContext(this.context.getApplicationContext());
+      // r153：应用级默认 UA 设成移动版。华为官方文档（metaViewport）：视口 meta 是否解析，
+      // 取决于 UA 里有没有 Mobile 字段；之前只在 Web 挂载后才 setCustomUserAgent，
+      // 视口判定那一刻走的还是 ArkWeb 默认 UA（不含 Mobile），meta 被禁用、视口卡在 1024，
+      // 所以 r151 的 metaViewport(true) 和 r152 关总览模式都没起效。
+      // setAppCustomUserAgent 是静态方法（API 20 起），在任何 Web 创建之前设一次，
+      // 之后所有 Web 创建时默认 UA 就是移动版，视口 meta 从一开始就生效；
+      // 具体页面的 setCustomUserAgent 优先级更高，照常按站点/桌面模式覆盖。
+      try {
+        const appUa: string = SettingsStore.getInstance().getEffectiveUserAgent(false);
+        if (appUa.length > 0) {
+          webview.WebviewController.setAppCustomUserAgent(appUa);
+          logInfo('应用级默认 UA 已设为移动版');
+        }
+      } catch (e) {
+        logWarn(`设置应用级默认 UA 失败: ${(e as Error).message}`);
+      }
+      // r239：CDP 调试接口——和 setAppCustomUserAgent 一样是静态方法，在任何 Web 创建
+      // 之前设一次，之后所有 Web 都可被 DevTools 调试；失败只记日志（CdpFetcher 内部
+      // 已 try/catch），不影响启动。HLS 的 CDP 兜底靠它读浏览器子资源响应体。
+      CdpFetcher.enableDebugging();
+      await DownloadEngine.getInstance().init(this.context);
+      // r321：图片扩展名纠正——任务完成时按文件头魔数改名（内容与扩展名对不上
+      // 系统文件管理器拒绝预览）；进程级状态监听，只注册一次。
+      ImageExtensionFixer.register(this.context);
+      // 公共下载目录：读缓存并激活已持久化的选择器授权（best-effort，不阻塞启动）
+      PublicDownloadDir.init(this.context);
+      // 记下主窗口，悬浮按钮点一下可以把它拉回前台
+      const mainWindow: window.Window = await windowStage.getMainWindow();
+      // 顶部沉浸：开全屏布局（内容延伸到状态栏下面），再按设置应用沉浸式
+      // （applyCurrent 会按沉浸开关再设一次：开关关时退回普通布局，设置仍有效）
+      await mainWindow.setWindowLayoutFullScreen(true);
+      // 状态栏/导航栏背景设成全透明：不透明的实色会盖住伸到状态栏下面的网页（Google 标志顶部被截断就是它）
+      await mainWindow.setWindowSystemBarProperties({
+        statusBarColor: '#00000000',
+        navigationBarColor: '#00000000'
+      });
+      // 沉浸式状态栏（内容延伸到状态栏，状态栏透明）
+      await Immersive.applyCurrent(this.context);
+      // 监听避让区变化（横竖屏/折叠/分屏切换时重算状态栏高度，写 AppStorage）
+      Immersive.startAvoidAreaListener(this.context);
+      // 光感按设置恢复
+      if (SettingsStore.getInstance().followLightSensor) {
+        LightSensor.start(this.context);
+      }
+      logInfo('EntryAbility 初始化完成');
+    } catch (e) {
+      logError(`初始化失败: ${(e as Error).message}`);
+    }
+    windowStage.loadContent('pages/MainTabs', (err: BusinessError) => {
+      if (err) {
+        // 系统有时给一个**没有 message、只有 code** 的错误对象：首页其实已经正常显示了，
+        // 这条不是“加载失败”，按 W 记录并带上 code，别再当成致命错误吓自己。
+        const code: number = err.code;
+        const msg: string = err.message ?? '';
+        if (msg.length === 0) {
+          logWarn(`首页加载回调带回一个空消息的错误（code=${code}），首页已正常显示，继续`);
+        } else {
+          logError(`加载首页失败（code=${code}）: ${msg}`);
+        }
+      }
+      // 通知授权：放在首页加载之后申请，避免启动阶段被系统弹窗打断
+      DownloadNotifier.getInstance().ensureEnabled(this.context).then((ok: boolean) => {
+        logInfo(`通知授权状态: ${ok ? '已开启' : '未开启'}`);
+      }).catch((e: Error) => {
+        logError(`申请通知授权失败: ${e.message}`);
+      });
+      // 首帧之后再把其余 store 初始化起来（不阻塞启动；各 store 都是单例、重复 init 会自己返回）
+      this.initDeferred();
+    });
+  }
+
+  /** 首帧之后才需要的初始化：全部异步串行跑，失败只记日志，不影响已经显示出来的首页 */
+  private async initDeferred(): Promise<void> {
+    try {
+      await AdBlocker.getInstance().init(this.context);
+      await PasswordStore.getInstance().init(this.context);
+      await CapturedLinksStore.getInstance().init(this.context);
+      await BookmarkStore.getInstance().init(this.context);
+      await HistoryStore.getInstance().init(this.context);
+      await SiteSettingsStore.getInstance().init(this.context);
+      await FilterSourceStore.getInstance().init(this.context);
+      await UrlAppMappingStore.getInstance().init(this.context);
+      await ShortcutStore.getInstance().init(this.context);
+      await NotificationOptOutStore.getInstance().init(this.context);
+      await Scheduler.getInstance().init(this.context);
+      Scheduler.getInstance().startPolling();
+      logInfo('后台初始化完成');
+    } catch (e) {
+      logError(`后台初始化失败: ${(e as Error).message}`);
+    }
+  }
+
+  /**
+   * 收到新的 Want（其他应用分享链接、深链、或从后台拉回前台时调用）。
+   * 智能下载开启时，分享来的下载链接直接新建下载；否则只记日志。
+   */
+  onNewWant(want: Want): void {
+    const uri: string = want.uri ?? '';
+    // r192 M-69：magnet 深链——BT 已按用户要求排除，做不了磁力下载；只注册 scheme 接住链接，
+    // 告诉用户不支持、并把磁力链接复制到剪贴板（可粘贴到别的 BT 客户端），不要静默吞掉。
+    if (uri.startsWith('magnet:')) {
+      logInfo(`收到磁力链接: ${uri.substring(0, 80)}`);
+      try {
+        const data: pasteboard.PasteData = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, uri);
+        pasteboard.getSystemPasteboard().setData(data);
+        promptAction.showToast({ message: '磁力链接需要 BT 下载，当前版本不支持；链接已复制到剪贴板' });
+      } catch (e) {
+        promptAction.showToast({ message: '磁力链接需要 BT 下载，当前版本不支持' });
+      }
+      return;
+    }
+    // idmtheme 主题链接：记下来，由首页跳去主题预览页
+    if (uri.startsWith('idmtheme://')) {
+      const id: string = uri.replace(/^idmtheme:\/\//, '').replace(/^theme\//, '').split('/')[0];
+      if (id.length > 0) {
+        EntryAbility.pendingThemeUrl = `https://www.apps2sd.info/theme/id/${id}`;
+        logInfo(`收到主题链接: ${EntryAbility.pendingThemeUrl}`);
+      }
+      return;
+    }
+    const url: string = EntryAbility.extractUrlFromWant(want);
+    if (url.length === 0) {
+      return;
+    }
+    logInfo(`收到外部链接: ${url}`);
+    const settings: SettingsStore = SettingsStore.getInstance();
+    if (!settings.smartDownload) {
+      logInfo('智能下载未开启，忽略外部链接');
+      return;
+    }
+    DownloadEngine.getInstance().addTask(url).then((task) => {
+      return DownloadEngine.getInstance().startTask(task.id);
+    }).then(() => {
+      logInfo(`智能下载已开始: ${url}`);
+    }).catch((e: Error) => {
+      logError(`智能下载失败: ${e.message}`);
+    });
+  }
+
+  /** 从 Want 里取链接：深链 uri 或分享文本里的 http(s) 地址 */
+  private static extractUrlFromWant(want: Want): string {
+    const uri: string = want.uri ?? '';
+    if (uri.startsWith('http://') || uri.startsWith('https://')) {
+      return uri;
+    }
+    // 1dmdownload:// 或 idmdownload:// 深链：地址放在 uri 后面
+    if (uri.startsWith('1dmdownload://') || uri.startsWith('idmdownload://')) {
+      const rest: string = uri.substring(uri.indexOf('://') + 3);
+      if (rest.startsWith('http://') || rest.startsWith('https://')) {
+        return rest;
+      }
+      return `https://${rest}`;
+    }
+    // 分享来的文本（ACTION_SEND）：从 parameters 里找文本
+    try {
+      const params = want.parameters as Record<string, string> | undefined;
+      if (params) {
+        const text: string = (params['ohos.extra.param.key.text'] as string) ??
+          (params['text'] as string) ?? '';
+        const m: RegExpExecArray | null = /(https?:\/\/[^\s"']+)/.exec(text);
+        if (m) {
+          return m[1];
+        }
+      }
+    } catch (e) {
+      // 忽略
+    }
+    return '';
+  }
+
+  onForeground(): void {
+    // 回到前台时重新应用沉浸式（主题可能在后台被光感改过）
+    Immersive.applyCurrent(this.context);
+    // r231：回到前台时自动续传“因应用切后台、WebView 不可用而暂停”的任务
+    DownloadEngine.getInstance().resumeWebViewPausedTasks();
+  }
+
+  onBackground(): void {
+    // 退到后台时再确认一次常驻任务（有下载在跑就保住进程）
+    DownloadEngine.getInstance().refreshBackgroundState();
+    logInfo('EntryAbility onBackground');
+  }
+
+  onDestroy(): void {
+    Immersive.stopAvoidAreaListener(this.context);
+    Scheduler.getInstance().stopPolling();
+    // 退出时按设置清除数据
+    const settings: SettingsStore = SettingsStore.getInstance();
+    if (settings.clearCookiesOnExit) {
+      try {
+        webview.WebCookieManager.clearAllCookies();
+        logInfo('退出时已清除 Cookie');
+      } catch (e) {
+        // 忽略
+      }
+    }
+    if (settings.clearHistoryOnExit) {
+      HistoryStore.getInstance().clear().catch(() => {
+        // 忽略
+      });
+      logInfo('退出时已清除历史');
+    }
+    if (settings.clearWebStorageOnExit) {
+      // r182 M-26：退出时清网页存储——WebStorage.deleteAllData() 清 Web SQL + HTML5 存储
+      try {
+        webview.WebStorage.deleteAllData();
+        logInfo('退出时已清除网页存储');
+      } catch (e) {
+        logInfo('退出时清除网页存储失败');
+      }
+    }
+    if (settings.clearCacheOnExit) {
+      // r182 M-26：退出时清缓存——WebviewController.removeAllCache(true) 清全部缓存（ROM + RAM）
+      try {
+        webview.WebviewController.removeAllCache(true);
+        logInfo('退出时已清除缓存');
+      } catch (e) {
+        logInfo('退出时清除缓存失败');
+      }
+    }
+    logInfo('EntryAbility onDestroy');
+  }
+}
