@@ -311,7 +311,7 @@ export struct Settings {
         // r290：子菜单返回按钮已按用户要求删除（连同 r262 为它配的右侧 40 宽平衡占位），
         // 退出子菜单走系统返回手势（onBackPress 已接管，见上方注释）。
         Row({ space: 8 }) {
-          Text(this.subMenu === '' ? '设置' : (this.subMenu === 'download' ? '下载' : (this.subMenu === 'browser' ? '浏览器' : (this.subMenu === 'engine' ? '搜索引擎' : '外观'))))
+          Text(this.subMenu === '' ? '设置' : (this.subMenu === 'download' ? '下载' : (this.subMenu === 'browser' ? '浏览器' : (this.subMenu === 'engine' ? '搜索引擎' : (this.subMenu === 'language' ? '应用语言' : '外观')))))
             .fontSize(20).fontWeight(FontWeight.Bold).fontColor(Theme.text()).layoutWeight(1).textAlign(TextAlign.Center)
         }.padding({ left: 16, right: 16, top: Math.max(this.topInsetVp, 36) + 12, bottom: 12 })
 
@@ -334,8 +334,11 @@ export struct Settings {
           // 界面效果
           this.groupTitle('界面效果')
           Column() {
-            // 应用语言没有对应的设置字段（跟随系统是现状）：只展示，不做假选择器
-            this.groupInfoRow('应用语言', '跟随系统')
+            // r409：应用语言与其他 nav 行一样带真 chevron，进 'language' 子页
+            // （应用无内置语言包，子页如实只有「跟随系统」一项且为当前选中）
+            this.groupNavRow('应用语言', '跟随系统', () => {
+              this.subMenu = 'language';
+            })
             this.groupNavRow('外观模式', this.themeModeLabel(), () => {
               this.subMenu = 'appearance';
             })
@@ -907,6 +910,19 @@ export struct Settings {
             this.engineRow(engine)
           })
         }.padding(12).backgroundColor(Theme.surface()).borderRadius(8).alignItems(HorizontalAlign.Start)
+        } else if (this.subMenu === 'language') {
+        // r409：应用语言子页。应用没有内置语言包，语言只有「跟随系统」一项
+        // 且为当前选中——照 engine 页骨架如实呈现（蓝字 + 蓝对勾、无点击），
+        // 不造假选项、不加说明文字。
+        Text('应用语言').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text())
+          .width('100%').textAlign(TextAlign.Center).padding({ top: 20, bottom: 8 })
+        Column() {
+          Row({ space: 8 }) {
+            Text('跟随系统').layoutWeight(1).fontColor('#007AFF')
+            SymbolGlyph($r('sys.symbol.checkmark')).fontSize(18).fontColor(['#007AFF'])
+          }.padding({ top: 6, bottom: 6 })
+          Divider().strokeWidth(0.5).color('rgba(128,128,128,0.18)')
+        }.padding(12).backgroundColor(Theme.surface()).borderRadius(8).alignItems(HorizontalAlign.Start)
         } else if (this.subMenu === 'appearance') {
         Text('主题').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text())
           .width('100%').textAlign(TextAlign.Center).padding({ top: 20, bottom: 8 })
@@ -1030,19 +1046,6 @@ export struct Settings {
         this.searchEngineName = engine.name;
         this.autoSave();
       })
-      Divider().strokeWidth(0.5).color('rgba(128,128,128,0.18)')
-    }
-  }
-
-  /** r254：分组内纯展示的一行（无 ›、无点击——没有对应功能的项只展示现状，不做假按钮）
-   * （r376：同 groupNavRow，弃 HdsListItemCard 改与 toggleRow 同几何的普通 Row 对齐标签） */
-  @Builder
-  private groupInfoRow(label: string, value: string) {
-    Column() {
-      Row() {
-        Text(label).layoutWeight(1).fontColor(Theme.text())
-        Text(value).fontColor(Theme.muted())
-      }.padding({ top: 6, bottom: 6 })
       Divider().strokeWidth(0.5).color('rgba(128,128,128,0.18)')
     }
   }

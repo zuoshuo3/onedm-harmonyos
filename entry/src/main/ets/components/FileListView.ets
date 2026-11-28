@@ -12,19 +12,22 @@ import common from '@ohos.app.ability.common';
 import { systemShare } from '@kit.ShareKit';
 import { filePreview } from '@kit.PreviewKit';
 import { fileManagerService } from '@kit.FileManagerServiceKit';
-import { HdsActionBar, ActionBarButton, ActionBarStyle } from '@kit.UIDesignKit';
+import { SegmentButton, SegmentButtonOptions, uiMaterial, ComponentContent } from '@kit.ArkUI';
+import { BusinessError } from '@kit.BasicServicesKit';
 import { NavStore } from '../services/NavStore';
+import { buildMsBarContent, MsBarParams, MultiSelectBarContent } from '../components/MultiSelectBarDialog';
 import { PlayerQueue, PlayerQueueItem } from '../services/PlayerQueue';
 import { ImageQueue, ImageQueueItem } from '../services/ImageQueue';
-import { LengthMetrics, ColorMetrics } from '@ohos.arkui.node';
 import uniformTypeDescriptor from '@ohos.data.uniformTypeDescriptor';
 import { Theme } from '../services/Theme';
+import { TabScrollers } from '../services/TabScrollers';
 import { GlassDialog } from '../components/GlassDialog';
 import { FileLister, ListedFile, FileKind, FileKindCounts } from '../utils/FileLister';
 import { DownloadEngine } from '../services/DownloadEngine';
 import { MediaHelper } from '../services/MediaHelper';
 import { SettingsStore } from '../services/SettingsStore';
 import { formatSize, maskUrlPassword } from '../utils/UrlUtils';
+import { logInfo, logWarn } from '../utils/Logger';
 
 export interface FileListViewOptions {
   /** 底部操作条离底部的距离（vp）：文件页要避开底部页签栏，详细信息页不用 */
@@ -63,7 +66,8 @@ interface MenuOffset {
 
 @Component
 export struct FileListView {
-  @Link multiSelect: boolean;
+  /** r406：多选态变化驱动操作条弹窗开/关（见 onMsMultiSelectChanged） */
+  @Watch('onMsMultiSelectChanged') @Link multiSelect: boolean;
   @Link selectedPaths: string[];
   /** r254：父页面（文件页/详细信息页）发来的全选信号：selectAllSignal 自增触发 */
   @Prop @Watch('onSelectAllSignal') selectAllSignal: number = 0;
@@ -75,12 +79,44 @@ export struct FileListView {
   /** r304：筛选芯片计数不再存 @State 快照（r264 的快照在真机上仍会停在 0 与列表脱节），
    * 改为 build() 内由 this.files 现算（FileLister.countByKind），与列表单一数据源、同帧一致 */
   @State filter: string = 'all';
+  /** r406：筛选改 SegmentButton capsule（代自绘 chip）：计数文案原地改字
+   * （syncFilterSegmentTexts，与 MainTabs 计数改字同法）；材质传首页分段
+   * 同令牌 ULTRA_THIN（内容区渲染属真机待验，不预断）；选中配色按用户
+   * 定版黑底白字（#000000 / #FFFFFF），未选保持组件默认 */
+  @State filterSegmentOptions: SegmentButtonOptions = SegmentButtonOptions.capsule({
+    buttons: [{ text: '全部(0)' }, { text: '视频(0)' }, { text: '照片(0)' }, { text: '音频(0)' }],
+    fontSize: 14,
+    selectedFontSize: 14,
+    selectedBackgroundColor: '#000000',
+    selectedFontColor: '#FFFFFF',
+    buttonPadding: { top: 8, bottom: 8, left: 8, right: 8 },
+    backgroundSystemMaterial: Theme.immersive(uiMaterial.ImmersiveStyle.ULTRA_THIN)
+  });
+  @State filterSegmentIndexes: number[] = [0];
+  /** r406：多选操作条弹窗（驱动与桥见 onMsMultiSelectChanged 一带） */
+  private msBarContent: ComponentContent<MsBarParams> | null = null;
+  private msBarShown: boolean = false;
+  /** r406：弹窗三钮的动作信号（内容组件先写 'filesMsBarActionName' 再自增本键） */
+  @StorageProp('filesMsBarActionSignal') @Watch('onFilesMsBarActionSignal') filesMsBarActionSignal: number = 0;
+  private lastMsBarActionSignal: number = 0;
   @State keyword: string = '';
+  /** r417：搜索框「点按激活」制——进页时恒为 false（树里只有不可聚焦的
+   * 占位行），用户点占位行才置 true 挂真 TextInput 并显式 requestFocus。
+   * 沿革：r410 的 List defaultFocus 没拦住；r416 的 120ms 定时门也没拦
+   * 住（用户确切路径：从首页点进文件页就弹——焦点是在真框挂载之后才被
+   * 系统派发的，定时躲不过），故改确定性方案：不点不挂、离页即撤防
+   * （aboutToDisappear 置 false），进页时树里永远先是占位。 */
+  @State searchReady: boolean = false;
   @State loading: boolean = true;
   /** r277：长按菜单位置补偿用（Immersive 写进 AppStorage 的顶部安全区高度，与 HomeTab/Settings 同款读法） */
   @StorageProp('topInsetVp') topInsetVp: number = 48;
   bottomOffset: number = 100;
   tapMode: string = 'detailsPage';
+  /** r422：宿主标题栏总高占位（vp）——仅文件页签传（Home 目标页标题栏关
+   * 组件安全区后内容从 y=0 铺起，见 MainTabs r422 注）：>0 时在根列顶部
+   * 留同高空白，把搜索行顶到栏下；详细信息页（自有标题栏 + 组件安全区
+   * 如旧）不传、恒 0、布局不变 */
+  barTopInset: number = 0;
   /** r254：初始筛选（详细信息页带入文件页当时的筛选，如 'video'） */
   @Prop initialFilter: string = 'all';
   private engine: DownloadEngine = DownloadEngine.getInstance();
@@ -100,7 +136,159 @@ export struct FileListView {
 
   aboutToAppear(): void {
     this.filter = this.initialFilter;
+    // r406：分段选中下标与初始筛选对齐（点按时 $$ 绑定先行本地对齐、
+    // onFilterSegmentClicked 再落 filter，两向不打架、无反馈环）
+    this.filterSegmentIndexes = [FileListView.filterIndexOf(this.initialFilter)];
+    // r417：每次到访恒撤防——树里先只有占位行，真框靠点按激活（见
+    // searchReady 字段注）；r416 的 120ms 定时置 true 已删（没拦住）
+    this.searchReady = false;
     this.refresh();
+  }
+
+  aboutToDisappear(): void {
+    // r417：离页即撤防——下次进页时树里永远先是占位行（见 searchReady 字段注）
+    this.searchReady = false;
+    // r406：弹窗是窗口级浮层，本组件销毁（如详细信息页退栈）时必须收掉，
+    // 否则会悬在下层页面上方
+    this.closeMsBarDialog();
+  }
+
+  /** r406：筛选键 ↔ 分段下标 */
+  private static filterIndexOf(key: string): number {
+    if (key === 'video') {
+      return 1;
+    }
+    if (key === 'photo') {
+      return 2;
+    }
+    if (key === 'audio') {
+      return 3;
+    }
+    return 0;
+  }
+
+  private static filterKeyAt(index: number): string {
+    if (index === 1) {
+      return 'video';
+    }
+    if (index === 2) {
+      return 'photo';
+    }
+    if (index === 3) {
+      return 'audio';
+    }
+    return 'all';
+  }
+
+  /** r406：分段计数文案原地改字（SegmentButtonOptions 为 @Observed，
+   * 与 MainTabs onHomeBarCountsChanged 同法；文案未变不写） */
+  private syncFilterSegmentTexts(): void {
+    const counts: FileKindCounts = this.kindCounts();
+    const texts: string[] = [`全部(${counts.all})`, `视频(${counts.video})`, `照片(${counts.photo})`, `音频(${counts.audio})`];
+    for (let i = 0; i < texts.length && i < this.filterSegmentOptions.buttons.length; i++) {
+      if (this.filterSegmentOptions.buttons[i].text !== texts[i]) {
+        this.filterSegmentOptions.buttons[i].text = texts[i];
+      }
+    }
+  }
+
+  /** r406：点按分段 → 落 filter（筛选行为与原 chip 逐字一致：只改 this.filter；
+   * 可见集变化后把弹窗计数桥的总量刷新一遍） */
+  private onFilterSegmentClicked(index: number): void {
+    this.filter = FileListView.filterKeyAt(index);
+    this.publishMsBarCounts();
+  }
+
+  /** r406：弹窗计数桥（弹窗内容组件以 @StorageProp 读；值未变不写，
+   * 与 HomeTab publishBarNumber 同款守卫） */
+  private publishMsBarCounts(): void {
+    const sel: number = this.selectedPaths.length;
+    if (AppStorage.get<number>('filesBarSelectedCount') !== sel) {
+      AppStorage.setOrCreate<number>('filesBarSelectedCount', sel);
+    }
+    const vis: number = this.visibleFiles().length;
+    if (AppStorage.get<number>('filesBarVisibleCount') !== vis) {
+      AppStorage.setOrCreate<number>('filesBarVisibleCount', vis);
+    }
+  }
+
+  /** r406：多选态变化 → 操作条弹窗开/关（进多选先刷新计数再开，
+   * 保证弹窗首帧数字就是本实例的）
+   * r410：计数桥照常发布（迷你栏内容读同一套键）；弹窗打开断开——操作条
+   * 改住 HdsTabs 迷你栏（MainTabs 的 miniBar 驱动），openMsBarDialog 保留
+   * 原样作回退，关闭调用保持（没开过时关也无害）
+   * r417：操作条定版改页内直挂（build 根 Stack 底部），本方法只剩计数
+   * 发布与休眠弹窗的关闭保持，打开仍断开 */
+  private onMsMultiSelectChanged(): void {
+    if (this.multiSelect) {
+      this.publishMsBarCounts();
+      return;
+    }
+    this.closeMsBarDialog();
+  }
+
+  private openMsBarDialog(): void {
+    if (this.msBarShown) {
+      return;
+    }
+    if (this.msBarContent === null) {
+      this.msBarContent = new ComponentContent<MsBarParams>(this.getUIContext(),
+        wrapBuilder(buildMsBarContent), { page: 'files' });
+    }
+    this.msBarShown = true;
+    this.getUIContext().getPromptAction().openCustomDialog(this.msBarContent, {
+      alignment: DialogAlignment.Bottom,
+      offset: { dx: 0, dy: -this.bottomOffset },
+      isModal: false,
+      autoCancel: false,
+      maskColor: Color.Transparent,
+      // r409：材质回选项级，但用打开处现造的独立新实例（最小参数：不要
+      // interactive / lightEffect / applyShadow，不走 Theme.immersive 缓存）
+      // ——r406 用的 Theme.immersive(THIN) 是与标题栏按钮共用的缓存单例，
+      // 疑已被别的表面占用而在弹窗上成空操作。内容本身透明带描边（见
+      // MultiSelectBarDialog），盒面材质全靠这一项
+      systemMaterial: new uiMaterial.ImmersiveMaterial({ style: uiMaterial.ImmersiveStyle.THIN }),
+      // 交互关闭请求一律转调本页既有退出语义（关多选 + 清选中集，与父页面
+      // 退出信号的落点一致），由多选态 Watch 统一关弹窗，不让弹窗自己关掉
+      // 造成脱节；已不在多选态时才放行弹窗自行关闭
+      onWillDismiss: (action) => {
+        if (this.multiSelect) {
+          this.multiSelect = false;
+          this.clearSelection();
+        } else {
+          action.dismiss();
+        }
+      }
+    }).catch((e: BusinessError) => {
+      this.msBarShown = false;
+      logWarn(`文件多选操作条弹窗打开失败: ${JSON.stringify(e)}`);
+    });
+  }
+
+  private closeMsBarDialog(): void {
+    if (!this.msBarShown || this.msBarContent === null) {
+      return;
+    }
+    this.msBarShown = false;
+    this.getUIContext().getPromptAction().closeCustomDialog(this.msBarContent).catch((e: BusinessError) => {
+      logWarn(`文件多选操作条弹窗关闭失败: ${JSON.stringify(e)}`);
+    });
+  }
+
+  /** r406：弹窗三钮动作回执（动作体与原 HdsActionBar 三钮 onClick 逐字一致） */
+  private onFilesMsBarActionSignal(): void {
+    if (this.filesMsBarActionSignal === this.lastMsBarActionSignal) {
+      return;
+    }
+    this.lastMsBarActionSignal = this.filesMsBarActionSignal;
+    const action: string = AppStorage.get<string>('filesMsBarActionName') ?? '';
+    if (action === 'share') {
+      this.shareSelected();
+    } else if (action === 'save') {
+      this.saveAsSelected();
+    } else if (action === 'delete') {
+      this.openDeleteSelectedConfirm();
+    }
   }
 
   /** 列出文件（可见时刷新：切页签回来、从详细信息页返回都会重新列） */
@@ -130,6 +318,9 @@ export struct FileListView {
     }
     this.selectedPaths = this.selectedPaths.filter((p: string) => alive.has(p));
     this.allSelected = this.isAllSelected();
+    // r406：文件集变了 → 分段计数文案与弹窗计数桥同步刷新
+    this.syncFilterSegmentTexts();
+    this.publishMsBarCounts();
   }
 
   private visibleFiles(): ListedFile[] {
@@ -147,16 +338,19 @@ export struct FileListView {
       this.selectedPaths = [...this.selectedPaths, path];
     }
     this.allSelected = this.isAllSelected();
+    this.publishMsBarCounts();
   }
 
   private selectAll(): void {
     this.selectedPaths = this.visibleFiles().map((f: ListedFile) => f.path);
     this.allSelected = this.isAllSelected();
+    this.publishMsBarCounts();
   }
 
   private clearSelection(): void {
     this.selectedPaths = [];
     this.allSelected = false;
+    this.publishMsBarCounts();
   }
 
   private isAllSelected(): boolean {
@@ -733,20 +927,8 @@ export struct FileListView {
 
   // ---------------- 渲染 ----------------
 
-  @Builder
-  private chip(label: string, key: string) {
-    // r323：计数不在 build 里算好作参数传入——真机截图（r320）证明参数式 @Builder 的
-    // 基本类型参数不随重渲染更新（列表与操作条计数都已是 1，芯片还停在 0；与 r287 记的
-    // @Param 数组替换不传导同类）。改照 actionBarCount 的直读法：标签表达式里调
-    // chipCount()，其内部读 this.files（经 kindCounts），使 files 成为本 builder 的
-    // 追踪依赖，files 变化即重算（@Builder 函数体不能写语句，故走方法调用表达式）。
-    Button(`${label}(${this.chipCount(key)})`).height(36).padding({ left: 16, right: 16 }).borderRadius(18).fontSize(14)
-      .backgroundColor((this.filter === key) ? '#007AFF' : (Theme.isDark() ? '#262629' : '#E9E9EB'))
-      .fontColor((this.filter === key) ? Color.White : Theme.text())
-      .onClick(() => {
-        this.filter = key;
-      })
-  }
+  /** r406：chip() 自绘筛选片删除——筛选改 SegmentButton（见 build 的
+   * 分段行与 filterSegmentOptions 字段注），计数改走选项原地改字。 */
 
   /** r282：为列表里非图片文件的类型预取系统图标（FileManagerServiceKit.getFileIcon，按 UTD 缓存一份） */
   private loadFileIcons(list: ListedFile[]): void {
@@ -853,110 +1035,11 @@ export struct FileListView {
     }
   }
 
-  /** r304：计数主按钮内容与首页 HomeTab.actionBarCount 逐字同构（蓝勾 checkmark_circle_fill
-   * 20px + “已选/可见”文本，两态同式），替代 r285 的 ✓/○ 文本字形——用户对比录屏指两页效果不一样
-   * r306：图标跟随选中态与首页同改——未选 muted 空心圆、选中 ≥1 蓝勾（经 r287 分支重建换图） */
-  @Builder
-  private actionBarCount() {
-    Row({ space: 6 }) {
-      if (this.selectedPaths.length > 0) {
-        SymbolGlyph($r('sys.symbol.checkmark_circle_fill')).fontSize(20).fontColor(['#007AFF'])
-      } else {
-        SymbolGlyph($r('sys.symbol.circle')).fontSize(20).fontColor([Theme.muted()])
-      }
-      Text(`${this.selectedPaths.length}/${this.visibleFiles().length}`)
-        .fontSize(14).fontColor(Theme.text())
-      // r372：同 HomeTab——计数行宽钉死 64 = primaryButtonBuilderWidth 声明值
-      // （组件按自然宽布局、按声明宽算背板；“0/2”自然宽实测约 44，不钉宽则右侧
-      // 空出约 20、两端不对齐）。详见 HomeTab.actionBarCount 的 r372 注。
-    }.alignItems(VerticalAlign.Center).width(64)
-  }
-
-  /** r287：操作条本体（三钮 enabled 由参数带入）。actionBarStyle 的 backgroundBlurStyle
-   * 用组件自带选项对齐全应用的 Thin 模糊；描边 + 玻璃底由 build 里的外壳 Row 承担
-   * （组件声明里没有 border / 背板底色选项）。
-   * r289：同 HomeTab，组件会把外壳横向撑满、纵向虚高，故显式定尺寸：.width(296) 按
-   * HomeTab 真机实测的组件几何推导（左内距 9 + 计数文本宽约 42（“✓ 0/2”，另留约 15
-   * 给位数增长）+ innerSpace 约 30 + 圆钮 48×3 + 钮间距 24×2 + 右内距 9 ≈ 282，再放
-   * 约 14 余量取 296）；actionBarStyle.height 56 + margin 0 去纵向虚高（同 HomeTab）。
-   * r342：同 HomeTab，用户否掉 r335 整宽方案，改回按内容定宽、整条居中（方案 B）。
-   * 本页 endButtons 恒为 3 个（分享/另存为/删除；只切 enabled、钮数不变，定宽
-   * 不会裁钮），宽按 r289 实测几何：左内距 9 + 计数约 57（文本约 42 + 位数增长
-   * 约 15）+ innerSpace 约 30 + 圆钮 48×3 + 钮间距 24×2 + 右内距 9 ≈ 282，
-   * 再放约 14 余量取 296（与 r289–r334 同配置取值一致）。
-   * 壳宽 = 组件宽 + 描边 1×2 = 298（见 build 处 r342 注）。其余参数不动。
-   * r357：同 HomeTab——用户红圈 r356 真机图（本页与首页同病）：计数在胶囊
-   * 左缘被切一半、删除钮右侧大段空玻璃悬出。根因是 primaryButtonBuilderWidth
-   * 传 110 而计数实宽只有约 48～64，组件按 110 算出的背板宽出约 46vp、居中
-   * 溢出组件框，壳 clip 后左右失衡。修法与首页逐项同值：实宽 64、
-   * startSpace / endSpace 对称钉 12、innerSpace 钉 24，背板 = 12 + 64 + 24 +
-   * 48×3 + 24×2 + 12 = 304，组件 .width 同步 304、壳 306×58（见 build 处
-   * r357 注）。按钮/回调/enabled 分支不动。 */
-  @Builder
-  private actionBarWithSelection(hasSelection: boolean) {
-    HdsActionBar({
-      isExpand: true,
-      $isExpand: (_v: boolean) => {
-      },
-      actionBarStyle: new ActionBarStyle({
-        backgroundBlurStyle: BlurStyle.Thin,
-        height: LengthMetrics.vp(56),
-        margin: LengthMetrics.vp(0),
-        startSpace: LengthMetrics.vp(12),
-        endSpace: LengthMetrics.vp(12),
-        innerSpace: LengthMetrics.vp(24)
-      }),
-      primaryButtonBuilder: () => {
-        this.actionBarCount();
-      },
-      // r304：96 → 110 与首页同值（计数区改同构后内容为图标 20 + 间距 6 + 文本，与首页实测同宽；
-      // 组件总宽 .width(296) 不变，r289 推导的约 14 余量吸收差值，且该宽在展开态并不按满宽布局）
-      // r357：110 → 64 改传计数实宽（见上方 r357 注），上方 r304 注的取值自此作废
-      primaryButtonBuilderWidth: LengthMetrics.vp(64),
-      endButtons: [
-        new ActionBarButton({
-          baseIcon: $r('sys.symbol.share'),
-          enabled: hasSelection,
-          accessibilityText: '分享',
-          hoverTips: '分享',
-          onClick: () => {
-            this.shareSelected();
-          }
-        }),
-        new ActionBarButton({
-          baseIcon: $r('sys.symbol.square_and_arrow_down'),
-          enabled: hasSelection,
-          accessibilityText: '另存为',
-          hoverTips: '另存为',
-          onClick: () => {
-            this.saveAsSelected();
-          }
-        }),
-        new ActionBarButton({
-          baseIcon: $r('sys.symbol.trash'),
-          iconFillColor: ColorMetrics.rgba(255, 0, 0, 1),
-          enabled: hasSelection,
-          accessibilityText: '删除',
-          hoverTips: '删除',
-          onClick: () => {
-            this.openDeleteSelectedConfirm();
-          }
-        })
-      ]
-    }).width(304)
-  }
-
-  /** r287：按“有无选中”分支渲染操作条（同 HomeTab）：r285 时 endButtons 在 build 里
-   * 现算现传，@ComponentV2 对 @Param 对象数组的替换不保证传导到组件内部按钮状态；
-   * 分支翻转时整条 bar 销毁重建，三钮 enabled 在创建时即为正确值。 */
-  @Builder
-  private multiSelectActionBar() {
-    if (this.selectedPaths.length > 0) {
-      this.actionBarWithSelection(true);
-    } else {
-      this.actionBarWithSelection(false);
-    }
-  }
+  /** r406：操作条三构建器（actionBarCount / actionBarWithSelection /
+   * multiSelectActionBar）删除——操作条改由 promptAction 自定义弹窗承载
+   * （内容组件 MultiSelectBarDialog；r407 起材质挂内容胶囊本体，弹窗
+   * 选项不带 systemMaterial），本组件只负责按多选态开/关弹窗、发布
+   * 计数与消费三钮动作信号。 */
 
   /** r348：左滑单钮（用户对照奇妙下载文件页截图更正 r346 的矩形色块：改为
    * 圆形纯图标钮——白色 Symbol 居中、无文字标签）
@@ -1005,33 +1088,47 @@ export struct FileListView {
     return FileLister.countByKind(this.files);
   }
 
-  /** r323：单个芯片的计数（chip() builder 内表达式调用，见 chip 处注释） */
-  private chipCount(key: string): number {
-    const counts: FileKindCounts = this.kindCounts();
-    if (key === 'all') {
-      return counts.all;
-    }
-    if (key === 'video') {
-      return counts.video;
-    }
-    if (key === 'photo') {
-      return counts.photo;
-    }
-    return counts.audio;
-  }
-
   build() {
     Stack({ alignContent: Alignment.Bottom }) {
       Column() {
+        // r422：文件页签的栏高占位（barTopInset，见字段注）；详细信息页为
+        // 0、不渲染，本页其余布局与旧版逐项一致
+        if (this.barTopInset > 0) {
+          Column().width('100%').height(this.barTopInset)
+        }
         // 搜索框（文件名过滤，带清除 ✕）
         Row({ space: 8 }) {
-          TextInput({ placeholder: '搜索文件名', text: this.keyword }).height(40).borderRadius(20)
-            .padding({ left: 16, right: 12 }).layoutWeight(1)
+          if (this.searchReady) {
+            TextInput({ placeholder: '搜索文件名', text: this.keyword }).height(40).borderRadius(20)
+              .id('filesSearchInput')
+              .padding({ left: 16, right: 12 }).layoutWeight(1)
+              .backgroundColor(Theme.isDark() ? '#262629' : '#F2F3F5')
+              .placeholderColor('#8E8E93').fontColor(Theme.text())
+              .onChange((value: string) => {
+                this.keyword = value;
+                // r406：可见集随关键词变，弹窗计数桥的总量同步刷新
+                this.publishMsBarCounts();
+              })
+          } else {
+            // r417：占位行——与真框同几何、同底色，不可聚焦；点按即激活：
+            // 挂真框后约 50ms 显式把焦点给它（focusControl.requestFocus
+            // 按组件 id 派发、下一帧生效，50ms 是等真框挂载落位），用户
+            // 点按意图明确、此时键盘升起是对的。有关键词时照样显示关键
+            // 词与右侧 ✕（✕ 在本 if 之外，不受影响）
+            Row() {
+              Text(this.keyword.length > 0 ? this.keyword : '搜索文件名').fontSize(16)
+                .fontColor(this.keyword.length > 0 ? Theme.text() : '#8E8E93')
+            }.height(40).borderRadius(20).padding({ left: 16, right: 12 }).layoutWeight(1)
+            .alignItems(VerticalAlign.Center)
             .backgroundColor(Theme.isDark() ? '#262629' : '#F2F3F5')
-            .placeholderColor('#8E8E93').fontColor(Theme.text())
-            .onChange((value: string) => {
-              this.keyword = value;
+            .onClick(() => {
+              this.searchReady = true;
+              setTimeout(() => {
+                focusControl.requestFocus('filesSearchInput');
+              }, 50);
+              logInfo('文件页搜索框已点按激活');
             })
+          }
           if (this.keyword.length > 0) {
             Button('✕').border({ width: 1, color: Theme.controlBorder() }).width(36).height(36).borderRadius(18).fontSize(14)
               .systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
@@ -1041,12 +1138,17 @@ export struct FileListView {
           }
         }.padding({ left: 16, right: 16, top: 8, bottom: 8 }).width('100%')
 
-        // 筛选芯片（带数量）
-        Row({ space: 8 }) {
-          this.chip('全部', 'all')
-          this.chip('视频', 'video')
-          this.chip('照片', 'photo')
-          this.chip('音频', 'audio')
+        // r406：筛选改 SegmentButton capsule（代自绘 chip，计数走选项原地
+        // 改字，选中黑底白字——见 filterSegmentOptions 字段注；材质在内容区
+        // 的渲染属真机待验）。行 padding 与原 chip 行逐字一致。
+        Row() {
+          SegmentButton({
+            options: this.filterSegmentOptions,
+            selectedIndexes: $filterSegmentIndexes,
+            onItemClicked: (index: number) => {
+              this.onFilterSegmentClicked(index);
+            }
+          })
         }.padding({ left: 16, right: 16, bottom: 8 }).width('100%')
 
         // 文件列表
@@ -1056,7 +1158,7 @@ export struct FileListView {
           Text(this.files.length === 0 ? '还没有文件，去下载点东西吧' : '没有匹配的文件')
             .textAlign(TextAlign.Center).layoutWeight(1).padding(24).fontColor(Theme.text())
         } else {
-          List({ space: 8 }) {
+          List({ space: 8, scroller: TabScrollers.files }) {
             // r304：key 必须带上选中态与搜索命中态——ForEach 按 key 缓存条目视图，key 只用 path 时
             // selectedPaths / keyword 变化不会重跑条目构建，全选后卡片的选择圈停在空心（真机录屏证实，
             // 计数条靠 r287 的分支重建才对得上）；key 随状态变，条目即按新状态重建
@@ -1109,50 +1211,39 @@ export struct FileListView {
               // 同款写法），多选时传 {} 不启用
               .swipeAction(this.multiSelect ? {} : { end: { builder: () => { this.fileSwipeEndActions(file); } } })
             }, (file: ListedFile) => file.path + '|' + (this.isSelected(file.path) ? '1' : '0') + '|' + (this.isMatched(file) ? '1' : '0'))
-          }.layoutWeight(1).padding({ left: 16, right: 16 })
+          }.layoutWeight(1).padding({ left: 16, right: 16, bottom: this.multiSelect ? 58 + this.bottomOffset + 8 : 0 })
+          // r404：多选时列表底部留白 = 壳高 58 + 距底 bottomOffset + 间隙 8——
+          // 本页操作条是 Stack 悬浮覆盖（非在流布局），不留白则最后一行滚不到
+          // 壳上方；非多选留白 0、原行为不变
           // r347：同 HomeTab，文件列表也开弹性越界（Spring + alwaysEnabled，
           // 内容不足一屏时也能跟手滑出、松手弹回，照奇妙下载录屏手感）
           .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
+          // r410：默认焦点钉在列表上——r405 删掉文件页自有标题行后，搜索
+          // TextInput 成了本页第一个可聚焦组件，切到文件页时焦点转移落到
+          // 它头上、输入法自动升起（录屏实证）；列表拿默认焦点后不再自动
+          // 弹，搜索框点按聚焦行为不变
+          .defaultFocus(true)
         }
       }.width('100%').height('100%')
 
-      // r285：底部悬浮操作条改用 HDS 原生 HdsActionBar（A3，替代手拼玻璃条）：
-      // 组件按钮只有图标没有文字槽位——选中数走 primaryButtonBuilder 自定义主按钮区
-      // （宽度须显式传，否则背板宽度不对），分享 / 另存为 / 删除走 endButtons 图标圆钮，
-      // 原文字标签保留在 accessibilityText / hoverTips；回调与三钮置灰条件（未选中全置灰）
-      // 与手拼版完全一致，删除仍走 openDeleteSelectedConfirm 确认流程。
-      // isExpand 恒 true 且 $isExpand 吞掉收起请求，保证操作钮在多选期间常驻可见。
-      // r287：组件自带背板在真机上几乎不可见（无描边、无玻璃感）——声明里没有
-      // border / 背板底色选项，故外包一层贴合内容的玻璃胶囊壳（同 HomeTab）：
-      // controlBorder 1vp 描边 + Theme.glass() 底 + Thin 背景模糊 + 大圆角成药丸形；
-      // 组件自身模糊已在 actionBarStyle 里对齐 Thin，两层同强度不双影。
-      // Stack 的 Bottom 对齐（底居中）与距底 bottomOffset（文件页 104）不变。
-      // r289：胶囊尺寸由 actionBarWithSelection 里给组件的显式宽/高决定（见彼处
-      // 注释），本壳 Row 贴合组件，右侧不再留空玻璃。
-      // r323：同 HomeTab——真机截图实测壳本身 296 宽居中没问题（35..333vp），溢出的是
-      // 组件内部背板（画得比组件框宽且右偏，白药丸探出壳外并越过屏幕右缘）。壳改显式
-      // 定尺寸（组件 296×56 + 描边 1×2 = 298×58）+ clip(true) 裁掉背板超出部分；
-      // 四个钮在真机上都落在框内（垃圾桶盘右缘距壳右缘约 30vp），裁剪不伤可点内容。
-      // r342：同首页，用户否掉 r335 整宽对齐，改方案 B 按内容定宽、整条居中：
-      // 壳改显式定尺寸（组件 296×56 + 描边 1×2 = 298×58，即 r323 的定尺寸 +
-      // clip 写法）、外层 Row 去掉左右 24 padding 改 justifyContent 居中；
-      // 距底 bottomOffset（104）与描边/材质不变。组件同步改定宽 296
-      // （见 actionBarWithSelection 的 r342 注）。
-      // r357：壳宽随背板修正 298 → 306（组件 304 + 描边 1×2），高 58、clip、
-      // 描边、材质、距底 bottomOffset 与居中方式不变（根因与推导见
-      // actionBarWithSelection 的 r357 注）。首页同改。
+      // r406：页内操作条（r285–r404 的 HdsActionBar + 玻璃壳）整段删除——
+      // 操作条改由 promptAction 自定义弹窗承载（见 onMsMultiSelectChanged
+      // 与 MultiSelectBarDialog），列表底部留白（List padding 的多选式）
+      // 维持 r404 口径不变。
+      // r417：操作条定版回页内直挂（推翻弹窗 / 迷你栏，用户最终拍板）——
+      // 根 Stack 底部（alignContent Bottom）居中一条自绘磨砂玻璃胶囊
+      // （MultiSelectBarContent，计数/动作桥与旧宿主同一套键）；距底
+      // bottomOffset：文件页由 FilesTab 传页签栏同式 max(bottomInsetVp,
+      // 28) + 8，进多选时页签栏由 MainTabs 隐藏动画整条收起、胶囊正落
+      // 原页签栏位（r404 形态）；详细信息页宿主传的值同理（与旧弹窗的
+      // 偏移语义一致）。外层 Row 整宽 + 内部居中，Stack 横向默认居中
+      // 与之不冲突；列表底部留白（多选式 58 + bottomOffset + 8）已按
+      // 此壳位预留，最后一行不被遮。
       if (this.multiSelect) {
         Row() {
-          Row() {
-            this.multiSelectActionBar()
-          }
-          .width(306).height(58).clip(true)
-          .border({ width: 1, color: Theme.controlBorder() })
-          .backgroundColor(Theme.glass())
-          .backgroundBlurStyle(BlurStyle.Thin)
-          .systemMaterial(Theme.material())
-          .borderRadius(100)
-        }.width('100%').justifyContent(FlexAlign.Center).margin({ bottom: this.bottomOffset })
+          MultiSelectBarContent({ page: 'files' })
+        }.width('100%').justifyContent(FlexAlign.Center)
+        .padding({ bottom: this.bottomOffset })
       }
     }.width('100%').layoutWeight(1)
     .onVisibleAreaChange([0.5], (visible: boolean) => {

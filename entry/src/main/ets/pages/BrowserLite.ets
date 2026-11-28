@@ -2838,9 +2838,14 @@ export struct BrowserLite {
               // 忽略
             }
           })
-          .onPageBegin(() => {
+          .onPageBegin((event: OnPageBeginEvent) => {
             // r254：新导航开始，网页加载进度复位到 0（进度条从头走）
             this.pageProgress = 0;
+            // r400pre：自动重试期间用户转去别的页面了，别让内核一直停在临时 DoH 上；
+            // 重试自己的那次导航（地址相同）不恢复
+            if (this.dnsAutoRetryActive && event.url !== this.dnsAutoRetryUrl) {
+              this.restoreDnsAfterAutoRetry();
+            }
           })
           .onProgressChange((event: OnProgressChangeEvent) => {
             // r254：WebView 真实加载进度驱动进度条；到 100 自动隐藏
@@ -2851,6 +2856,10 @@ export struct BrowserLite {
             // r254：页面加载完，进度条走满后隐藏（补 onProgressChange 万一没报 100 的情况）
             this.pageProgress = 100;
             this.syncCurrentUrl();
+            // r400pre：自动重试的页面打开成功了，悄悄把内核 DNS 恢复成用户设置（不弹提示）
+            if (this.dnsAutoRetryActive && this.currentUrl === this.dnsAutoRetryUrl) {
+              this.restoreDnsAfterAutoRetry();
+            }
             // r179 M-14：查找条开着时，页面加载完按当前关键词重查一遍（跳转后高亮不丢、计数不陈旧）
             if (this.showFindBar && this.findQuery.trim().length > 0) {
               this.runFind(this.findQuery);
@@ -2949,6 +2958,33 @@ export struct BrowserLite {
               logWarn(`主文档加载失败(${code}): ${info} ${failUrl}`);
               // r254：主文档加载失败，加载已结束，进度条隐藏，不滞留
               this.pageProgress = 0;
+              // r400pre：DNS 拦截类失败（-102 连接被拒绝 / -105 域名解析失败）且用户的安全 DNS
+              // 本来关着时，临时在内核层打开 DoH 自动重试一次——只改内核状态、不写用户设置；
+              // 重试成功（onPageEnd）、重试又失败（再次进到这里）、用户转去别页（onPageBegin）
+              // 三条路都会把内核 DNS 恢复成用户原来的设置。设置本来开着时 DoH 已在用，不重试。
+              if ((code === -102 || code === -105) && !SettingsStore.getInstance().secureDns) {
+                if (!this.dnsAutoRetryActive) {
+                  this.dnsAutoRetryActive = true;
+                  this.dnsAutoRetryUrl = failUrl;
+                  try {
+                    webview.WebviewController.setHttpDns(webview.SecureDnsMode.AUTO, DOH_SERVER);
+                    this.secureDnsApplied = true;
+                    this.appliedSecureDns = DOH_SERVER;
+                  } catch (eDns) {
+                    logWarn(`安全 DNS 自动重试开启失败: ${(eDns as Error).message}`);
+                  }
+                  logInfo(`安全 DNS 自动重试: ${failUrl}（错误 ${code}）`);
+                  this.toastPageError('域名被拦，已用安全 DNS 自动重试…');
+                  try {
+                    this.loadUrlApp(failUrl);
+                  } catch (eLoad) {
+                    // 忽略：重载没发出去也会有后续错误回调兜底
+                  }
+                  return;
+                }
+                // 正在重试中又失败了：先恢复内核 DNS，再走下面原有的失败提示（真实原因）
+                this.restoreDnsAfterAutoRetry();
+              }
               if (info.length > 0) {
                 // -102 连接被拒绝 / -105 域名解析失败：多半是域名被网络、运营商或系统风险库拦了，
                 // 不是 App 拦的（App 拦会打印“拦截跨站导航/拦截跳转器页”）。给出能操作的下一步。
@@ -4793,6 +4829,10 @@ export struct BrowserLite {
   /** 上次下发的安全 DNS 配置（'OFF' = 已经关掉） */
   private appliedSecureDns: string = '';
   private secureDnsApplied: boolean = false;
+  /** r400pre：安全 DNS 自动重试进行中（内核 DoH 只是临时开的，用户的设置没动过） */
+  private dnsAutoRetryActive: boolean = false;
+  /** r400pre：自动重试的目标地址（失败的那条主文档地址） */
+  private dnsAutoRetryUrl: string = '';
 
   /**
    * 安全 DNS（DoH）：把 Web 内核的域名解析改走 HTTPS，绕开本地 DNS 被污染/被拦。
@@ -4823,6 +4863,22 @@ export struct BrowserLite {
     } catch (e) {
       logWarn(`设置安全 DNS 失败: ${(e as Error).message}`);
     }
+  }
+
+  /**
+   * r400pre：自动重试收尾——把内核 DNS 恢复成用户自己的设置。
+   * 重试只在用户设置关着时触发，所以恢复就是把 OFF 重新下发一次；
+   * 先清掉去重标记，否则 applySecureDns 会因 key 未变直接跳过，内核还停在临时 DoH 上。
+   */
+  private restoreDnsAfterAutoRetry(): void {
+    if (!this.dnsAutoRetryActive) {
+      return;
+    }
+    this.dnsAutoRetryActive = false;
+    this.dnsAutoRetryUrl = '';
+    this.secureDnsApplied = false;
+    this.applySecureDns();
+    logInfo('安全 DNS 自动重试结束，已恢复原设置');
   }
 
   /** 按目标地址切 UA（装载/导航/回退时都走这里，保证 UA 与站点匹配） */

@@ -17,7 +17,8 @@ import { MediaConverter } from '../services/MediaConverter';
 import { Theme } from '../services/Theme';
 import { DownloadTaskInfo, ProgressEvent, TaskStatus } from '../models/DownloadTask';
 import { formatSize, maskUrlPassword } from '../utils/UrlUtils';
-import { logWarn } from '../utils/Logger';
+import { logInfo, logWarn } from '../utils/Logger';
+import { RegrabHost, RegrabResult, RegrabFn } from '../components/RegrabHost';
 import { PublicDownloadDir } from '../services/PublicDownloadDir';
 import { DeleteConfirmDialog } from '../components/TaskDialogs';
 import { NavStore } from '../services/NavStore';
@@ -67,6 +68,10 @@ export struct TaskDetails {
   private engine: DownloadEngine = DownloadEngine.getInstance();
   private chartCtx: CanvasRenderingContext2D = new CanvasRenderingContext2D();
   private deleteConfirmController: CustomDialogController | null = null;
+  /** r401：隐藏 Web 重抓宿主（RegrabHost）经 registerRegrab 登记进来的重抓函数 */
+  private regrabFn: RegrabFn | null = null;
+  /** r401：本页已有重抓在跑（宿主同时只跑一次，这里先挡住并发点按） */
+  private regrabBusy: boolean = false;
 
   private progressListener: (e: ProgressEvent) => void = (e: ProgressEvent) => {
     if (!this.task || e.taskId !== this.task.id) {
@@ -469,10 +474,52 @@ export struct TaskDetails {
         logWarn(`继续下载失败: ${e.message}`);
       });
     } else if (task.status === TaskStatus.FAILED) {
+      this.retryFailedTask(task);
+    }
+  }
+
+  /**
+   * r401：失败任务重试分流（与 HomeTab.retryFailedTask 同规则，两处入口共用
+   * RegrabHost 重抓组件）：非 HLS、存了来源页的失败任务先回原页面重抓新鲜
+   * 直链，拿到才换链重试，拿不到就停下说明原因、不回退旧链接；其余失败
+   * 任务原重试行为一字不动。
+   */
+  private retryFailedTask(task: DownloadTaskInfo): void {
+    if (task.isM3u8 || task.referer.length === 0 || task.referer === task.url) {
       this.engine.retryTask(task.id).catch((e: Error) => {
         logWarn(`重试失败: ${e.message}`);
       });
+      return;
     }
+    if (this.regrabBusy) {
+      promptAction.showToast({ message: '正在刷新链接…' });
+      return;
+    }
+    const fn: RegrabFn | null = this.regrabFn;
+    if (!fn) {
+      logWarn(`拿不到新鲜链接: ${task.fileName}，刷新组件未就绪，已停止重试`);
+      promptAction.showToast({ message: '拿不到新鲜链接：刷新组件未就绪，已停止重试' });
+      return;
+    }
+    this.regrabBusy = true;
+    promptAction.showToast({ message: '正在刷新链接…' });
+    fn(task.referer, task.url).then(async (r: RegrabResult) => {
+      this.regrabBusy = false;
+      if (r.ok) {
+        await this.engine.updateTaskUrl(task.id, r.newUrl);
+        logInfo(`重试前已刷新直链: ${task.fileName} ${maskUrlPassword(r.newUrl)}`);
+        this.engine.retryTask(task.id).catch((e: Error) => {
+          logWarn(`重试失败: ${e.message}`);
+        });
+      } else {
+        logWarn(`拿不到新鲜链接: ${task.fileName}，${r.reason}，已停止重试`);
+        promptAction.showToast({ message: `拿不到新鲜链接：${r.reason}，已停止重试` });
+      }
+    }).catch((e: Error) => {
+      this.regrabBusy = false;
+      logWarn(`拿不到新鲜链接: ${task.fileName}，${e.message}，已停止重试`);
+      promptAction.showToast({ message: '拿不到新鲜链接：刷新出错，已停止重试' });
+    });
   }
 
   private async openFile(): Promise<void> {
@@ -853,6 +900,14 @@ export struct TaskDetails {
           }.padding({ left: 16, right: 16, bottom: 24 })
         }.layoutWeight(1).width('100%')
       }
+
+      // r401：失败重试重抓直链的隐藏 Web 宿主（常驻挂载，Web 自带 position
+      // 绝对定位脱离布局流，透明不接手势，用户看不见）
+      RegrabHost({
+        registerRegrab: (fn: RegrabFn) => {
+          this.regrabFn = fn;
+        }
+      })
     }.width('100%').height('100%').backgroundColor(Theme.background())
   }
 }

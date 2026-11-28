@@ -15,9 +15,8 @@ import common from '@ohos.app.ability.common';
 import fs from '@ohos.file.fs';
 import { systemShare } from '@kit.ShareKit';
 import { filePreview } from '@kit.PreviewKit';
-import { HdsActionBar, ActionBarButton, ActionBarStyle, hdsMaterial } from '@kit.UIDesignKit';
+import { hdsMaterial } from '@kit.UIDesignKit';
 import { BusinessError } from '@kit.BasicServicesKit';
-import { LengthMetrics, ColorMetrics } from '@ohos.arkui.node';
 import uniformTypeDescriptor from '@ohos.data.uniformTypeDescriptor';
 import { NavStore } from '../services/NavStore';
 import EntryAbility from '../entryability/EntryAbility';
@@ -29,15 +28,18 @@ import { HlsDownloader } from '../services/HlsDownloader';
 import { SettingsStore } from '../services/SettingsStore';
 import { Scheduler } from '../services/Scheduler';
 import { Theme } from '../services/Theme';
+import { TabScrollers } from '../services/TabScrollers';
 import { DownloadTaskInfo, ProgressEvent, TaskStatus } from '../models/DownloadTask';
 import { TwitterResolver, TwitterVideo } from '../services/TwitterResolver';
 import { ShareParser, ShareParseResult, ShareCandidate, DouyinShareTarget } from '../services/ShareParser';
-import { formatSize, isTwitterStatusUrl, sanitizeFileName } from '../utils/UrlUtils';
+import { formatSize, isTwitterStatusUrl, sanitizeFileName, maskUrlPassword } from '../utils/UrlUtils';
+import { RegrabHost, RegrabResult, RegrabFn } from '../components/RegrabHost';
+import { buildMsBarContent, MsBarParams, MultiSelectBarContent } from '../components/MultiSelectBarDialog';
 import { PublicDownloadDir } from '../services/PublicDownloadDir';
 import { logInfo, logWarn } from '../utils/Logger';
 import { NewDownloadDialog, DeleteConfirmDialog, ShareParseDialog, ShareResultDialog } from '../components/TaskDialogs';
 import { GlassDialog } from '../components/GlassDialog';
-import { uiMaterial } from '@kit.ArkUI';
+import { uiMaterial, ComponentContent } from '@kit.ArkUI';
 
 /** 状态文案 */
 function statusText(status: TaskStatus): string {
@@ -224,6 +226,9 @@ export struct HomeTab {
   @Watch('onSelectedTasksChanged') @State selectedTaskIds: string[] = [];
   /** r291：退出多选信号（MainTabs.onBackPress 在多选时自增 'homeMultiExit' 并消费返回手势，本页收到后退出多选） */
   @StorageProp('homeMultiExit') @Watch('onHomeMultiExitSignal') homeMultiExit: number = 0;
+  /** r404：底部避让高度（与 MainTabs 同键同默认值）——多选操作条下移到页签栏
+   * 原位时，距底与页签栏 barBottomMargin 同式 max(bottomInsetVp, 28) + 8 */
+  @StorageProp('bottomInsetVp') bottomInsetVp: number = 20;
   /** r343：切页签退出多选信号（MainTabs 在 HdsTabs.onChange 真切换时自增 'multiSelectExitSignal'，本页收到后退出多选） */
   @StorageProp('multiSelectExitSignal') @Watch('onTabSwitchMultiExitSignal') multiSelectExitSignal: number = 0;
   /** r364：标题栏托管桥——MainTabs 根标题栏的点按经下列信号键回到本页（r353 同款
@@ -273,6 +278,10 @@ export struct HomeTab {
   private autoResumed: boolean = false;
 
   private engine: DownloadEngine = DownloadEngine.getInstance();
+  /** r401：隐藏 Web 重抓宿主（RegrabHost）经 registerRegrab 登记进来的重抓函数 */
+  private regrabFn: RegrabFn | null = null;
+  /** r401：已有任务在重抓中（宿主同时只跑一次，这里先挡住并发点按） */
+  private regrabBusy: boolean = false;
   /** r384：HLS 卡片显示速度的事件采样（每任务一组 {时刻, 已下载字节}，只留近
    * 30 秒、上限 40 点）——引擎的 2 秒滑动窗口速度对 HLS 恒为 0（进度事件按分片
    * 批次簇发、间隔 >2 秒，窗口永远采不到字节增量），卡片改用事件时间戳算尾部
@@ -350,9 +359,97 @@ export struct HomeTab {
   private shareResultController: CustomDialogController | null = null;
   private deleteConfirmController: CustomDialogController | null = null;
 
-  /** r291：多选状态变化时发布到 AppStorage（MainTabs.onBackPress 据此决定返回手势先退出多选） */
+  /** r291：多选状态变化时发布到 AppStorage（MainTabs.onBackPress 据此决定返回手势先退出多选）
+   * r406：操作条改弹窗承载，开/关也由本 Watch 驱动（进多选开、退多选关） */
   private onMultiSelectChanged(): void {
     AppStorage.setOrCreate<boolean>('homeMultiSelect', this.multiSelect);
+    this.syncMsBarDialog();
+  }
+
+  /** r406：多选操作条弹窗（内容见 MultiSelectBarDialog；盒子落在页签栏
+   * 原位：底部边距与 r404 操作条同式）。r407：材质改挂内容胶囊本体，
+   * 弹窗选项不再带 systemMaterial（真机不画盒面） */
+  private msBarContent: ComponentContent<MsBarParams> | null = null;
+  private msBarShown: boolean = false;
+  /** r406：弹窗三钮的动作信号（内容组件先写 'homeMsBarActionName' 再自增本键） */
+  @StorageProp('homeMsBarActionSignal') @Watch('onHomeMsBarActionSignal') homeMsBarActionSignal: number = 0;
+  private lastMsBarActionSignal: number = 0;
+
+  private syncMsBarDialog(): void {
+    if (this.multiSelect) {
+      // r410 实验期断开：操作条改住 HdsTabs 迷你栏（MainTabs 的 miniBar 驱动，
+      // 内容组件与桥不变），弹窗不再打开；openMsBarDialog 保留原样作回退
+      // r417 定版：操作条改页内直挂（build 根 Stack 底部的
+      // MultiSelectBarContent），弹窗路径继续休眠作回退、本方法仍不打开
+      return;
+    }
+    this.closeMsBarDialog();
+  }
+
+  private openMsBarDialog(): void {
+    if (this.msBarShown) {
+      return;
+    }
+    if (this.msBarContent === null) {
+      this.msBarContent = new ComponentContent<MsBarParams>(this.getUIContext(),
+        wrapBuilder(buildMsBarContent), { page: 'home' });
+    }
+    this.msBarShown = true;
+    const bottomMargin: number = Math.max(this.bottomInsetVp, 28) + 8;
+    this.getUIContext().getPromptAction().openCustomDialog(this.msBarContent, {
+      alignment: DialogAlignment.Bottom,
+      offset: { dx: 0, dy: -bottomMargin },
+      isModal: false,
+      autoCancel: false,
+      maskColor: Color.Transparent,
+      // r409：材质回选项级，但用打开处现造的独立新实例（最小参数：不要
+      // interactive / lightEffect / applyShadow，不走 Theme.immersive 缓存）
+      // ——r406 用的 Theme.immersive(THIN) 是与标题栏按钮共用的缓存单例，
+      // 疑已被别的表面占用而在弹窗上成空操作。内容本身透明带描边（见
+      // MultiSelectBarDialog），盒面材质全靠这一项
+      systemMaterial: new uiMaterial.ImmersiveMaterial({ style: uiMaterial.ImmersiveStyle.THIN }),
+      // 交互关闭请求（返回键 / 滑动等）一律转调本页既有退出路径（关多选 +
+      // 清选中集，与 onHomeMultiExitSignal 同体），由多选态 Watch 统一关
+      // 弹窗——不让弹窗自己关掉造成「条没了、人还停在多选态」的脱节；
+      // 已不在多选态时才放行弹窗自行关闭
+      onWillDismiss: (action) => {
+        if (this.multiSelect) {
+          this.multiSelect = false;
+          this.selectedTaskIds = [];
+        } else {
+          action.dismiss();
+        }
+      }
+    }).catch((e: BusinessError) => {
+      this.msBarShown = false;
+      logWarn(`多选操作条弹窗打开失败: ${JSON.stringify(e)}`);
+    });
+  }
+
+  private closeMsBarDialog(): void {
+    if (!this.msBarShown || this.msBarContent === null) {
+      return;
+    }
+    this.msBarShown = false;
+    this.getUIContext().getPromptAction().closeCustomDialog(this.msBarContent).catch((e: BusinessError) => {
+      logWarn(`多选操作条弹窗关闭失败: ${JSON.stringify(e)}`);
+    });
+  }
+
+  /** r406：弹窗三钮动作回执（动作体与原 HdsActionBar 三钮 onClick 逐字一致） */
+  private onHomeMsBarActionSignal(): void {
+    if (this.homeMsBarActionSignal === this.lastMsBarActionSignal) {
+      return;
+    }
+    this.lastMsBarActionSignal = this.homeMsBarActionSignal;
+    const action: string = AppStorage.get<string>('homeMsBarActionName') ?? '';
+    if (action === 'share') {
+      this.shareSelectedTasks();
+    } else if (action === 'save') {
+      this.saveAsSelectedTasks();
+    } else if (action === 'delete') {
+      this.deleteSelectedTasks();
+    }
   }
 
   /** r291：收到 MainTabs 转来的退出信号且正在多选时退出（逻辑与原操作条 ✕ 的 onClick 一致） */
@@ -406,6 +503,10 @@ export struct HomeTab {
     this.searching = !this.searching;
     if (!this.searching) {
       this.searchKeyword = '';
+    } else {
+      // r422：搜索行已随列表成为首部 ListItem（见 build），打开时把列表
+      // 回滚到顶，输入行才落在视口首位；关闭时不滚、列表位置不动
+      TabScrollers.home.scrollEdge(Edge.Top);
     }
   }
 
@@ -529,6 +630,9 @@ export struct HomeTab {
     this.lastHomeShownTick = this.homeShownTick;
     this.attachEngineListeners();
     this.resyncFromEngine();
+    // r406：被压栈页盖住期间操作条弹窗已在 aboutToDisappear 关掉，回来时
+    // 若仍在多选态则按当前状态补开（syncMsBarDialog 幂等，已开不重开）
+    this.syncMsBarDialog();
     // r396：补消费被盖住期间写入的分段请求（方法内直读 AppStorage 水位，
     // 无待处理请求时同值直接返回）——浏览器派发下载跳首页时请求切到
     // 「下载中」，靠这一路在 Home 重新可见时落定
@@ -609,6 +713,9 @@ export struct HomeTab {
     this.engine.removeStatusListener(this.statusListener);
     this.engine.removeRemoveListener(this.removeListener);
     Theme.offThemeChanged(this.themeListener);
+    // r406：弹窗是窗口级浮层，本页被压栈页盖住 / 销毁时必须收掉，
+    // 否则会悬在别的页面上方；回来时由 onHomeShown 按多选态补开
+    this.closeMsBarDialog();
   }
 
   // ---------------- 列表过滤 ----------------
@@ -854,10 +961,53 @@ export struct HomeTab {
         logWarn(`继续下载失败: ${e.message}`);
       });
     } else if (task.status === TaskStatus.FAILED) {
+      this.retryFailedTask(task);
+    }
+  }
+
+  /**
+   * r401：失败任务重试分流。浏览器抓来的签名直链会过期——非 HLS、存了来源页
+   * （referer 是抓取页面地址、与直链不同）的失败任务，先经隐藏 Web 回原页面
+   * 重抓新鲜直链：拿到 → updateTaskUrl 换链（改内存 + 落库）→ 再走原重试；
+   * 拿不到 → 停下并说明原因，绝不拿旧链接再失败一遍。其余失败任务（HLS、
+   * 手动链接等没有来源页可回的）原重试行为一字不动。
+   */
+  private retryFailedTask(task: DownloadTaskInfo): void {
+    if (task.isM3u8 || task.referer.length === 0 || task.referer === task.url) {
       this.engine.retryTask(task.id).catch((e: Error) => {
         logWarn(`重试失败: ${e.message}`);
       });
+      return;
     }
+    if (this.regrabBusy) {
+      promptAction.showToast({ message: '正在刷新链接…' });
+      return;
+    }
+    const fn: RegrabFn | null = this.regrabFn;
+    if (!fn) {
+      logWarn(`拿不到新鲜链接: ${task.fileName}，刷新组件未就绪，已停止重试`);
+      promptAction.showToast({ message: '拿不到新鲜链接：刷新组件未就绪，已停止重试' });
+      return;
+    }
+    this.regrabBusy = true;
+    promptAction.showToast({ message: '正在刷新链接…' });
+    fn(task.referer, task.url).then(async (r: RegrabResult) => {
+      this.regrabBusy = false;
+      if (r.ok) {
+        await this.engine.updateTaskUrl(task.id, r.newUrl);
+        logInfo(`重试前已刷新直链: ${task.fileName} ${maskUrlPassword(r.newUrl)}`);
+        this.engine.retryTask(task.id).catch((e: Error) => {
+          logWarn(`重试失败: ${e.message}`);
+        });
+      } else {
+        logWarn(`拿不到新鲜链接: ${task.fileName}，${r.reason}，已停止重试`);
+        promptAction.showToast({ message: `拿不到新鲜链接：${r.reason}，已停止重试` });
+      }
+    }).catch((e: Error) => {
+      this.regrabBusy = false;
+      logWarn(`拿不到新鲜链接: ${task.fileName}，${e.message}，已停止重试`);
+      promptAction.showToast({ message: '拿不到新鲜链接：刷新出错，已停止重试' });
+    });
   }
 
   /** 多选：勾选/取消勾选一个任务 */
@@ -2169,131 +2319,70 @@ export struct HomeTab {
    * 与 syncSegmentButton）——本页原 segmentControl()（r357–r363 的
    * SegmentButton / SegmentButtonV2 页内实现）随浮带一并删除。 */
 
-  /** r285：HdsActionBar 的计数主按钮内容（与手拼版同图标同文案：蓝勾 + 已选/可见总数）
-   * r306：图标跟随选中态——未选时是 muted 空心圆，选中 ≥1 才变蓝勾（用户：「我还没选就变蓝了」，
-   * 与卡片勾选圈 r305 同规则）；本 builder 经 r287 的 hasSelection 分支重建调用，0↔≥1 翻转即换图 */
-  @Builder
-  private actionBarCount() {
-    Row({ space: 6 }) {
-      if (this.selectedTaskIds.length > 0) {
-        SymbolGlyph($r('sys.symbol.checkmark_circle_fill')).fontSize(20).fontColor(['#007AFF'])
-      } else {
-        SymbolGlyph($r('sys.symbol.circle')).fontSize(20).fontColor([Theme.muted()])
-      }
-      Text(`${this.selectedTaskIds.length}/${this.visibleTasks().length}`)
-        .fontSize(14).fontColor(Theme.text())
-      // r372：钉死计数行宽 64 = primaryButtonBuilderWidth 声明值。r357 只改了声明值，
-      // 但组件布局按 builder 的自然宽走（真机截图实测：“0/2”态自然宽仅约 44＝图标 20 +
-      // 间距 6 + 文本约 18），背板却按声明 64 算宽——行左锚定后右侧空出约 20、背板与
-      // 内容错位，两端不对齐。行宽钉 64 后自然宽恒等于声明宽（计数文本在行内左对齐，
-      // 位数增长向右吃预留），背板 = 12 + 64 + 24 + 48×3 + 24×2 + 12 = 304 = 组件框，
-      // 内容恰好填满、左右内距同为 12。文件页 actionBarCount 同改。
-    }.alignItems(VerticalAlign.Center).width(64)
-  }
-
-  /** r287：操作条本体（删除钮 enabled 由参数带入）。actionBarStyle 的 backgroundBlurStyle
-   * 用组件自带选项对齐全应用的 Thin 模糊；描边 + 玻璃底由 build 里的外壳 Row 承担
-   * （组件声明里没有 border / 背板底色选项）。
-   * r289：真机上组件把外壳撑到约 262×110vp（内容只有约 200×48vp，用户圈出「太大了」）——
-   * 组件横向吃满可用宽、纵向含默认背板高/上下 margin，故显式定尺寸：.width(230) 按真机
-   * 截图实测的内容几何推导（左内距 9 + 计数实测宽 48（图标 20 + 间距 6 + “0/2” 文本约 22，
-   * 另留约 15 给 “99/99” 级位数增长；注意 primaryButtonBuilderWidth 110 在展开态并不按
-   * 110 布局，垃圾桶左缘实测落在 110 区间之内）+ innerSpace 约 30 + 圆钮 48×2 + 钮间
-   * 距 24 + 右内距 9 ≈ 216，再放约 14 余量取 230）；actionBarStyle.height 56（圆钮 48 +
-   * 上下各 4）+ margin 0 去掉纵向虚高。外壳 Row 贴合组件尺寸，胶囊随之收紧。
-   * r291：用户圈删操作条的 ✕（退出多选改走返回手势），endButtons 只剩删除；
-   * 宽度按同一几何减一个圆钮 + 一个间距（48 + 24 = 72）：230 → 158，取整 160（估算，待真机核）。
-   * r342：用户否掉 r335 的整宽方案（「就两个按钮你做那么长干嘛」），改回按内容
-   * 定宽、整条居中（方案 B）。本页 endButtons 恒为 1 个（删除；0 选/有选只切
-   * enabled、钮数不变，定宽不会裁钮），宽按 r289/r291 实测几何：左内距 9 +
-   * 计数区约 63（图标 20 + 间距 6 + 文本约 22 + 位数增长余量约 15；
-   * primaryButtonBuilderWidth 110 在展开态并不按满宽布局）+ innerSpace 约 30
-   * + 圆钮 48 + 右内距 9 ≈ 159，取 160（与 r291 同配置取值一致）。
-   * 壳宽 = 组件宽 + 描边 1×2 = 162（见 build 处 r342 注）。
-   * r345：用户点名「这三个按钮首页和文件页都要做」——endButtons 补齐为与文件页
-   * 相同的三钮（分享 / 另存为 / 删除，同序同图标，enabled 同走 hasSelection 分支），
-   * 删除钮与 deleteSelectedTasks 处理完全不变；分享 / 另存为新增 shareSelectedTasks /
-   * saveAsSelectedTasks（语义照文件页 shareSelected / saveAsSelected，数据源换成
-   * 选中的任务）。钮数变 3 后宽按文件页 r342 同一几何：左内距 9 + 计数约 57 +
-   * innerSpace 约 30 + 圆钮 48×3 + 钮间距 24×2 + 右内距 9 ≈ 282，余量取 296；
-   * 壳宽同步 = 296 + 描边 1×2 = 298（见 build 处 r345 注）。
-   * r357：用户红圈 r356 真机图——计数（0/7）在胶囊左缘被切掉一半、删除钮右侧
-   * 大段空玻璃悬出。根因在 primaryButtonBuilderWidth：组件按它算背板宽
-   * （声明原文：该值不对「there will be problems about the back panel width」），
-   * 我们传 110 而计数实宽只有约 48（“0/7”）～64（“99/99”），背板被算宽约 46vp、
-   * 居中压在 296 组件框上向两侧溢出，壳 clip 后：内容按背板锚定，左侧计数
-   * 半个身子落在可见胶囊外，右侧背板空段悬在删除钮之后。修法：传实宽 64，
-   * 并把 startSpace / endSpace 显式钉成对称的 12（原默认约 9）、innerSpace
-   * 钉 24（原默认约 30），几何全由我们给定的数决定：背板 = 12 + 64 + 24 +
-   * 圆钮 48×3 + 钮间距 24×2 + 12 = 304，组件 .width 同步 304、壳 306×58
-   * （见 build 处 r357 注）；钮间距 24 是组件内部值（r289 反推），若真值更小
-   * 背板只会居中略收、仍在壳内，不重现溢出。按钮/回调/enabled 分支不动。 */
-  @Builder
-  private actionBarWithSelection(hasSelection: boolean) {
-    HdsActionBar({
-      isExpand: true,
-      $isExpand: (_v: boolean) => {
-      },
-      actionBarStyle: new ActionBarStyle({
-        backgroundBlurStyle: BlurStyle.Thin,
-        height: LengthMetrics.vp(56),
-        margin: LengthMetrics.vp(0),
-        startSpace: LengthMetrics.vp(12),
-        endSpace: LengthMetrics.vp(12),
-        innerSpace: LengthMetrics.vp(24)
-      }),
-      primaryButtonBuilder: () => {
-        this.actionBarCount();
-      },
-      primaryButtonBuilderWidth: LengthMetrics.vp(64),
-      endButtons: [
-        new ActionBarButton({
-          baseIcon: $r('sys.symbol.share'),
-          enabled: hasSelection,
-          accessibilityText: '分享',
-          hoverTips: '分享',
-          onClick: () => {
-            this.shareSelectedTasks();
-          }
-        }),
-        new ActionBarButton({
-          baseIcon: $r('sys.symbol.square_and_arrow_down'),
-          enabled: hasSelection,
-          accessibilityText: '另存为',
-          hoverTips: '另存为',
-          onClick: () => {
-            this.saveAsSelectedTasks();
-          }
-        }),
-        new ActionBarButton({
-          baseIcon: $r('sys.symbol.trash'),
-          iconFillColor: ColorMetrics.rgba(255, 0, 0, 1),
-          enabled: hasSelection,
-          accessibilityText: '删除',
-          hoverTips: '删除',
-          onClick: () => {
-            this.deleteSelectedTasks();
-          }
-        })
-      ]
-    }).width(304)
-  }
-
-  /** r287：按“有无选中”分支渲染操作条。r285 时 endButtons 在 build 里现算现传，
-   * 真机上计数刷新到了 2/2、删除钮却停在进多选时的禁用观感（淡粉）——@ComponentV2
-   * 对 @Param 对象数组的替换不保证传导到组件内部按钮状态。分支翻转时整条 bar
-   * 销毁重建，enabled 在创建时即为正确值，不依赖参数 diff。 */
-  @Builder
-  private multiSelectActionBar() {
-    if (this.selectedTaskIds.length > 0) {
-      this.actionBarWithSelection(true);
-    } else {
-      this.actionBarWithSelection(false);
-    }
-  }
+  /** r406：操作条三构建器（actionBarCount / actionBarWithSelection /
+   * multiSelectActionBar）删除——操作条改由 promptAction 自定义弹窗承载
+   * （内容组件 MultiSelectBarDialog，材质走弹窗 systemMaterial），本页只
+   * 负责按多选态开/关弹窗与消费三钮动作信号（见 onMultiSelectChanged 旁）。 */
 
   /** r364：headerBandHeight() 删除——浮带与页内分段均已迁标题栏托管，
    * 内容顶距改由 Navigation 的标题栏预留区 + Column 顶 padding 8 承担。 */
+
+  /** r422：首页列表首部占位行高 = 宿主标题栏总高（状态栏避让 topInsetVp +
+   * HDS 标题行 56 + 分段 bottomBuilder 44）。r422 起 Home 目标页标题栏关
+   * 组件安全区（enableComponentSafeArea false，见 MainTabs r422 注），
+   * 内容从 y=0 铺起，本占位把静止时首行顶到分段底缘之下（再加 List
+   * space 8 即旧「栏预留 + Column 顶 padding 8」的静止几何）；滚动时占位
+   * 随列表滑走，卡片钻到栏下成为渐变模糊的作用面。标题行 56 为 HDS 标准
+   * 行高（HGhubX 同口径、已真机验证）。 */
+  private barSpacerH(): number {
+    return this.topInsetVp + 56 + 44;
+  }
+
+  /** r422：搜索行本体（原 build 布局流打头形态抽出）——列表分支作首部
+   * ListItem、空态分支置顶，两处共用。横向 16 由宿主承担（List padding /
+   * 空态包裹 padding），本行只留行内 padding（旧形态里 margin 16 + 行内
+   * padding 16 的叠加值，抽出后由宿主补 margin 的那 16）。 */
+  @Builder
+  private searchRow() {
+    Row({ space: 8 }) {
+      SymbolGlyph($r('sys.symbol.magnifyingglass')).fontSize(16).fontColor([Theme.muted()])
+      TextInput({ placeholder: '搜索任务名', text: this.searchKeyword })
+        .layoutWeight(1).height(40).backgroundColor(Color.Transparent).border({ width: 0 })
+        .fontColor(Theme.text()).placeholderColor(Theme.muted())
+        .onChange((v: string) => {
+          this.searchKeyword = v;
+        })
+      if (this.searchKeyword.length > 0) {
+        Button() {
+          SymbolGlyph($r('sys.symbol.xmark')).fontSize(14).fontColor([Theme.muted()])
+        }.border({ width: 1, color: Theme.controlBorder() }).width(28).height(28).borderRadius(14).backgroundColor(Color.Transparent)
+        .onClick(() => {
+          this.searchKeyword = '';
+        })
+      }
+    }.padding({ left: 16, right: 16 })
+    .backgroundColor(Theme.isDark() ? '#262629' : '#F2F3F5').borderRadius(20)
+  }
+
+  /** r422：剪贴板行本体（同 searchRow 的抽出理由）——旧形态的行内左右
+   * padding 16 由宿主横向 16 承担，本行不再自带。 */
+  @Builder
+  private clipboardRow() {
+    Row({ space: 8 }) {
+      Text(`剪贴板有链接：${this.clipboardUrl}`)
+        .layoutWeight(1)
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .fontSize(13)
+        .fontColor(Theme.text())
+      Button('下载').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40).borderRadius(20).onClick(() => {
+        this.downloadClipboardUrl();
+      }).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thick)
+      Button('忽略').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40).borderRadius(20).onClick(() => {
+        this.clipboardUrl = '';
+      }).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thick)
+    }
+  }
 
   build() {
     Stack() {
@@ -2301,67 +2390,63 @@ export struct HomeTab {
 
         // r364：标题行与分段已迁 MainTabs 根标题栏（stackBuilder +
         // bottomBuilder 托管，见 MainTabs 的 homeBarTitleRow /
-        // homeBarSegmentRow）；本 Column 只剩条件行（搜索 / 剪贴板——原浮带
-        // 内同两行原样移入、仍在布局流打头）+ 列表 + 多选操作条。标题栏由
-        // Navigation 在根内容上方预留空间（r353 同机制），本 Column 顶
-        // padding 只补 8vp，复现 r363 静止时间距（分段轨道底缘 → 8 → 首卡）。
-        // 搜索框（点搜索图标展开，按文件名过滤）
-        if (this.searching) {
-          Row({ space: 8 }) {
-            SymbolGlyph($r('sys.symbol.magnifyingglass')).fontSize(16).fontColor([Theme.muted()])
-            TextInput({ placeholder: '搜索任务名', text: this.searchKeyword })
-              .layoutWeight(1).height(40).backgroundColor(Color.Transparent).border({ width: 0 })
-              .fontColor(Theme.text()).placeholderColor(Theme.muted())
-              .onChange((v: string) => {
-                this.searchKeyword = v;
-              })
-            if (this.searchKeyword.length > 0) {
-              Button() {
-                SymbolGlyph($r('sys.symbol.xmark')).fontSize(14).fontColor([Theme.muted()])
-              }.border({ width: 1, color: Theme.controlBorder() }).width(28).height(28).borderRadius(14).backgroundColor(Color.Transparent)
-              .onClick(() => {
-                this.searchKeyword = '';
-              })
-            }
-          }.padding({ left: 16, right: 16 }).margin({ left: 16, right: 16, bottom: 8 })
-          .backgroundColor(Theme.isDark() ? '#262629' : '#F2F3F5').borderRadius(20)
-        }
-
-        // 剪贴板链接提示
-        if (this.clipboardUrl.length > 0) {
-          Row({ space: 8 }) {
-            Text(`剪贴板有链接：${this.clipboardUrl}`)
-              .layoutWeight(1)
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-              .fontSize(13)
-              .fontColor(Theme.text())
-            Button('下载').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40).borderRadius(20).onClick(() => {
-              this.downloadClipboardUrl();
-            }).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thick)
-            Button('忽略').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40).borderRadius(20).onClick(() => {
-              this.clipboardUrl = '';
-            }).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thick)
-          }.padding({ left: 16, right: 16, bottom: 8 })
-        }
-
+        // homeBarSegmentRow）。
+        // r422：本 Column 顶 padding 8 与布局流打头的条件行（搜索 / 剪贴板）
+        // 一并撤除——内容改从 y=0 铺起（标题栏关组件安全区），条件行抽成
+        // searchRow / clipboardRow 构建器：有任务时作列表首部 ListItem
+        // （占位行之后），空态时在本分支置顶（见下），两处都不缺席；
+        // 加载 / 空态分支靠 barSpacerH() + 8 的顶距避开标题栏。
 
         // 任务列表 / 空态
         if (this.loading) {
           Text('加载中…').textAlign(TextAlign.Center).layoutWeight(1).fontColor(Theme.text())
+            .padding({ top: this.barSpacerH() + 8 })
         } else if (this.visibleTasks().length === 0) {
-          Column({ space: 12 }) {
-            SymbolGlyph($r('sys.symbol.inbox')).fontSize(64).fontColor([Theme.muted()])
-            Text(this.searchKeyword.trim().length > 0 ? '没有匹配的任务'
-              : (this.segment === 'completed' ? '还没有已完成的下载' : '暂无下载任务'))
-              .fontSize(16).fontColor(Theme.text())
-            Text(this.segment === 'completed' ? '下载完成的任务会出现在这里'
-              : '去浏览器抓取视频，或点右下角 + 新建下载')
-              .fontSize(13).fontColor(Theme.muted())
-          }.layoutWeight(1).justifyContent(FlexAlign.Center).alignItems(HorizontalAlign.Center)
-          .padding({ left: 24, right: 24 })
+          // r422：空态分支置顶条件行（搜索无匹配时输入行得在、零任务时剪贴板
+          // 提示是新用户主入口），与列表分支共用构建器；包裹 padding 复现
+          // 旧布局流的横向 16 与行下 8，顶距 barSpacerH() + 8 避开标题栏
+          Column() {
+            if (this.searching) {
+              Column() {
+                this.searchRow()
+              }.padding({ left: 16, right: 16, bottom: 8 }).width('100%')
+            }
+            if (this.clipboardUrl.length > 0) {
+              Column() {
+                this.clipboardRow()
+              }.padding({ left: 16, right: 16, bottom: 8 }).width('100%')
+            }
+            Column({ space: 12 }) {
+              SymbolGlyph($r('sys.symbol.inbox')).fontSize(64).fontColor([Theme.muted()])
+              Text(this.searchKeyword.trim().length > 0 ? '没有匹配的任务'
+                : (this.segment === 'completed' ? '还没有已完成的下载' : '暂无下载任务'))
+                .fontSize(16).fontColor(Theme.text())
+              Text(this.segment === 'completed' ? '下载完成的任务会出现在这里'
+                : '去浏览器抓取视频，或点右下角 + 新建下载')
+                .fontSize(13).fontColor(Theme.muted())
+            }.layoutWeight(1).justifyContent(FlexAlign.Center).alignItems(HorizontalAlign.Center)
+            .padding({ left: 24, right: 24 })
+          }.width('100%').layoutWeight(1).padding({ top: this.barSpacerH() + 8 })
         } else {
-          List({ space: 8 }) {
+          List({ space: 8, scroller: TabScrollers.home }) {
+            // r422：占位行（高 barSpacerH()，见该方法注）——静止时把首行顶
+            // 到分段底缘之下，滚动时随列表滑走、卡片钻到栏下
+            ListItem() {
+              Column().width('100%').height(this.barSpacerH())
+            }
+            // r422：条件行作列表首部 ListItem（本体见 searchRow /
+            // clipboardRow；横向 16 由 List padding 承担，行距由 List
+            // space 8 给出，与旧布局流的 8 间距一致）
+            if (this.searching) {
+              ListItem() {
+                this.searchRow()
+              }
+            }
+            if (this.clipboardUrl.length > 0) {
+              ListItem() {
+                this.clipboardRow()
+              }
+            }
             // r355 改稳定 id key 是误判——数据对象是普通类（非 @Observed）时，
             // V1 ForEach 对同 key 的项直接复用、item builder 不重跑，新克隆对象
             // 永远进不了卡片，进度事件再勤卡片也不动（r387 诊断日志实证：监听
@@ -2387,54 +2472,39 @@ export struct HomeTab {
                 });
               })
             }, (task: DownloadTaskInfo) => `${task.id}|${task.status}|${task.downloadedSize}|${task.speed}|${task.totalSize}`)
-          }.layoutWeight(1).padding({ left: 16, right: 16 })
+          }.layoutWeight(1).padding({ left: 16, right: 16, bottom: this.multiSelect ? 58 + Math.max(this.bottomInsetVp, 28) + 8 + 8 : 0 })
+          // r406：多选时列表底部留白 = 弹窗操作条壳高 58 + 距底（页签栏同式
+          // max(bottomInsetVp, 28) + 8）+ 间隙 8——操作条改弹窗悬浮覆盖后
+          // 不再占在流布局，最后一行靠这段留白滚到条上方、不被遮
           // r347：弹性越界手感（照奇妙下载录屏：卡片跟手滑出边界、松手弹回）——
           // Spring 本是 List 默认边缘效果，但 alwaysEnabled 默认 false、内容不足
           // 一屏时不触发；单任务列表正是用户录屏场景，故显式开启 alwaysEnabled
           .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
         }
 
-        // r285：多选底部操作条改用 HDS 原生 HdsActionBar（A3，替代上方手拼玻璃条）：
-        // 组件按钮只有图标没有文字槽位——选中数走 primaryButtonBuilder 自定义主按钮区
-        // （宽度须显式传，否则背板宽度不对），删除 / 取消走 endButtons 图标圆钮，
-        // 原文字标签保留在 accessibilityText / hoverTips；回调与删除置灰条件与手拼版完全一致。
-        // isExpand 恒 true 且 $isExpand 吞掉收起请求，保证操作钮在多选期间常驻可见。
-        // r287：组件自带背板在真机上几乎不可见（无描边、无玻璃感，用户红圈指出）——
-        // 声明里没有 border / 背板底色选项，故外包一层贴合内容的玻璃胶囊壳：
-        // controlBorder 1vp 描边 + Theme.glass() 底 + Thin 背景模糊 + 大圆角成药丸形，
-        // 与全应用玻璃控件同款；组件自身模糊已在 actionBarStyle 里对齐 Thin，
-        // 两层同为 Thin 叠加只是同强度毛玻璃，不会双影。距底 104 与居中方式不变。
-        // r289：胶囊尺寸由 actionBarWithSelection 里给组件的显式宽/高决定（见彼处
-        // 注释），本壳 Row 贴合组件、外层 Row 居中，右侧不再留空玻璃。
-        // r323：真机截图（r320）实测——壳本身 160 宽居中没问题（102..264vp），但组件
-        // 内部背板被画得比组件框更宽且整体右偏，白药丸从壳右侧探出（首页探出约 33vp，
-        // 文件页直接探出屏幕）。修法：壳改显式定尺寸（组件 160×56 + 描边 1×2 = 162×58，
-        // 尺寸不再依赖组件上报值）+ clip(true) 把背板超出壳圆角框的部分裁掉；计数与
-        // 删除钮在真机上都落在框内（删除盘右缘距壳右缘约 32vp），裁剪不伤可点内容。
-        // r342：用户否掉 r335 的整宽对齐（按钮少时整条拉满全宽、中间大段空玻璃），
-        // 改方案 B 按内容定宽、整条居中：壳改显式定尺寸（组件 160×56 + 描边 1×2
-        // = 162×58，即 r323 的定尺寸 + clip 写法）、外层 Row 去掉左右 24 padding
-        // 改 justifyContent 居中；距底 104 与描边/材质不变。组件同步改定宽 160
-        // （见 actionBarWithSelection 的 r342 注）。文件页同写法（宽按其三钮几何）。
-        // r345：首页补齐三钮后与文件页同尺寸：组件 296×56、壳 298×58（推导见
-        // actionBarWithSelection 的 r345 注）；clip / 描边 / 材质 / 距底 104 不变。
-        // r357：壳宽随背板修正 298 → 306（组件 304 + 描边 1×2），高 58、clip、
-        // 描边、材质、距底 104 与居中方式不变（根因与推导见
-        // actionBarWithSelection 的 r357 注）。文件页同改。
-        if (this.multiSelect) {
-          Row() {
-            Row() {
-              this.multiSelectActionBar()
-            }
-            .width(306).height(58).clip(true)
-            .border({ width: 1, color: Theme.controlBorder() })
-            .backgroundColor(Theme.glass())
-            .backgroundBlurStyle(BlurStyle.Thin)
-            .systemMaterial(Theme.material())
-            .borderRadius(100)
-          }.width('100%').justifyContent(FlexAlign.Center).margin({ bottom: 104 })
-        }
-      }.width('100%').height('100%').padding({ top: 8 })
+        // r406：页内操作条（r285–r404 的 HdsActionBar + 玻璃壳）整段删除——
+        // 操作条改由 promptAction 自定义弹窗承载（见 onMultiSelectChanged
+        // 旁的 syncMsBarDialog 与 MultiSelectBarDialog），多选时列表靠
+        // List 底部留白避让（见 List padding 的 r406 注）。
+        // r417：操作条又回页内——不在本 Column 里，改挂根 Stack 底部
+        // （见下方 Column 之后的 r417 块），本段删除史保留备查。
+      }.width('100%').height('100%')
+
+      // r417：多选操作条定版回页内直挂（推翻 r406 弹窗 / r410 迷你栏，
+      // 用户最终拍板）——根 Stack 底部居中一条自绘磨砂玻璃胶囊（内容
+      // 组件 MultiSelectBarContent，计数/动作桥与旧宿主同一套键，见
+      // MultiSelectBarDialog）；距底与页签栏 barBottomMargin 同式
+      // max(bottomInsetVp, 28) + 8：进多选时页签栏由 MainTabs 隐藏动画
+      // 整条收起，胶囊正落在原页签栏位置（r404 形态）。外层 Row 整宽 +
+      // 内部居中——根 Stack 的 BottomEnd 对齐只定纵向落点，满宽 Row 的
+      // 横向由自身 justifyContent 居中；多选时列表底部留白（List
+      // padding 的多选式）已按此壳位预留，最后一行不被遮。
+      if (this.multiSelect) {
+        Row() {
+          MultiSelectBarContent({ page: 'home' })
+        }.width('100%').justifyContent(FlexAlign.Center)
+        .padding({ bottom: Math.max(this.bottomInsetVp, 28) + 8 })
+      }
 
       // r364：原悬浮页眉带（r350–r363 的标题行 + 条件行整段）删除——标题行 /
       // 分段迁 MainTabs 标题栏托管，条件行移入上方内容 Column 打头。
@@ -2485,6 +2555,14 @@ export struct HomeTab {
           .borderRadius(12).clip(true).width('72%').systemMaterial(Theme.material())
         }.width('100%').height('100%')
       }
+
+      // r401：失败重试重抓直链的隐藏 Web 宿主（常驻挂载，Web 自带 position
+      // 绝对定位脱离布局流，透明不接手势，用户看不见）
+      RegrabHost({
+        registerRegrab: (fn: RegrabFn) => {
+          this.regrabFn = fn;
+        }
+      })
     }.width('100%').height('100%')
     // r370：底色表达式显式读 themeTick（见 themeTick 字段注）——原先只调
     // Theme.background() 不读任何状态，切深色后本行永不重算、页底冻浅色。

@@ -189,15 +189,25 @@ export class Theme {
   /**
    * 主页 HdsTabs 底栏用的材质参数（r280 起）：HDS 组件不收 uiMaterial 的
    * ImmersiveMaterial，只收 SystemMaterialParams（类型 + 档位）。
-   * r283 起改为 ADAPTIVE/ADAPTIVE 做单变量验证：r281 在 IMMERSIVE 下加了
+   * r283 起曾改为 ADAPTIVE/ADAPTIVE 做单变量验证：r281 在 IMMERSIVE 下加了
    * lightColor + animationDuration(300)，用户真机仍无流光，怀疑系统编排的
-   * 光效只在 ADAPTIVE 材质下跑。本版底栏材质暂时与设置里的厚度脱钩
-   * （厚度映射 厚→EXQUISITE、中→GENTLE、薄→SMOOTH 暂停生效），待真机结论。
+   * 光效只在 ADAPTIVE 材质下跑，于是底栏档位一度与设置里的厚度脱钩，
+   * 用户调薄/中/厚底栏纹丝不动。
+   * r418 只把档位接回设置：类型保持 ADAPTIVE 不动（流光编排疑只在该类型
+   * 下跑，单变量原则不碰它），档位按设置厚度映射（厚→EXQUISITE、
+   * 中→GENTLE、薄→SMOOTH，与 titleBarMaterialParams 同一张表）。
    */
   static hdsBarMaterialParams(): SystemMaterialParams {
+    const s: string = Theme.materialStrength();
+    let level: hdsMaterial.MaterialLevel = hdsMaterial.MaterialLevel.GENTLE;
+    if (s === 'thick') {
+      level = hdsMaterial.MaterialLevel.EXQUISITE;
+    } else if (s === 'thin') {
+      level = hdsMaterial.MaterialLevel.SMOOTH;
+    }
     return {
       materialType: hdsMaterial.MaterialType.ADAPTIVE,
-      materialLevel: hdsMaterial.MaterialLevel.ADAPTIVE
+      materialLevel: level
     };
   }
 
@@ -426,6 +436,32 @@ export class Theme {
     const level: string = Theme.materialStrength();
     const alpha: number = level === 'thin' ? 0.42 : (level === 'regular' ? 0.56 : 0.72);
     return Theme.isDark() ? `rgba(28, 28, 30, ${alpha})` : `rgba(255, 255, 255, ${alpha})`;
+  }
+
+  /**
+   * r419：多选胶囊专用的 backgroundEffect 高级配方（替代平模糊 BlurStyle.Thin）：
+   * 模糊半径 + 饱和度 + 亮度 + 染色 + adaptiveColor（AVERAGE 取背景平均色混合），
+   * 让玻璃能透出并提鲜底下内容的颜色，尽量贴近沉浸光感的通透感。数值按沉浸
+   * 光感厚度三档标定（首版）：薄 radius 12、saturation 1.25、brightness 1.02、
+   * 染色 α 0.35；中 20、1.5、1.05、0.45；厚 30、1.8、1.08、0.55。染色写法与
+   * glass() 同口径（浅色白、深色 28,28,30）。注意：设了 systemMaterial 的组件
+   * 由材质接管、backgroundEffect 不生效，本配方只用于无 systemMaterial 的
+   * 自绘表面。BackgroundEffectOptions 与 AdaptiveColor 均为 ArkUI 全局类型。
+   */
+  static glassEffect(): BackgroundEffectOptions {
+    const level: string = Theme.materialStrength();
+    const radius: number = level === 'thin' ? 12 : (level === 'regular' ? 20 : 30);
+    const saturation: number = level === 'thin' ? 1.25 : (level === 'regular' ? 1.5 : 1.8);
+    const brightness: number = level === 'thin' ? 1.02 : (level === 'regular' ? 1.05 : 1.08);
+    const alpha: number = level === 'thin' ? 0.35 : (level === 'regular' ? 0.45 : 0.55);
+    const color: string = Theme.isDark() ? `rgba(28, 28, 30, ${alpha})` : `rgba(255, 255, 255, ${alpha})`;
+    return {
+      radius: radius,
+      saturation: saturation,
+      brightness: brightness,
+      color: color,
+      adaptiveColor: AdaptiveColor.AVERAGE
+    };
   }
 
   /** 玻璃面板的细描边（深色用轻微白边，浅色用极淡黑边） */

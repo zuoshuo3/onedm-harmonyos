@@ -28,6 +28,33 @@
  * applyHideAnimation/applyShowAnimation（整栏隐藏/显示）消费，与选中无关；
  * HdsBarStyle 是 mini 栏收起/展开枚举、HdsTabsBarChangeMode 是其回调模式
  * 标签，本栏不用 miniBar。属假设，待真机验证。
+ * r410：推翻 r281「本栏不用 miniBar」——多选操作条的沉浸光感材质三轮弹窗
+ * 通道（r406/r407/r409）真机均不显，而 SystemMaterialParams 在整个 HMS SDK
+ * 里只有标题栏与 HdsTabs 悬浮栏两个宿主，故把操作条搬进悬浮栏的 miniBar
+ * （HdsTabsMiniBar，@since 6.1.0(23)）：miniBarBuilder 放现成的
+ * MultiSelectBarContent（ComponentContent 承载，计数/动作桥与弹窗版同一套），
+ * enableMiniBarBackground 跟随页签栏（即底栏同款材质），进/出多选由
+ * syncTabBarVisibility 改道 applyMiniBarStyle(EXPAND/COLLAPSE) 驱动，
+ * 不再整栏隐藏。实验性质，待真机验证。
+ * r411：r410 真机结论——材质成了（迷你栏背景跟随页签栏），但只要 style
+ * 里配了 miniBar，收起态也常驻一个可见的小圆药丸（该组件本是常驻辅助
+ * 药丸的设计），页签栏被挤窄、药丸里计数还被裁。故改按需装配：miniBar
+ * 字段只在多选期间出现在 tabsFloatingStyle 里（msBarMiniActive 开关），
+ * 进多选先装配、延迟一拍再 EXPAND，退多选先 COLLAPSE、等动画完再卸下
+ * 字段；迷你栏宽度设满 306（内容本体尺寸），展开后不裁计数与三钮。
+ * 另按奇妙下载录屏的形态（同一条栏原地变形、无并排第二条栏），进多选
+ * 同时 applyHideAnimation 隐藏页签栏本体、退多选 applyShowAnimation
+ * 恢复；hide 是否会连迷你栏一起隐藏是本包头号待验问题。
+ * r412：上述 hide/show 配合已被真机否决并删除——r411 进多选底部全空，
+ * applyHideAnimation 把整个悬浮栏组件（本体 + 迷你栏）一起隐藏，展开的
+ * 迷你栏也被吞；hide 与 miniBar 不能共存，定案。本版只保留迷你栏的
+ * EXPAND/COLLAPSE 与按需装配，页签栏本体在多选期间不再隐藏。
+ * r417：用户最终拍板推翻迷你栏路线（真机日志实证迷你栏与页签栏是
+ * 56↔253.7 此消彼长的双段式，变不成奇妙那种单条胶囊）——多选操作条
+ * 改回 r404 形态：页签栏用 HDS 隐藏动画整条收起（syncTabBarVisibility
+ * 恢复 hide/show 驱动），操作条回到页内自绘磨砂玻璃胶囊（HomeTab /
+ * FileListView 根 Stack 底部直挂 MultiSelectBarContent）。miniBar 字段、
+ * msBarPage 发布、ComponentContent 承载整套删除。
  * 四个页签内容靠 HdsTabs 默认缓存（不设 cachedMaxCount = 全部缓存不释放），
  * 状态（滚动位置、已选内容、浏览器状态）切页签不丢失，首页启动自动续传只跑一次。
  * 底部补偿不收回：浮动栏是盖在内容区之上的（barOverlap），不是占位栏——
@@ -37,10 +64,11 @@
 import common from '@ohos.app.ability.common';
 import { SymbolGlyphModifier, SegmentButton, SegmentButtonOptions, Chip, uiMaterial } from '@kit.ArkUI';
 import { LengthMetrics } from '@ohos.arkui.node';
-import { HdsTabs, HdsTabsController, HdsNavigation, HdsNavDestination, ScrollEffectType, BottomBuilderShowType } from '@kit.UIDesignKit';
+import { HdsTabs, HdsTabsController, HdsNavigation, HdsNavDestination, ScrollEffectType, BottomBuilderShowType, HdsTabsFloatingStyle, HdsAnimationMode, BlurStrategy } from '@kit.UIDesignKit';
 import { logInfo } from '../utils/Logger';
 import EntryAbility from '../entryability/EntryAbility';
 import { Theme } from '../services/Theme';
+import { TabScrollers } from '../services/TabScrollers';
 import { Immersive } from '../services/Immersive';
 import { NavStore } from '../services/NavStore';
 import { HomeTab } from '../components/HomeTab';
@@ -78,9 +106,20 @@ struct MainTabs {
    * 'homeMultiSelect' 与 onBackPress 读的同一键。计数两键带 Watch 改分段字，
    * 分段下标键带 Watch 对齐选中态——守卫见各 Watch 方法） */
   @StorageProp('homeMultiSelect') @Watch('onHomeMultiSelectChanged') barMultiSelect: boolean = false;
+  /** r404：文件页多选镜像（FilesTab 同步写入 'filesMultiSelect'，与 onBackPress
+   * 读的同一键）——与 barMultiSelect 一起驱动页签栏显隐（见 syncTabBarVisibility） */
+  @StorageProp('filesMultiSelect') @Watch('onFilesMultiSelectChanged') barFilesMultiSelect: boolean = false;
+  /** r417：页签栏隐藏状态已施加到的值（syncTabBarVisibility 的幂等守卫，
+   * 状态未变不重复调 hide/show 动画）。r404–r409 本字段守的即此隐藏动画，
+   * r410–r416 迷你栏期改守 applyMiniBarStyle，r417 随路线回退恢复原职 */
+  private tabBarHiddenApplied: boolean = false;
   @StorageProp('homeSelectedCount') barSelectedCount: number = 0;
   @StorageProp('homeAllSelected') barAllSelected: boolean = false;
   @StorageProp('homeVisibleCount') barVisibleCount: number = 0;
+  /** r405：文件页标题栏桥的渲染侧订阅（状态本体归 FilesTab，本页只读渲染）：
+   * 已选计数与全选标记，供 filesBarTitleRow 渲染「已选 N 个」与全选钮文案 */
+  @StorageProp('filesSelectedCount') barFilesSelectedCount: number = 0;
+  @StorageProp('filesAllSelected') barFilesAllSelected: boolean = false;
   @StorageProp('homeDlCount') @Watch('onHomeBarCountsChanged') barDlCount: number = 0;
   @StorageProp('homeCompCount') @Watch('onHomeBarCountsChanged') barCompCount: number = 0;
   @StorageProp('homeBarSegmentIndex') @Watch('onHomeBarSegmentIndexChanged') barSegmentIndex: number = 0;
@@ -363,6 +402,43 @@ struct MainTabs {
     if (this.barMultiSelect) {
       this.returnToBrowserArmed = false;
     }
+    // r404：首页多选态变化 → 校准页签栏显隐（r417 恢复隐藏版，见 syncTabBarVisibility）
+    this.syncTabBarVisibility();
+  }
+
+  /** r404：文件页多选态变化 → 校准页签栏显隐（r417 恢复隐藏版） */
+  private onFilesMultiSelectChanged(): void {
+    this.syncTabBarVisibility();
+  }
+
+  /** r417：多选时隐藏页签栏（恢复 r404 形态，用户最终拍板）——判据：
+   * 应隐藏 =（当前页签是首页且首页多选中）或（当前页签是文件且文件多
+   * 选中）。隐藏/恢复走控制器 applyHideAnimation / applyShowAnimation
+   * （HdsAnimationMode.SCROLL_ANIMATION，与 r404 真机定版同式；r404
+   * 真机实证整栏干净收起、恢复干净）。操作条本体不在本页：两页各自在
+   * 根 Stack 底部直挂 MultiSelectBarContent（页内自绘磨砂玻璃胶囊，
+   * 距底与本栏 barBottomMargin 同式），栏收起后胶囊正落在原页签栏位。
+   * 调用点与 r404 版相同：两页多选镜像的 Watch、HdsTabs.onChange（切
+   * 页签改变判定输入）、Home 目标页 onShown（压栈返回兜底——多选态在
+   * 被盖住期间变化时 @Watch 可能被吸收，r395/r396 教训；本方法直读
+   * @StorageProp 当前值判定）。tabBarHiddenApplied 守卫保证幂等：判定
+   * 未变不重复调控制器。
+   * 历史：r410–r416 本方法曾改道 HdsTabs 迷你栏（applyMiniBarStyle
+   * EXPAND/COLLAPSE + 按需装配 + msBarPage 通道），r417 整套删除——
+   * 迷你栏与页签栏是 56↔253.7 此消彼长的双段式（真机日志实证），变
+   * 不成单条胶囊，用户拍板回本形态，细节见各版构建日志。 */
+  private syncTabBarVisibility(): void {
+    const hide: boolean = (this.selectedTab === 0 && this.barMultiSelect) ||
+      (this.selectedTab === 1 && this.barFilesMultiSelect);
+    if (hide === this.tabBarHiddenApplied) {
+      return;
+    }
+    this.tabBarHiddenApplied = hide;
+    if (hide) {
+      this.tabsController.applyHideAnimation(HdsAnimationMode.SCROLL_ANIMATION);
+    } else {
+      this.tabsController.applyShowAnimation(HdsAnimationMode.SCROLL_ANIMATION);
+    }
   }
 
   /**
@@ -428,6 +504,61 @@ struct MainTabs {
     }.padding({ left: 16, right: 16 }).width('100%').height('100%').alignItems(VerticalAlign.Center)
   }
 
+  /** r405：标题行按页签分派（Home 目标页标题栏 stackBuilder 托管）：首页走
+   * homeBarTitleRow、文件走 filesBarTitleRow。selectedTab 是 @State 且
+   * hideTitleBar 同读它，切页签时本构建器随之重渲染换行 */
+  @Builder
+  private tabBarTitleRow() {
+    if (this.selectedTab === 1) {
+      this.filesBarTitleRow();
+    } else {
+      this.homeBarTitleRow();
+    }
+  }
+
+  /**
+   * r405：文件页标题行（与 homeBarTitleRow 同托管位置、同材质配方）——
+   * 文件页原自有页眉在内容区，组件级 systemMaterial 在内容区不渲染
+   * （r403pre 真机实证），故整行搬进本托管标题栏：非多选态「文件」标题 +
+   * 「多选」钮；多选态「已选 N 个」+ 全选 / 取消全选钮。状态本体归
+   * FilesTab：渲染读镜像（barFilesMultiSelect / barFilesSelectedCount /
+   * barFilesAllSelected），点按经计数信号回 FilesTab 消费
+   * （'filesMultiEnterSignal' 进多选、'filesSelectAllSignal' 转
+   * FileListView 的全选切换），与首页 bumpHomeSignal 桥同构（同一自增
+   * 方法、只换键名）。「多选」钮用普通 Button 而非首页的 Chip：文件页原
+   * 页眉即 Button 形态，配方（描边 / 内距 / 高 / 圆角 / 字号 / 底透明 /
+   * systemMaterial THIN 链尾）与首页全选钮逐项一致。
+   * 全选钮 enabled 取舍：首页版按可见数（barVisibleCount）禁用半透，
+   * 文件页没有现成的可见数桥，本版常启用、不挂 enabled / opacity——
+   * FileListView 对空可见列表的全选切换是无操作（isAllSelected 空表恒
+   * false → selectAll 只映射空表），点按无副作用，不为此新造桥。
+   */
+  @Builder
+  private filesBarTitleRow() {
+    Row({ space: 8 }) {
+      if (this.barFilesMultiSelect) {
+        Text(`已选 ${this.barFilesSelectedCount} 个`).fontSize(20).fontWeight(FontWeight.Bold)
+          .fontColor(Theme.text()).layoutWeight(1)
+        Button(this.barFilesAllSelected ? '取消全选' : '全选').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40)
+          .borderRadius(20).fontSize(13).fontColor(Theme.text())
+          .backgroundColor(Color.Transparent)
+          .systemMaterial(Theme.immersive(uiMaterial.ImmersiveStyle.THIN))
+          .onClick(() => {
+            this.bumpHomeSignal('filesSelectAllSignal');
+          })
+      } else {
+        Text('文件').fontSize(20).fontWeight(FontWeight.Bold).fontColor(Theme.text()).layoutWeight(1)
+        Button('多选').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40)
+          .borderRadius(20).fontSize(13).fontColor(Theme.text())
+          .backgroundColor(Color.Transparent)
+          .systemMaterial(Theme.immersive(uiMaterial.ImmersiveStyle.THIN))
+          .onClick(() => {
+            this.bumpHomeSignal('filesMultiEnterSignal');
+          })
+      }
+    }.padding({ left: 16, right: 16 }).width('100%').height('100%').alignItems(VerticalAlign.Center)
+  }
+
   /**
    * r364：首页分段行（标题栏 content.bottomBuilder 托管；r366 起在 Home
    * 目标页标题栏，高 44 = r363
@@ -437,19 +568,45 @@ struct MainTabs {
    * 信号送回 HomeTab 落状态，HomeTab 回发布 'homeBarSegmentIndex' 对齐
    * 选中态（点按当下 $$ 绑定已先行本地对齐）。轨道在 44 高内顶对齐
    * （Column 默认起始对齐），与页内时代轨道贴行首、下方留 8 一致。
+   * r405：非首页页签渲染空（分段是首页专属）。
+   * r406：bottomBuilder 高度改按页签取（首页 44 / 其余 0，见 titleBar 处
+   * r406 注），r405 的 44vp 透明空带随之消除；本构建器非首页渲染空不变。
    */
   @Builder
   private homeBarSegmentRow() {
     Column() {
-      SegmentButton({
-        options: this.homeSegmentOptions,
-        selectedIndexes: $homeSegmentIndexes,
-        onItemClicked: (index: number) => {
-          AppStorage.setOrCreate<number>('homeSegmentRequestIndex', index);
-          this.bumpHomeSignal('homeSegmentRequestSignal');
-        }
-      })
+      if (this.selectedTab === 0) {
+        SegmentButton({
+          options: this.homeSegmentOptions,
+          selectedIndexes: $homeSegmentIndexes,
+          onItemClicked: (index: number) => {
+            AppStorage.setOrCreate<number>('homeSegmentRequestIndex', index);
+            this.bumpHomeSignal('homeSegmentRequestSignal');
+          }
+        })
+      }
     }.padding({ left: 16, right: 16 }).width('100%').height('100%')
+  }
+
+  /** 悬浮栏样式组装（原 homeTabsContent 里的内联字面量抽成方法；build 期
+   * 调用，内部读的 bottomInsetVp 仍是渲染依赖，语义与内联时一致）。
+   * 浮动样式 + 真材质：材质走 HDS 的 SystemMaterialParams（类型 IMMERSIVE、
+   * 档位映射设置里的沉浸光感厚度，见 Theme.hdsBarMaterialParams）。
+   * r417：r410–r416 的 miniBar 字段整段删除（迷你栏路线推翻，见文件头
+   * r417 注），样式回到 r404 时代的纯页签栏配置。 */
+  private tabsFloatingStyle(): HdsTabsFloatingStyle {
+    return {
+      // 胶囊左右各留 24vp（与 r279 / BrowserLite 底栏一致）
+      barSideMargin: 24,
+      // 栏离底部 = max(底部避让, 28) + 8vp，停在系统小横条上方，不重叠不掉出
+      barBottomMargin: Math.max(this.bottomInsetVp, 28) + 8,
+      // 浮动栏的底部渐变遮罩：设成透明，避免蒙白栏下方页面内容（同 r279 的 maskColor 处理）
+      gradientMask: { maskColor: Color.Transparent },
+      // 光效颜色（HdsTabsFloatingStyle.lightColor，“Sets light color”）：设选中蓝，
+      // 点页签时蓝光沿栏流向被点页签，与奇妙下载录屏的光色一致（r281 新增，待真机验证）
+      lightColor: '#007AFF',
+      systemMaterialEffect: Theme.hdsBarMaterialParams()
+    };
   }
 
   /**
@@ -480,20 +637,8 @@ struct MainTabs {
     }
     // 悬浮形态：盖在内容区之上（与 r279 几何一致，底部补偿不用收）
     .barOverlap(true)
-    // 浮动样式 + 真材质：材质走 HDS 的 SystemMaterialParams（类型 IMMERSIVE、
-    // 档位映射设置里的沉浸光感厚度，见 Theme.hdsBarMaterialParams）
-    .barFloatingStyle({
-      // 胶囊左右各留 24vp（与 r279 / BrowserLite 底栏一致）
-      barSideMargin: 24,
-      // 栏离底部 = max(底部避让, 28) + 8vp，停在系统小横条上方，不重叠不掉出
-      barBottomMargin: Math.max(this.bottomInsetVp, 28) + 8,
-      // 浮动栏的底部渐变遮罩：设成透明，避免蒙白栏下方页面内容（同 r279 的 maskColor 处理）
-      gradientMask: { maskColor: Color.Transparent },
-      // 光效颜色（HdsTabsFloatingStyle.lightColor，“Sets light color”）：设选中蓝，
-      // 点页签时蓝光沿栏流向被点页签，与奇妙下载录屏的光色一致（r281 新增，待真机验证）
-      lightColor: '#007AFF',
-      systemMaterialEffect: Theme.hdsBarMaterialParams()
-    })
+    // 浮动样式 + 真材质（组装见 tabsFloatingStyle）
+    .barFloatingStyle(this.tabsFloatingStyle())
     // 只点按切页签：关掉内容区滑动切页。切换动画时长 300ms（r281：原为 0，
     // 会把选中光效的流动动画一并压掉；300 与奇妙下载录屏里光效时长一致）
     .scrollable(false)
@@ -519,6 +664,10 @@ struct MainTabs {
         this.bumpHomeSignal('homeShownTick');
       }
       this.selectedTab = index;
+      // r404：切页签改变了判定输入（当前页签变了）→ 校准页签栏显隐
+      // （r417 恢复隐藏版）。多选页签切走时各页随即经退出信号关多选、镜像 Watch
+      // 还会再校准一次，守卫保证不重复调控制器
+      this.syncTabBarVisibility();
     })
     .width('100%').height('100%')
     // r370：底色表达式显式读 themeTick（与 Home 目标页底色同款）——原先只调
@@ -560,6 +709,9 @@ struct MainTabs {
       // selectedTab 绑 hideTitleBar（仅首页页签显示本栏，与 r364 根
       // Navigation 时代同一绑定式）；隐藏时栏的布局预留一并撤掉，非首页
       // 页签回到其 r363 几何（页眉各自按 topInsetVp 避让状态栏）。
+      // r405：文件页签也显示本栏——文件页自有页眉已整行删去、标题行搬入
+      // 本栏由 stackBuilder 按页签分派到 filesBarTitleRow，不构成双页眉；
+      // 浏览 / 设置仍隐藏，页眉各自按 topInsetVp 避让如旧。
       // r367 修复二（穿栏）：r366 的 .ignoreLayoutSafeArea(SYSTEM, TOP)
       // 真机未让内容钻到栏下（用户实证「还是没有透出来」），本版撤掉它，
       // 改走 icehomura safe-area 篇 §8.1 的真实工程配方：titleBar 的 style
@@ -586,28 +738,47 @@ struct MainTabs {
       // backgroundColor 走 CommonMethod 基类属性（openharmony common.d.ts），
       // 非 HDS 专有字段。表达式里读 themeTick（BrowserLite 同款式），切主题
       // 时随本页主题监听自增重算、即时跟色。仅 Home 分支刷，其它目标页不动。
+      // r422：本栏改走系统渐变模糊（应用市场「探索」页同款，HGhubX 已真机
+      // 验证的配方）：scrollEffectType 换 IMMERSIVE_GRADIENT_BLUR（静止
+      // 全透明、滚动后标题栏自状态栏区域起渐变模糊，栏高 + maskExtraHeight
+      // 默认 32vp 羽化）+ blurStrategy ENABLE + enableComponentSafeArea
+      // false——内容不再预留栏的组件安全区、从 y=0 铺起从栏下穿过（此前
+      // r367–r370「穿栏」未成的真因正是本字段为 true，与 expandSafeArea
+      // 无关）；originalStyle / scrollEffectStyle 双透明随之撤除（渐变档
+      // 用系统默认双态：静止透明、滚动材质模糊，强行指定底色会压住渐变
+      // 过渡）。内容侧的栏高补偿改由各页签自理：首页列表内占位行（HomeTab
+      // barSpacerH）、文件页体顶部占位（FileListView barTopInset）；浏览 /
+      // 设置页签本栏隐藏、无预留可言，页眉仍各自按 topInsetVp 避让如旧。
+      // 滚动联动靠目标页 bindToScrollable([TabScrollers 两实例])——官方
+      // 推荐的绑定方式，嵌套在 HdsTabs 里的 List 也能被精确绑定。
       HdsNavDestination() {
         this.homeTabsContent()
       }.titleBar({
         avoidLayoutSafeArea: true,
-        enableComponentSafeArea: true,
+        enableComponentSafeArea: false,
         style: {
           systemMaterialEffect: Theme.titleBarMaterialParams(),
-          scrollEffectOpts: { enableScrollEffect: true, scrollEffectType: ScrollEffectType.COMMON_BLUR },
-          originalStyle: { backgroundStyle: { backgroundColor: Color.Transparent } },
-          scrollEffectStyle: { backgroundStyle: { backgroundColor: Color.Transparent } }
+          scrollEffectOpts: { enableScrollEffect: true, scrollEffectType: ScrollEffectType.IMMERSIVE_GRADIENT_BLUR },
+          blurStrategy: BlurStrategy.ENABLE
         },
         content: {
-          stackBuilder: () => { this.homeBarTitleRow(); },
+          stackBuilder: () => { this.tabBarTitleRow(); },
           bottomBuilder: {
             builder: () => { this.homeBarSegmentRow(); },
-            height: 44,
+            // r406：高度按页签取——首页 44（分段行），其余 0：r405 时固定 44、
+            // 非首页分段渲染空，文件页标题行与搜索框之间压出一条 44vp 透明
+            // 空白带（用户截图报障）。selectedTab 是 @State、与 hideTitleBar
+            // 同款反应式读法，切换时高度随之重算
+            height: this.selectedTab === 0 ? 44 : 0,
             showType: BottomBuilderShowType.DIRECTLY_SHOW
           }
         }
       })
-      .hideTitleBar(this.selectedTab !== 0)
+      .hideTitleBar(this.selectedTab !== 0 && this.selectedTab !== 1)
       .hideBackButton(true)
+      // r422：把首页 / 文件页两个 List 绑给本目标页——标题栏的系统滚动
+      // 效果（渐变模糊）按这对 Scroller 的偏移同步（见上方 r422 注）
+      .bindToScrollable([TabScrollers.home, TabScrollers.files])
       .backgroundColor(this.themeTick >= 0 ? Theme.background() : Theme.background())
       .onBackPressed(() => {
         if (this.handleRootBack()) {
@@ -645,6 +816,9 @@ struct MainTabs {
         // 消费之后：HomeTab 的 shown 重同步（含分段请求补消费）在切页签
         // 发起之后跑。
         this.bumpHomeSignal('homeShownTick');
+        // r404：从压栈页返回 → 按当前页签与两页多选镜像校准页签栏显隐
+        // （兜底点，理由见 syncTabBarVisibility 注）
+        this.syncTabBarVisibility();
       })
       .onHidden(() => {
         // r394（追加）：Home 被压栈页盖住（跳首页落定后用户又点进了某个

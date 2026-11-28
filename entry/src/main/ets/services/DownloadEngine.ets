@@ -1019,6 +1019,20 @@ export class DownloadEngine {
     await this.startTask(taskId);
   }
 
+  /**
+   * r401（用户定点授权的唯一破例）：把内存里任务的下载地址换掉并落库。
+   * 失败任务重试前重抓新鲜直链用——引擎只认内存对象的 url，只写库的话
+   * 本次会话重试仍拿旧链接，故换链必须经这里改内存对象再 persistTask。
+   */
+  async updateTaskUrl(taskId: string, newUrl: string): Promise<void> {
+    const task: DownloadTaskInfo | undefined = this.tasks.get(taskId);
+    if (!task || newUrl.length === 0 || newUrl === task.url) {
+      return;
+    }
+    task.url = newUrl;
+    await this.persistTask(task);
+  }
+
   /** 把任务的文件移到另一个目录（同沙箱内） */
   async moveTask(taskId: string, newDirName: string): Promise<boolean> {
     const task: DownloadTaskInfo | undefined = this.tasks.get(taskId);
