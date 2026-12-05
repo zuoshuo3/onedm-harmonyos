@@ -1,7 +1,7 @@
 /**
  * 首页签（r254 布局改版新增，任务列表逻辑从 DownloadList 改过来，引擎与服务原样复用）。
  * 顶部“首页”大标题 + 右侧多选 / 搜索 / ⋮；下方“下载中 / 已完成”分段切换；
- * 任务卡片 = 视频图标 + 文件名 + 进度条 +“总大小 · 剩余时间 速度”+ 右侧暂停按钮；
+ * 任务卡片 = 视频图标 + 文件名 + 进度条 + 副文案（已下载 · 分片 / 总大小，行尾单挂速度）+ 右侧暂停按钮；
  * 右下角蓝色圆形 + 号悬浮按钮，点开底部“选择下载方式”——只放真正能用的四项
  * （URL链接、M3U8链接、抖音/小红书/YouTube解析、FTP下载；磁力/种子/RTSP 精简版做不了，按要求不出现在列表里）。
  * 任务卡片长按弹磨砂玻璃菜单：多选、暂停下载/继续/重试、详细信息、删除任务。
@@ -11,6 +11,7 @@ import promptAction from '@ohos.promptAction';
 import pasteboard from '@ohos.pasteboard';
 import window from '@ohos.window';
 import display from '@ohos.display';
+import motion from '@ohos.multimodalAwareness.motion';
 import common from '@ohos.app.ability.common';
 import fs from '@ohos.file.fs';
 import { systemShare } from '@kit.ShareKit';
@@ -28,13 +29,13 @@ import { HlsDownloader } from '../services/HlsDownloader';
 import { SettingsStore } from '../services/SettingsStore';
 import { Scheduler } from '../services/Scheduler';
 import { Theme } from '../services/Theme';
-import { TabScrollers } from '../services/TabScrollers';
+import { TabScrollers, HOME_BAR_BOTTOM_HEIGHT, TabBarScrollHideTracker } from '../services/TabScrollers';
 import { DownloadTaskInfo, ProgressEvent, TaskStatus } from '../models/DownloadTask';
 import { TwitterResolver, TwitterVideo } from '../services/TwitterResolver';
 import { ShareParser, ShareParseResult, ShareCandidate, DouyinShareTarget } from '../services/ShareParser';
 import { formatSize, isTwitterStatusUrl, sanitizeFileName, maskUrlPassword } from '../utils/UrlUtils';
 import { RegrabHost, RegrabResult, RegrabFn } from '../components/RegrabHost';
-import { buildMsBarContent, MsBarParams, MultiSelectBarContent } from '../components/MultiSelectBarDialog';
+import { buildMsBarContent, MsBarParams, MultiSelectBarHost, MS_BAR_SWAP_DELAY_MS } from '../components/MultiSelectBarDialog';
 import { PublicDownloadDir } from '../services/PublicDownloadDir';
 import { logInfo, logWarn } from '../utils/Logger';
 import { NewDownloadDialog, DeleteConfirmDialog, ShareParseDialog, ShareResultDialog } from '../components/TaskDialogs';
@@ -199,8 +200,12 @@ export struct HomeTab {
    * 本页（见 onHomeSegmentRequestSignal），本页把分段下标与计数经
    * 'homeBarSegmentIndex' / 'homeDlCount' / 'homeCompCount' 发布给标题栏
    * 渲染（见 syncSegmentButton）。本页内不再有分段组件。 */
-  /** 搜索框是否展开 */
-  @State searching: boolean = false;
+  /** r430：搜索关键词仍为本页状态本体——过滤口径不变（visibleTasks 读
+   * 本字段）；写入方改标题栏搜索行：栏内输入/✕ 清空写 AppStorage
+   * 'homeKeyword'，本页经 barHomeKeyword 镜像 Watch 落本字段（见
+   * onBarHomeKeywordChanged）。原页内展开态 searching 与标题行 🔍 钮
+   * 一并删除（搜索框改常驻标题栏 bottomBuilder，见 MainTabs 的
+   * homeBarSearchRow） */
   @State searchKeyword: string = '';
   /** r355：tasks 变更版本号——本页改 tasks 的路径是封闭集（三个引擎监听 +
    * themeListener + aboutToAppear），每处改完自增，供 visibleTasks / 计数缓存判失效。
@@ -224,6 +229,78 @@ export struct HomeTab {
   @Watch('onMultiSelectChanged') @State multiSelect: boolean = false;
   /** r364：选中集每次整表重赋值都经此 Watch 把计数发布给标题栏（本页所有写入点均为整表赋值，无漏报） */
   @Watch('onSelectedTasksChanged') @State selectedTaskIds: string[] = [];
+  /** r447：滑动多选会话态（多选态下在列表上纵向拖动连续选/取消，照参考
+   * 文件管理器；驱动见 List 上的 PanGesture 与 dragSel* 方法）——active：
+   * 本次拖动是否在行上起手（起手不在行上整段惰性）；select：方向由起手
+   * 行定（未选→全程选、已选→全程取消）；startId：起手行（收尾守卫用）；
+   * lastY：上次事件的全局 Y（与本次 Y 构成区段扫掠，防快速拖动跳行）；
+   * visited：本次拖动已处理过的行（回拖不重复应用） */
+  private dragSelActive: boolean = false;
+  private dragSelSelect: boolean = true;
+  private dragSelStartId: string = '';
+  private dragSelLastY: number = 0;
+  private dragSelVisited: Set<string> = new Set<string>();
+  /** r447：滑动多选收尾时记下的起手行 click 守卫——若框架在手势收尾后
+   * 仍把这次触摸的 click 派给起手行卡片，onClick 命中守卫即跳过一次
+   * （否则刚应用的方向会被点按切换翻回去）；守卫由下一次 List 触摸
+   * Down 无条件清除，不会误伤后续真实点按 */
+  private dragSelClickGuard: string = '';
+  /** r448：滑动多选边缘自动滚动会话态——fingerY：最近一次手势事件的
+   * 手指全局 Y（手指停在边缘区时手势事件停发，定时器靠它判定方向与
+   * 步长）；lastIdx：最近应用行在当前可见序中的下标（自动滚动时内容
+   * 在静止手指下移动，靠下标区间补齐被位移带过的行）；listTop /
+   * listBottom：List 本体全局纵区段（List.onAreaChange 实测，0 = 未知、
+   * 自动滚动不启用）；autoTimer：边缘滚动定时器 id（-1 = 未跑） */
+  private dragSelFingerY: number = 0;
+  private dragSelLastIdx: number = -1;
+  private dragSelListTop: number = 0;
+  private dragSelListBottom: number = 0;
+  private dragSelAutoTimer: number = -1;
+  /** r448：边缘自动滚动到头检测——autoPrevOffset：上一 tick 滚动前
+   * 的列表偏移；autoStuckArm：已发过至少一次滚动（下一 tick 若偏移
+   * 纹丝不动即判定到头停表） */
+  private dragSelAutoPrevOffset: number = 0;
+  private dragSelAutoStuckArm: boolean = false;
+  /** r449：智感握姿（用户拍板「握姿优先」路线）——订阅 multimodalAwareness
+   * motion 的 holdingHandChanged：左手握持 → + 号 FAB 滑到左下，右手握持
+   * → 回右下；双手 / 未握持 / 未知保持当前侧不抖动。该事件无初始值查询
+   * 接口，未收到事件前恒默认右下。订阅幂等（aboutToAppear 与 onHomeShown
+   * 共用，与 attachEngineListeners 同生命周期口径）；权限缺失 / 设备不
+   * 支持（801）时订阅抛错被吞、静默降级，FAB 恒右下、无崩溃。
+   * fabShiftX：FAB 在 BottomEnd 基准位（右 margin 16）之上的横向平移量，
+   * 左侧落点是右侧的镜像：位移 = -(栈宽 − 盘宽 56 − 两侧 margin 16×2)；
+   * 栈宽由根 Stack.onAreaChange 实测（fabStackWidth，0 = 未知时不平移） */
+  @State fabLeft: boolean = false;
+  @State fabShiftX: number = 0;
+  private fabStackWidth: number = 0;
+  private fabHandSubbed: boolean = false;
+  private holdingHandListener: (status: motion.HoldingHandStatus) => void = (status: motion.HoldingHandStatus): void => {
+    if (status === motion.HoldingHandStatus.LEFT_HAND_HELD) {
+      this.setFabSide(true);
+    } else if (status === motion.HoldingHandStatus.RIGHT_HAND_HELD) {
+      this.setFabSide(false);
+    }
+  };
+  /** r452：FAB 显隐与页签栏同步（推翻 r450 的独立滚动链）——r450 时
+   * FAB 由任务 List 的 onScrollStart / onScrollStop 独立驱动（起滚即
+   * 藏、停滚即现），与 r451 页签栏的方向隐藏（下滑藏、上滑现）步调
+   * 不一：下滑停滚后栏还藏着、FAB 却独自浮现，上滑时栏已回、FAB 还
+   * 藏着（用户报「悬浮蓝色加号按钮和底部导航栏不同步」）。本版撤掉
+   * FAB 自己的滚动门，显隐改与页签栏共用同一状态：本体 if 条件 =
+   * !multiSelect（r276 最高优先，不变）&& !fabBarHidden；fabBarHidden
+   * 是 'tabBarScrollHidden' 桥的镜像（与 MainTabs 同式 @StorageProp
+   * 消费同一本体），由本页的 TabBarScrollHideTracker 写入——下滑达
+   * 阈值两者同藏、上滑达阈值（滚动中即可）两者同现、到顶同显。显隐
+   * 转场仍是本体 200ms 透明度淡变，与栏的原生动画读作同一动作。
+   * r453：撤除 r450 的静止自动变淡（用户「我不要自动变淡」）——
+   * fabDimmed 状态与变淡计时整套删除，FAB 可见时恒实心（opacity 1） */
+  @StorageProp('tabBarScrollHidden') fabBarHidden: boolean = false;
+  /** r451：底部页签栏滚动隐藏跟踪器（下滑隐藏 / 上滑出现，判定与阈值
+   * 见 TabScrollers 的 TabBarScrollHideTracker 注）——任务 List 的
+   * onDidScroll 喂当前 offset，多选期间 suppressed 让位多选规则；
+   * 结果写 'tabBarScrollHidden' 桥：MainTabs 据此显隐页签栏，r452 起
+   * 本页亦以同桥镜像（fabBarHidden）驱动 FAB 显隐，两者同源同步 */
+  private barScrollHide: TabBarScrollHideTracker = new TabBarScrollHideTracker();
   /** r291：退出多选信号（MainTabs.onBackPress 在多选时自增 'homeMultiExit' 并消费返回手势，本页收到后退出多选） */
   @StorageProp('homeMultiExit') @Watch('onHomeMultiExitSignal') homeMultiExit: number = 0;
   /** r404：底部避让高度（与 MainTabs 同键同默认值）——多选操作条下移到页签栏
@@ -233,7 +310,9 @@ export struct HomeTab {
   @StorageProp('multiSelectExitSignal') @Watch('onTabSwitchMultiExitSignal') multiSelectExitSignal: number = 0;
   /** r364：标题栏托管桥——MainTabs 根标题栏的点按经下列信号键回到本页（r353 同款
    * lastValue 守卫：@StorageProp 初次同步也会触发 Watch，值未变直接返回） */
-  @StorageProp('homeSearchToggleSignal') @Watch('onHomeSearchToggleSignal') homeSearchToggleSignal: number = 0;
+  /** r430：标题栏搜索行的关键词桥（与 FileListView 的 barKeyword 同构）：
+   * 栏侧写 AppStorage 'homeKeyword' 本体，本页 Watch 落 searchKeyword */
+  @StorageProp('homeKeyword') @Watch('onBarHomeKeywordChanged') barHomeKeyword: string = '';
   @StorageProp('homeMultiSelectToggleSignal') @Watch('onHomeMultiSelectToggleSignal') homeMultiSelectToggleSignal: number = 0;
   @StorageProp('homeMoreMenuSignal') @Watch('onHomeMoreMenuSignal') homeMoreMenuSignal: number = 0;
   @StorageProp('homeSelectAllSignal') @Watch('onHomeSelectAllSignal') homeSelectAllSignal: number = 0;
@@ -250,7 +329,6 @@ export struct HomeTab {
    * 读 EntryAbility 静态字段兜底，两路共用同一消费方法、先清后做只消费一次 */
   @StorageProp('notifyOpenAction') @Watch('onNotifyOpenSignal') notifyOpenAction: string = '';
   private lastHomeShownTick: number = 0;
-  private lastSearchSignal: number = 0;
   private lastMultiSignal: number = 0;
   private lastMoreSignal: number = 0;
   private lastSelectAllSignal: number = 0;
@@ -364,6 +442,32 @@ export struct HomeTab {
   private onMultiSelectChanged(): void {
     AppStorage.setOrCreate<boolean>('homeMultiSelect', this.multiSelect);
     this.syncMsBarDialog();
+    // r446：宿主挂载时序（闸门见 msHostShown 字段注）——每次状态变化先
+    // 作废待发延时；进多选重新排队（回调内复查 multiSelect，期间已退
+    // 出则不挂），退多选即刻撤挂（页签栏的恢复动画随 AppStorage 写在
+    // 同一传播拍触发、在已空出的栏位里播，两栏不再重叠）
+    if (this.msHostTimer >= 0) {
+      clearTimeout(this.msHostTimer);
+      this.msHostTimer = -1;
+    }
+    if (this.multiSelect) {
+      this.msHostTimer = setTimeout(() => {
+        this.msHostTimer = -1;
+        if (this.multiSelect) {
+          this.msHostShown = true;
+        }
+      }, MS_BAR_SWAP_DELAY_MS);
+    } else {
+      this.msHostShown = false;
+      // r447：退多选时作废可能残留的滑动多选会话（防信号路径中途退出
+      // 多选时拖动状态跨会话残留）
+      this.dragSelActive = false;
+      this.dragSelStartId = '';
+      this.dragSelVisited.clear();
+      // r448：退多选同时停边缘自动滚动并复位下标
+      this.dragSelAutoStop();
+      this.dragSelLastIdx = -1;
+    }
   }
 
   /** r406：多选操作条弹窗（内容见 MultiSelectBarDialog；盒子落在页签栏
@@ -371,6 +475,12 @@ export struct HomeTab {
    * 弹窗选项不再带 systemMaterial（真机不画盒面） */
   private msBarContent: ComponentContent<MsBarParams> | null = null;
   private msBarShown: boolean = false;
+  /** r446：页内操作条宿主的挂载闸门（与 multiSelect 本体分开）——进多选
+   * 先等页签栏隐藏动画走完（MS_BAR_SWAP_DELAY_MS）再置 true 挂载，退
+   * 多选即刻置 false 撤挂；驱动见 onMultiSelectChanged，时序定案见
+   * MultiSelectBarDialog 的 MS_BAR_SWAP_DELAY_MS 注 */
+  @State msHostShown: boolean = false;
+  private msHostTimer: number = -1;
   /** r406：弹窗三钮的动作信号（内容组件先写 'homeMsBarActionName' 再自增本键） */
   @StorageProp('homeMsBarActionSignal') @Watch('onHomeMsBarActionSignal') homeMsBarActionSignal: number = 0;
   private lastMsBarActionSignal: number = 0;
@@ -380,7 +490,7 @@ export struct HomeTab {
       // r410 实验期断开：操作条改住 HdsTabs 迷你栏（MainTabs 的 miniBar 驱动，
       // 内容组件与桥不变），弹窗不再打开；openMsBarDialog 保留原样作回退
       // r417 定版：操作条改页内直挂（build 根 Stack 底部的
-      // MultiSelectBarContent），弹窗路径继续休眠作回退、本方法仍不打开
+      // MultiSelectBarHost），弹窗路径继续休眠作回退、本方法仍不打开
       return;
     }
     this.closeMsBarDialog();
@@ -494,19 +604,14 @@ export struct HomeTab {
     this.publishBarSelection();
   }
 
-  /** r364：标题栏搜索钮（动作体与原页内搜索钮 onClick 逐字一致） */
-  private onHomeSearchToggleSignal(): void {
-    if (this.homeSearchToggleSignal === this.lastSearchSignal) {
-      return;
-    }
-    this.lastSearchSignal = this.homeSearchToggleSignal;
-    this.searching = !this.searching;
-    if (!this.searching) {
-      this.searchKeyword = '';
-    } else {
-      // r422：搜索行已随列表成为首部 ListItem（见 build），打开时把列表
-      // 回滚到顶，输入行才落在视口首位；关闭时不滚、列表位置不动
-      TabScrollers.home.scrollEdge(Edge.Top);
+  /** r430：标题栏搜索框的关键词到达 → 落本页 searchKeyword（与原页内
+   * 搜索框 onChange 的落点逐项一致：只落状态，过滤由 visibleTasks 读
+   * 本字段现算）。同值不落（本页在 aboutToAppear 的发布会让镜像同值
+   * 到达，无副作用）。原 onHomeSearchToggleSignal（🔍 钮切换展开态）
+   * 随钮与页内搜索行一并删除 */
+  private onBarHomeKeywordChanged(): void {
+    if (this.barHomeKeyword !== this.searchKeyword) {
+      this.searchKeyword = this.barHomeKeyword;
     }
   }
 
@@ -613,6 +718,57 @@ export struct HomeTab {
     Theme.onThemeChanged(this.themeListener);
   }
 
+  /** r449：FAB 侧位落定——侧位变了才重算平移量（滑动动画由 FAB 本体的
+   * .animation 修饰符承担，见 build 里 FAB 的 translate + animation） */
+  private setFabSide(left: boolean): void {
+    if (this.fabLeft === left) {
+      return;
+    }
+    this.fabLeft = left;
+    this.updateFabShift();
+  }
+
+  /** r451：任务 List 滚动回调（List.onDidScroll）——把当前 offset 喂
+   * 页签栏隐藏跟踪器；offset 直读 Scroller 本体（与拖选边缘自动滚动
+   * 同一读法），多选态作 suppressed 传入 */
+  private onBarScrollFeed(): void {
+    this.barScrollHide.feed(TabScrollers.home.currentOffset().yOffset, this.multiSelect);
+  }
+
+  /** r449：按当前侧位与实测栈宽算 FAB 平移量（栈宽未知时恒 0、不乱跳；
+   * 根 Stack 尺寸变化时也会经 onAreaChange 回调到这里重算） */
+  private updateFabShift(): void {
+    this.fabShiftX = (this.fabLeft && this.fabStackWidth > 88) ? -(this.fabStackWidth - 88) : 0;
+  }
+
+  /** r449：智感握姿订阅（幂等）——权限 ohos.permission.DETECT_GESTURE 已
+   * 在 module.json5 声明（system_grant、无需运行时申请）；订阅失败
+   * （201 权限 / 801 设备不支持）只记一条日志并降级，FAB 保持默认右下 */
+  private subscribeHoldingHand(): void {
+    if (this.fabHandSubbed) {
+      return;
+    }
+    try {
+      motion.on('holdingHandChanged', this.holdingHandListener);
+      this.fabHandSubbed = true;
+    } catch (e) {
+      logWarn(`r449: holdingHandChanged subscribe failed (${(e as BusinessError).code}), FAB stays bottom-right`);
+    }
+  }
+
+  /** r449：摘除智感握姿订阅（aboutToDisappear 调用，失败静默无副作用） */
+  private unsubscribeHoldingHand(): void {
+    if (!this.fabHandSubbed) {
+      return;
+    }
+    this.fabHandSubbed = false;
+    try {
+      motion.off('holdingHandChanged', this.holdingHandListener);
+    } catch (e) {
+      // 摘除失败无副作用，静默
+    }
+  }
+
   /** r379：与引擎全量对齐（任务整表重取 + 版本自增 + 分段计数回发布） */
   private resyncFromEngine(): void {
     this.tasks = this.engine.getAllTasks();
@@ -629,6 +785,10 @@ export struct HomeTab {
     }
     this.lastHomeShownTick = this.homeShownTick;
     this.attachEngineListeners();
+    // r449：被压栈页盖住回来时重挂智感握姿订阅（幂等，与引擎监听同口径）
+    this.subscribeHoldingHand();
+    // r451：页面重新可见——页签栏滚动隐藏复位为显示
+    this.barScrollHide.reset();
     this.resyncFromEngine();
     // r406：被压栈页盖住期间操作条弹窗已在 aboutToDisappear 关掉，回来时
     // 若仍在多选态则按当前状态补开（syncMsBarDialog 幂等，已开不重开）
@@ -679,10 +839,19 @@ export struct HomeTab {
   aboutToAppear(): void {
     this.logMaterialProbe();
     AppStorage.setOrCreate<boolean>('homeMultiSelect', this.multiSelect);
+    // r451：进页时页签栏滚动隐藏复位为显示
+    this.barScrollHide.reset();
+    // r430：标题栏搜索行的桥初始对齐（与 FileListView 页签形态同规则）：
+    // 关键词按本页状态本体发布、激活标记恒撤防——进页时栏里先是占位
+    // 行，真框靠点按激活
+    AppStorage.setOrCreate<string>('homeKeyword', this.searchKeyword);
+    AppStorage.setOrCreate<boolean>('homeSearchArmed', false);
     // r364：标题栏分段初始选中态（本页 segment 是唯一状态源，启动即发布对齐）
     this.publishBarNumber('homeBarSegmentIndex', this.segment === 'completed' ? 1 : 0);
     this.resyncFromEngine();
     this.attachEngineListeners();
+    // r449：智感握姿订阅（+ 号 FAB 左右换位，失败静默降级恒右下）
+    this.subscribeHoldingHand();
     // r382：冷启动点通知进来时动作只暂存在 EntryAbility 静态字段里（AppStorage
     // 的 Watch 在挂载前写入不补发），在这里捡一次；热启动走 Watch，两路不重复
     this.consumePendingNotifyAction();
@@ -709,10 +878,16 @@ export struct HomeTab {
   }
 
   aboutToDisappear(): void {
+    // r430：栏内搜索框离页撤防（与 FileListView 同规则）
+    AppStorage.setOrCreate<boolean>('homeSearchArmed', false);
     this.engine.removeProgressListener(this.progressListener);
     this.engine.removeStatusListener(this.statusListener);
     this.engine.removeRemoveListener(this.removeListener);
     Theme.offThemeChanged(this.themeListener);
+    // r449：离页摘除智感握姿订阅（回来时 onHomeShown 幂等重挂）
+    this.unsubscribeHoldingHand();
+    // r448：离页停边缘自动滚动定时器（防会话外残留滚动）
+    this.dragSelAutoStop();
     // r406：弹窗是窗口级浮层，本页被压栈页盖住 / 销毁时必须收掉，
     // 否则会悬在别的页面上方；回来时由 onHomeShown 按多选态补开
     this.closeMsBarDialog();
@@ -852,13 +1027,18 @@ export struct HomeTab {
     return task.downloadedSize;
   }
 
-  /** 进度文案：m3u8 显示“分片 x/y · 已下载 X”，其它显示“已下载 X / 总计 Y”；下载中追加实时网速 */
+  /** 进度文案：m3u8 显示“已下载 X · 分片 x/y”，其它显示“已下载 X / 总计 Y”。
+   * r455：速度不再拼进本串——副文案 Text 带 layoutWeight + 单行省略号，串尾
+   * 元素（旧序的已下载字节、速度、剩余）会被整段截掉（用户截图：下载中卡
+   * 只剩「分片 120/388 · 已下载 …」、速度看不见）；速度改由 taskSpeedText
+   * 单独成 Text 钉在副文案行尾（见 taskCard），本串只留可截元素且把重要项
+   * 前置：已下载字节在前、分片数放尾任截 */
   private progressText(task: DownloadTaskInfo): string {
     let base = '';
     if (task.isM3u8) {
       const prog = HlsDownloader.getInstance().getSegmentProgress(task.id);
       if (prog) {
-        base = `分片 ${prog.done}/${prog.total} · 已下载 ${formatSize(this.displayDownloadedBytes(task))}`;
+        base = `已下载 ${formatSize(this.displayDownloadedBytes(task))} · 分片 ${prog.done}/${prog.total}`;
       } else {
         base = `HLS 流 · 已下载 ${formatSize(this.displayDownloadedBytes(task))}`;
       }
@@ -867,22 +1047,45 @@ export struct HomeTab {
     } else {
       base = `已下载 ${formatSize(task.downloadedSize)}`;
     }
-    if (task.status === TaskStatus.DOWNLOADING && task.speed > 0) {
-      base += ` · ${formatSize(task.speed)}/s`;
-    }
     return base;
   }
 
-  /** 剩余时间文案（秒 → “x分y秒”/“x小时y分”/“x秒”） */
-  private formatEta(seconds: number): string {
-    const s: number = Math.max(0, Math.floor(seconds));
-    if (s >= 3600) {
-      return `${Math.floor(s / 3600)}小时${Math.floor((s % 3600) / 60)}分`;
+  /** r455：卡片速度段（下载中才有）：HLS 走 hlsDisplaySpeed（事件尾部平均，
+   * 与 r384 口径一致）、其它走 task.speed；无速度（0 或非下载中）回空串，
+   * taskCard 据此决定是否挂行尾速度 Text。速度独立成 Text、不带
+   * layoutWeight，行宽再紧也按固有宽全显，永不吃省略号。
+   * r459：格式改紧凑（见 formatSpeedCompact）——中列约 190vp 内要同时放下
+   * 已下载大小 + 分片数 + 速度，r458 撤 ETA 后仍截（用户截图复证），用户
+   * 拍板「整行改紧凑格式，三项都留」，位置与卡高不动 */
+  private taskSpeedText(task: DownloadTaskInfo): string {
+    if (task.status !== TaskStatus.DOWNLOADING) {
+      return '';
     }
-    if (s >= 60) {
-      return `${Math.floor(s / 60)}分${s % 60}秒`;
+    const speed: number = task.isM3u8 ? this.hlsDisplaySpeed(task) : task.speed;
+    return speed > 0 ? this.formatSpeedCompact(speed) : '';
+  }
+
+  /** r459：卡片速度紧凑格式（仅 taskSpeedText 用，不动 formatSize 本体）：
+   * 单位单字母（B/K/M/G）、与数值无空格、/s 后缀；≥100 取整（172.7K →
+   * 173K/s、1023K/s），<100 留一位小数并去尾 .0（1.2M/s、45.5K/s、
+   * 45K/s），字节段整数（850B/s）。与 formatSize 同为 1024 进制，
+   * 量级口径与旧「172.7 KB/s」一致、仅排版收紧 */
+  private formatSpeedCompact(bytesPerSec: number): string {
+    const units: string[] = ['B', 'K', 'M', 'G'];
+    let v: number = bytesPerSec;
+    let u: number = 0;
+    while (v >= 1024 && u < units.length - 1) {
+      v = v / 1024;
+      u++;
     }
-    return `${s}秒`;
+    if (u === 0) {
+      return `${Math.round(v)}B/s`;
+    }
+    if (v >= 100) {
+      return `${Math.round(v)}${units[u]}/s`;
+    }
+    const one: string = v.toFixed(1);
+    return `${one.endsWith('.0') ? one.substring(0, one.length - 2) : one}${units[u]}/s`;
   }
 
   /** r384：HLS 卡片显示速度（字节/秒）——用进度事件采样算尾部平均：近 30 秒
@@ -907,7 +1110,7 @@ export struct HomeTab {
     return task.speed;
   }
 
-  /** 卡片副文案：总大小 · 剩余时间 速度（原版样式） */
+  /** 卡片副文案（不含速度——r455 起速度由 taskSpeedText 行尾单挂，见 taskCard） */
   private taskMetaText(task: DownloadTaskInfo): string {
     if (task.status === TaskStatus.COMPLETED) {
       return task.totalSize > 0
@@ -915,35 +1118,29 @@ export struct HomeTab {
         : `已下载 ${formatSize(task.downloadedSize)} · 已完成`;
     }
     // r384：HLS 下载中专属文案——引擎窗口速度对 HLS 恒 0、总大小恒未知，下面
-    // 的总大小分支进不去、原先只能落 progressText 的无速度无剩余文案；这里用
-    // 事件尾部平均速度，并按分片比例估算总字节与剩余时间
+    // 的总大小分支进不去、原先只能落 progressText 的文案；这里直接按分片
+    // 进度拼「已下载 · 分片」（速度由 taskSpeedText 以事件尾部平均单挂行尾）
     if (task.isM3u8 && task.status === TaskStatus.DOWNLOADING) {
       const prog = HlsDownloader.getInstance().getSegmentProgress(task.id);
-      const speed: number = this.hlsDisplaySpeed(task);
       if (prog) {
-        let base: string = `分片 ${prog.done}/${prog.total} · 已下载 ${formatSize(task.downloadedSize)}`;
-        if (speed > 0) {
-          base += ` · ${formatSize(speed)}/s`;
-          if (prog.done >= 3 && prog.total > prog.done) {
-            const estTotal: number = task.downloadedSize / prog.done * prog.total;
-            const eta: number = (estTotal - task.downloadedSize) / speed;
-            if (eta > 0) {
-              base += ` · 剩余 ${this.formatEta(eta)}`;
-            }
-          }
-        }
-        return base;
+        // r455：重要项前置，分片数放尾；速度不在串内（taskSpeedText 行尾
+        // 单挂，见 taskCard）。r458：撤掉「剩余 ETA」段——中列仅约 190vp，
+        // 已下载 + 剩余 + 分片仍塞不下、ETA 与分片数被省略号整段吃掉
+        // （用户截图「已下载 38.6 MB · … · 162.2 KB/s」），用户拍板去掉
+        // 剩余时间，分片数完整显示：已下载 X · 分片 d/t
+        // r459：紧凑格式——本串内全部空格撤除（已下载后、· 两侧、分片后、
+        // 大小内部的单位空格），定版「已下载41.0MB·分片123/388」；配合
+        // 行尾速度紧凑格式（formatSpeedCompact）、速度前分隔点去空格与
+        // 本行字号 11.5（见 taskCard），三项在中列内全显不截。仅本组合
+        // 串内处理，formatSize 本体、暂停态 progressText 逐字不动
+        return `已下载${formatSize(task.downloadedSize).replace(' ', '')}·分片${prog.done}/${prog.total}`;
       }
-      let base: string = `HLS 流 · 已下载 ${formatSize(task.downloadedSize)}`;
-      if (speed > 0) {
-        base += ` · ${formatSize(speed)}/s`;
-      }
-      return base;
+      return `HLS 流 · 已下载 ${formatSize(task.downloadedSize)}`;
     }
     if (task.status === TaskStatus.DOWNLOADING && task.speed > 0 && task.totalSize > 0) {
-      const remain: number = task.totalSize - task.downloadedSize;
-      const eta: number = remain > 0 ? remain / task.speed : 0;
-      return `总大小 ${formatSize(task.totalSize)} · 剩余 ${this.formatEta(eta)} ${formatSize(task.speed)}/s`;
+      // r455：串尾速度撤除（改行尾独立 Text，见 taskSpeedText）
+      // r458：撤掉「剩余 ETA」段（与 HLS 分支同口径，用户拍板），只留总大小
+      return `总大小 ${formatSize(task.totalSize)}`;
     }
     return this.progressText(task);
   }
@@ -1017,6 +1214,243 @@ export struct HomeTab {
     } else {
       this.selectedTaskIds = [...this.selectedTaskIds, id];
     }
+  }
+
+  /** r447：滑动多选——把一行设到目标选中态（与点按 toggleSelectTask
+   * 同一状态字段、同一整表赋值口径，计数经 onSelectedTasksChanged
+   * Watch 发布，拖动过程中操作条计数/全选态实时刷新） */
+  private setTaskSelected(id: string, select: boolean): void {
+    const has: boolean = this.selectedTaskIds.includes(id);
+    if (select === has) {
+      return;
+    }
+    if (select) {
+      this.selectedTaskIds = [...this.selectedTaskIds, id];
+    } else {
+      this.selectedTaskIds = this.selectedTaskIds.filter((x: string) => x !== id);
+    }
+  }
+
+  /** r447：滑动多选——全局 Y 命中哪一行（taskItemAreas 是 r270 起
+   * ListItem.onAreaChange 实测的全局纵区段，与手势 fingerList 的
+   * globalY 同为窗口坐标；按当前可见顺序查，行间 8vp 间隙与占位/
+   * 剪贴板行不在表内、天然不命中） */
+  private dragSelRowAt(globalY: number): string {
+    const visible: DownloadTaskInfo[] = this.visibleTasks();
+    for (const t of visible) {
+      const area: ItemArea | undefined = this.taskItemAreas.get(t.id);
+      if (area !== undefined && area.h > 0 && globalY >= area.y && globalY < area.y + area.h) {
+        return t.id;
+      }
+    }
+    return '';
+  }
+
+  /** r447：滑动多选——把 [y0, y1] 区段扫过的每一行应用当前方向
+   * （区段扫掠：快速拖动时相邻事件的 Y 跨度可超过一行高，只取当前
+   * 点会跳行；每行经 visited 保证一次拖动只处理一次、回拖不翻转） */
+  private dragSelSweep(y0: number, y1: number): void {
+    const lo: number = Math.min(y0, y1);
+    const hi: number = Math.max(y0, y1);
+    const visible: DownloadTaskInfo[] = this.visibleTasks();
+    for (const t of visible) {
+      if (this.dragSelVisited.has(t.id)) {
+        continue;
+      }
+      const area: ItemArea | undefined = this.taskItemAreas.get(t.id);
+      if (area === undefined || area.h <= 0) {
+        continue;
+      }
+      if (area.y < hi && area.y + area.h > lo) {
+        this.dragSelVisited.add(t.id);
+        this.setTaskSelected(t.id, this.dragSelSelect);
+      }
+    }
+  }
+
+  /** r448：滑动多选——全局 Y 命中行的可见序下标（dragSelRowAt 的
+   * 下标版；自动滚动时内容在静止手指下移动，靠下标定位当前行） */
+  private dragSelIndexAt(globalY: number): number {
+    const visible: DownloadTaskInfo[] = this.visibleTasks();
+    for (let i = 0; i < visible.length; i++) {
+      const area: ItemArea | undefined = this.taskItemAreas.get(visible[i].id);
+      if (area !== undefined && area.h > 0 && globalY >= area.y && globalY < area.y + area.h) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  /** r448：滑动多选——把可见序下标 [lastIdx, hitIdx] 区间内的每一行
+   * 应用当前方向（自动滚动专用补齐：内容在静止手指下位移，单靠当前
+   * 点命中会漏掉被位移带过的行；visited 仍保证每行只处理一次） */
+  private dragSelFillTo(hitIdx: number): void {
+    const visible: DownloadTaskInfo[] = this.visibleTasks();
+    if (hitIdx < 0 || hitIdx >= visible.length) {
+      return;
+    }
+    if (this.dragSelLastIdx < 0) {
+      this.dragSelLastIdx = hitIdx;
+    }
+    const lo: number = Math.min(this.dragSelLastIdx, hitIdx);
+    const hi: number = Math.max(this.dragSelLastIdx, hitIdx);
+    for (let i = lo; i <= hi; i++) {
+      const t: DownloadTaskInfo = visible[i];
+      if (!this.dragSelVisited.has(t.id)) {
+        this.dragSelVisited.add(t.id);
+        this.setTaskSelected(t.id, this.dragSelSelect);
+      }
+    }
+    this.dragSelLastIdx = hitIdx;
+  }
+
+  /** r448：多选操作条栏带高（胶囊 58 + 距底，与页内宿主 bottomMargin
+   * 同式）——列表底缘以下这段被胶囊盖住，自动滚动的底部边缘区以
+   * 胶囊顶缘为有效底界 */
+  private dragSelBandH(): number {
+    return 58 + Math.max(this.bottomInsetVp, 28) + 8;
+  }
+
+  /** r448：手指 Y 的边缘区判定——回 [方向, 步长]：方向 −1 上滚 /
+   * +1 下滚 / 0 不在区内；边缘区为列表顶缘内 64vp 与有效底界（胶囊
+   * 顶缘）上 64vp；步长随侵入深度由 2vp 线性放大到 14vp */
+  private dragSelEdge(y: number): number[] {
+    if (this.dragSelListBottom <= this.dragSelListTop) {
+      return [0, 0];
+    }
+    const topEnd: number = this.dragSelListTop + 64;
+    if (y < topEnd) {
+      const depth: number = Math.min(64, Math.max(0, topEnd - y));
+      return [-1, 2 + 12 * depth / 64];
+    }
+    const botStart: number = this.dragSelListBottom - this.dragSelBandH() - 64;
+    if (y > botStart) {
+      const depth: number = Math.min(64, Math.max(0, y - botStart));
+      return [1, 2 + 12 * depth / 64];
+    }
+    return [0, 0];
+  }
+
+  /** r448：停边缘自动滚动定时器（并复位到头检测） */
+  private dragSelAutoStop(): void {
+    if (this.dragSelAutoTimer >= 0) {
+      clearInterval(this.dragSelAutoTimer);
+      this.dragSelAutoTimer = -1;
+    }
+    this.dragSelAutoPrevOffset = 0;
+    this.dragSelAutoStuckArm = false;
+  }
+
+  /** r448：按当前手指 Y 启停边缘自动滚动（拖选起手/拖动事件时调用；
+   * 手指停在边缘区时手势事件停发，靠定时器接管滚动与应用） */
+  private dragSelAutoUpdate(): void {
+    if (!this.dragSelActive) {
+      this.dragSelAutoStop();
+      return;
+    }
+    if (this.dragSelEdge(this.dragSelFingerY)[0] !== 0) {
+      if (this.dragSelAutoTimer < 0) {
+        this.dragSelAutoTimer = setInterval(() => {
+          this.dragSelAutoTick();
+        }, 40);
+      }
+    } else {
+      this.dragSelAutoStop();
+    }
+  }
+
+  /** r448：边缘自动滚动一拍——先按当前区段表把静止手指下的行应用
+   * （含下标补齐），再滚动一步：区段表随滚动经 onAreaChange 在下一
+   * 拍前更新，一拍的滞后由下标补齐兜住；每拍步长 ≤14vp 小于一行
+   * 高，不会整行跳过。到头（偏移纹丝不动）即停表 */
+  private dragSelAutoTick(): void {
+    if (!this.dragSelActive || !this.multiSelect) {
+      this.dragSelAutoStop();
+      return;
+    }
+    const edge: number[] = this.dragSelEdge(this.dragSelFingerY);
+    if (edge[0] === 0) {
+      this.dragSelAutoStop();
+      return;
+    }
+    const offset: number = TabScrollers.home.currentOffset().yOffset;
+    if (this.dragSelAutoStuckArm && offset === this.dragSelAutoPrevOffset) {
+      this.dragSelAutoStop();
+      return;
+    }
+    this.dragSelFillTo(this.dragSelIndexAt(this.dragSelFingerY));
+    TabScrollers.home.scrollBy(0, edge[0] * edge[1]);
+    this.dragSelAutoPrevOffset = offset;
+    this.dragSelAutoStuckArm = true;
+  }
+
+  /** r448：右侧条带点按——切换点中行（与卡片点按多选分支同一路径
+   * toggleSelectTask；条带已遮住选择圈列，卡片本体不会再收到这次
+   * 点按，不会二次翻转） */
+  private dragSelTapToggle(globalY: number): void {
+    const id: string = this.dragSelRowAt(globalY);
+    if (id.length === 0) {
+      return;
+    }
+    // 新触摸先清拖选守卫（与 List 触摸 Down 清守卫同规则）
+    this.dragSelClickGuard = '';
+    this.toggleSelectTask(id);
+  }
+
+  /** r447：滑动多选起手（条带 PanGesture 识别时触发，此时手指已
+   * 移动约 5vp、与落点同行）——起手行决定整段方向并立即应用；起手
+   * 不在任何行上（间隙/占位区）则整段拖动惰性、不做任何选择 */
+  private dragSelBegin(globalY: number): void {
+    this.dragSelVisited.clear();
+    // r448：新拖动先清上一段拖选可能残留的 click 守卫（条带触摸不
+    // 经 List，List 触摸 Down 的清守卫够不着它，见 dragSelTapToggle）
+    this.dragSelClickGuard = '';
+    this.dragSelFingerY = globalY;
+    const id: string = this.dragSelRowAt(globalY);
+    if (id.length === 0) {
+      this.dragSelActive = false;
+      this.dragSelLastIdx = -1;
+      this.dragSelAutoStop();
+      return;
+    }
+    this.dragSelActive = true;
+    this.dragSelStartId = id;
+    this.dragSelSelect = !this.selectedTaskIds.includes(id);
+    this.dragSelLastY = globalY;
+    this.dragSelLastIdx = this.dragSelIndexAt(globalY);
+    this.dragSelVisited.add(id);
+    this.setTaskSelected(id, this.dragSelSelect);
+    this.dragSelAutoUpdate();
+  }
+
+  /** r447：滑动多选拖动中——扫掠上次 Y 到本次 Y 的区段 */
+  private dragSelMove(globalY: number): void {
+    if (!this.dragSelActive) {
+      return;
+    }
+    this.dragSelFingerY = globalY;
+    this.dragSelSweep(this.dragSelLastY, globalY);
+    this.dragSelLastY = globalY;
+    // r448：同步最近应用行下标（自动滚动下标补齐的起点）
+    const idx: number = this.dragSelIndexAt(globalY);
+    if (idx >= 0) {
+      this.dragSelLastIdx = idx;
+    }
+    this.dragSelAutoUpdate();
+  }
+
+  /** r447：滑动多选收尾（抬手/手势取消）——置起手行 click 守卫并清
+   * 会话态（守卫语义见 dragSelClickGuard 字段注） */
+  private dragSelFinish(): void {
+    // r448：收尾先停边缘自动滚动（抬手/取消/退多选都经此或 Watch）
+    this.dragSelAutoStop();
+    if (this.dragSelActive && this.dragSelStartId.length > 0) {
+      this.dragSelClickGuard = this.dragSelStartId;
+    }
+    this.dragSelActive = false;
+    this.dragSelStartId = '';
+    this.dragSelLastIdx = -1;
+    this.dragSelVisited.clear();
   }
 
   /** 多选是否已全选当前可见任务（可见 = 当前分段 + 搜索过滤后的列表） */
@@ -1343,6 +1777,8 @@ export struct HomeTab {
           this.showEditor = false;
         }
       }),
+      // r439：按用户决定退回 r434 之前的居中弹窗（撤 Bottom + width 100%
+      // + keyboardAvoidMode 的底页口径，与删除确认/解析结果弹窗同式）
       alignment: DialogAlignment.Center,
       autoCancel: true,
       customStyle: false,
@@ -1453,6 +1889,7 @@ export struct HomeTab {
           }
         }
       }),
+      // r439：与新建下载同退回 r434 之前的居中弹窗（撤底页口径）
       alignment: DialogAlignment.Center,
       autoCancel: true,
       customStyle: false,
@@ -1951,8 +2388,6 @@ export struct HomeTab {
       builder: GlassDialog({
         contentBuilder: () => {
           this.addSheetContent();
-        },
-        onDismiss: () => {
         }
       }),
       alignment: DialogAlignment.Bottom,
@@ -2262,10 +2697,33 @@ export struct HomeTab {
             .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
           Progress({ value: this.progressPercent(task), total: 100, type: ProgressType.Linear }).width('100%')
           Row() {
-            Text(statusText(task.status)).fontSize(12).fontColor(Theme.muted())
-            Text(this.taskMetaText(task)).fontSize(12).fontColor(Theme.muted())
+            // r457：下载中 / 已暂停两态撤状态词（用户：「把已暂停和下载中这
+            // 几个文字删除」——状态靠右侧 ▶/⏸ 钮已明示）；其余状态（等待
+            // 中 / 已完成 / 失败 / 已取消）逐字不变。行无 space、副文案带
+            // layoutWeight，撤掉后自动合拢不留空位
+            if (task.status !== TaskStatus.DOWNLOADING && task.status !== TaskStatus.PAUSED) {
+              Text(statusText(task.status)).fontSize(12).fontColor(Theme.muted())
+            }
+            // r459：HLS 下载中这一行字号降 11.5（meta 与行尾速度同步降，
+            // 其余状态恒 12）——宽度账（12sp 按字宽估）：紧凑格式后极端例
+            // 「已下载1.02GB·分片1024/2048」+「·1023K/s」约 209vp，仍超
+            // 中列实宽约 198vp（栏内 310 − 砖 48 − 间距 12×2 − 钮 40）；
+            // 降 11.5 后约 200vp 贴线全显，常见例（41.0MB / 388 分片 /
+            // 173K/s）约 181vp 有余量。位置、卡高、进度条均不动
+            Text(this.taskMetaText(task))
+              .fontSize(task.isM3u8 && task.status === TaskStatus.DOWNLOADING ? 11.5 : 12)
+              .fontColor(Theme.muted())
               .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-              .layoutWeight(1).textAlign(TextAlign.End)
+              .layoutWeight(1).textAlign(TextAlign.Start)
+            // r455：速度独立成行尾 Text（无 layoutWeight、按固有宽全显），
+            // 副文案再长也只截 taskMetaText 的尾（分片数），速度永不被截
+            // r459：速度串改紧凑格式（见 formatSpeedCompact），前置分隔点
+            // 同步去空格贴连（`·173K/s`），与 meta 内紧凑口径一致
+            if (this.taskSpeedText(task).length > 0) {
+              Text(`·${this.taskSpeedText(task)}`)
+                .fontSize(task.isM3u8 && task.status === TaskStatus.DOWNLOADING ? 11.5 : 12)
+                .fontColor(Theme.muted()).maxLines(1)
+            }
           }.width('100%')
           if (task.status === TaskStatus.FAILED && task.errorMessage.length > 0) {
             Text(task.errorMessage).fontSize(12).fontColor(Color.Red)
@@ -2303,6 +2761,12 @@ export struct HomeTab {
     .borderRadius(8)
     .onClick(() => {
       if (this.multiSelect) {
+        // r447：滑动多选收尾守卫——本次触摸若已走完一段拖选，起手行
+        // 的 click 跳过一次，防刚应用的方向被翻回（见 dragSelClickGuard）
+        if (this.dragSelClickGuard === task.id) {
+          this.dragSelClickGuard = '';
+          return;
+        }
         this.toggleSelectTask(task.id);
         return;
       }
@@ -2328,43 +2792,24 @@ export struct HomeTab {
    * 内容顶距改由 Navigation 的标题栏预留区 + Column 顶 padding 8 承担。 */
 
   /** r422：首页列表首部占位行高 = 宿主标题栏总高（状态栏避让 topInsetVp +
-   * HDS 标题行 56 + 分段 bottomBuilder 44）。r422 起 Home 目标页标题栏关
+   * HDS 标题行 56 + bottomBuilder 高）。r422 起 Home 目标页标题栏关
    * 组件安全区（enableComponentSafeArea false，见 MainTabs r422 注），
-   * 内容从 y=0 铺起，本占位把静止时首行顶到分段底缘之下（再加 List
+   * 内容从 y=0 铺起，本占位把静止时首行顶到栏底缘之下（再加 List
    * space 8 即旧「栏预留 + Column 顶 padding 8」的静止几何）；滚动时占位
    * 随列表滑走，卡片钻到栏下成为渐变模糊的作用面。标题行 56 为 HDS 标准
-   * 行高（HGhubX 同口径、已真机验证）。 */
+   * 行高（HGhubX 同口径、已真机验证）。
+   * r430：bottomBuilder 高改 HOME_BAR_BOTTOM_HEIGHT（100 = 分段区 44 +
+   * 搜索区 56，搜索框自本版起常驻栏内、见 MainTabs 的 homeBarSearchRow；
+   * 常量与栏侧声明同源共读，见 TabScrollers 的导出注）。 */
   private barSpacerH(): number {
-    return this.topInsetVp + 56 + 44;
+    return this.topInsetVp + 56 + HOME_BAR_BOTTOM_HEIGHT;
   }
 
-  /** r422：搜索行本体（原 build 布局流打头形态抽出）——列表分支作首部
-   * ListItem、空态分支置顶，两处共用。横向 16 由宿主承担（List padding /
-   * 空态包裹 padding），本行只留行内 padding（旧形态里 margin 16 + 行内
-   * padding 16 的叠加值，抽出后由宿主补 margin 的那 16）。 */
-  @Builder
-  private searchRow() {
-    Row({ space: 8 }) {
-      SymbolGlyph($r('sys.symbol.magnifyingglass')).fontSize(16).fontColor([Theme.muted()])
-      TextInput({ placeholder: '搜索任务名', text: this.searchKeyword })
-        .layoutWeight(1).height(40).backgroundColor(Color.Transparent).border({ width: 0 })
-        .fontColor(Theme.text()).placeholderColor(Theme.muted())
-        .onChange((v: string) => {
-          this.searchKeyword = v;
-        })
-      if (this.searchKeyword.length > 0) {
-        Button() {
-          SymbolGlyph($r('sys.symbol.xmark')).fontSize(14).fontColor([Theme.muted()])
-        }.border({ width: 1, color: Theme.controlBorder() }).width(28).height(28).borderRadius(14).backgroundColor(Color.Transparent)
-        .onClick(() => {
-          this.searchKeyword = '';
-        })
-      }
-    }.padding({ left: 16, right: 16 })
-    .backgroundColor(Theme.isDark() ? '#262629' : '#F2F3F5').borderRadius(20)
-  }
+  /** r430：页内 searchRow 构建器已删——搜索框改常驻标题栏
+   * bottomBuilder（MainTabs 的 homeBarSearchRow，关键词经 'homeKeyword'
+   * 桥回本页落 searchKeyword）；原行内容/度量已逐项搬进栏内行。 */
 
-  /** r422：剪贴板行本体（同 searchRow 的抽出理由）——旧形态的行内左右
+  /** r422：剪贴板行本体（原 build 布局流打头形态抽出）——旧形态的行内左右
    * padding 16 由宿主横向 16 承担，本行不再自带。 */
   @Builder
   private clipboardRow() {
@@ -2384,6 +2829,47 @@ export struct HomeTab {
     }
   }
 
+  /** r448：多选拖选条带——列表右缘 64vp 透明覆盖列（仅多选态挂载，
+   * 与 List 同 Stack 叠放、右对齐正盖选择圈列）：条带内的触摸全归
+   * 它——点按切换点中行、纵向拖动走滑动多选；条带外拖动一律是列表
+   * 本体的原生滚动，多选与滚动自此共存（分区模型，用户定版）。
+   * Tap 与 Pan 以 Exclusive 手势组仲裁：移动超 5vp 由 Pan 接管、
+   * Tap 取消；原地抬手则 Tap 命中，不会双触发 */
+  @Builder
+  private dragSelStrip() {
+    Column()
+      .width(64)
+      .height('100%')
+      .backgroundColor(Color.Transparent)
+      .gesture(
+        GestureGroup(GestureMode.Exclusive,
+          TapGesture({ count: 1 })
+            .onAction((event: GestureEvent) => {
+              if (event.fingerList.length > 0) {
+                this.dragSelTapToggle(event.fingerList[0].globalY);
+              }
+            }),
+          PanGesture({ fingers: 1, direction: PanDirection.Vertical, distance: 5 })
+            .onActionStart((event: GestureEvent) => {
+              if (event.fingerList.length > 0) {
+                this.dragSelBegin(event.fingerList[0].globalY);
+              }
+            })
+            .onActionUpdate((event: GestureEvent) => {
+              if (event.fingerList.length > 0) {
+                this.dragSelMove(event.fingerList[0].globalY);
+              }
+            })
+            .onActionEnd(() => {
+              this.dragSelFinish();
+            })
+            .onActionCancel(() => {
+              this.dragSelFinish();
+            })
+        )
+      )
+  }
+
   build() {
     Stack() {
       Column() {
@@ -2393,24 +2879,23 @@ export struct HomeTab {
         // homeBarSegmentRow）。
         // r422：本 Column 顶 padding 8 与布局流打头的条件行（搜索 / 剪贴板）
         // 一并撤除——内容改从 y=0 铺起（标题栏关组件安全区），条件行抽成
-        // searchRow / clipboardRow 构建器：有任务时作列表首部 ListItem
-        // （占位行之后），空态时在本分支置顶（见下），两处都不缺席；
-        // 加载 / 空态分支靠 barSpacerH() + 8 的顶距避开标题栏。
+        // 构建器：有任务时作列表首部 ListItem（占位行之后），空态时在本
+        // 分支置顶（见下），两处都不缺席；加载 / 空态分支靠
+        // barSpacerH() + 8 的顶距避开标题栏。
+        // r430：搜索行自本版起不在页内——改常驻标题栏 bottomBuilder
+        // （见 MainTabs 的 homeBarSearchRow），页内只剩剪贴板条件行。
 
         // 任务列表 / 空态
         if (this.loading) {
           Text('加载中…').textAlign(TextAlign.Center).layoutWeight(1).fontColor(Theme.text())
             .padding({ top: this.barSpacerH() + 8 })
         } else if (this.visibleTasks().length === 0) {
-          // r422：空态分支置顶条件行（搜索无匹配时输入行得在、零任务时剪贴板
-          // 提示是新用户主入口），与列表分支共用构建器；包裹 padding 复现
-          // 旧布局流的横向 16 与行下 8，顶距 barSpacerH() + 8 避开标题栏
+          // r422：空态分支置顶条件行（零任务时剪贴板提示是新用户主入
+          // 口），与列表分支共用构建器；包裹 padding 复现旧布局流的横
+          // 向 16 与行下 8，顶距 barSpacerH() + 8 避开标题栏。
+          // r430：搜索无匹配时输入行在标题栏常驻（栏内行），本分支不再
+          // 需要置顶搜索行
           Column() {
-            if (this.searching) {
-              Column() {
-                this.searchRow()
-              }.padding({ left: 16, right: 16, bottom: 8 }).width('100%')
-            }
             if (this.clipboardUrl.length > 0) {
               Column() {
                 this.clipboardRow()
@@ -2428,20 +2913,19 @@ export struct HomeTab {
             .padding({ left: 24, right: 24 })
           }.width('100%').layoutWeight(1).padding({ top: this.barSpacerH() + 8 })
         } else {
+          // r448：列表与拖选条带同 Stack 叠放（条带见 dragSelStrip，
+          // 仅多选态挂载、右对齐覆盖选择圈列）
+          Stack({ alignContent: Alignment.End }) {
           List({ space: 8, scroller: TabScrollers.home }) {
             // r422：占位行（高 barSpacerH()，见该方法注）——静止时把首行顶
             // 到分段底缘之下，滚动时随列表滑走、卡片钻到栏下
             ListItem() {
               Column().width('100%').height(this.barSpacerH())
             }
-            // r422：条件行作列表首部 ListItem（本体见 searchRow /
-            // clipboardRow；横向 16 由 List padding 承担，行距由 List
-            // space 8 给出，与旧布局流的 8 间距一致）
-            if (this.searching) {
-              ListItem() {
-                this.searchRow()
-              }
-            }
+            // r422：条件行作列表首部 ListItem（本体见 clipboardRow；
+            // 横向 16 由 List padding 承担，行距由 List space 8 给出，
+            // 与旧布局流的 8 间距一致）。r430：搜索行已迁标题栏常驻，
+            // 本处只剩剪贴板行
             if (this.clipboardUrl.length > 0) {
               ListItem() {
                 this.clipboardRow()
@@ -2472,14 +2956,50 @@ export struct HomeTab {
                 });
               })
             }, (task: DownloadTaskInfo) => `${task.id}|${task.status}|${task.downloadedSize}|${task.speed}|${task.totalSize}`)
-          }.layoutWeight(1).padding({ left: 16, right: 16, bottom: this.multiSelect ? 58 + Math.max(this.bottomInsetVp, 28) + 8 + 8 : 0 })
+          }.width('100%').height('100%').padding({ left: 16, right: 16, bottom: 0 })
           // r406：多选时列表底部留白 = 弹窗操作条壳高 58 + 距底（页签栏同式
           // max(bottomInsetVp, 28) + 8）+ 间隙 8——操作条改弹窗悬浮覆盖后
           // 不再占在流布局，最后一行靠这段留白滚到条上方、不被遮
+          // r445：撤掉多选留白（两模式恒 0，与非多选/主底栏同）——审计
+          // 定案：留白 102–110vp 高过整条栏带，内容永远到不了栏后方、
+          // 两侧才透不出东西；撤后内容可滑到胶囊下、经材质与渐变罩
+          // 羽化，与主底栏压列表的行为一致（末行可停在胶囊下，靠材质
+          // 透视与两侧穿透操作，同主栏口径）
           // r347：弹性越界手感（照奇妙下载录屏：卡片跟手滑出边界、松手弹回）——
           // Spring 本是 List 默认边缘效果，但 alwaysEnabled 默认 false、内容不足
           // 一屏时不触发；单任务列表正是用户录屏场景，故显式开启 alwaysEnabled
           .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
+          // r448：滑动多选改条带分区模型（推翻 r447 的整表手势仲裁）
+          // ——列表滚动交互两态都恢复原生（不再关 enableScrollInteraction、
+          // List 本体不再挂 PanGesture），拖选改由右缘条带独占（见
+          // dragSelStrip）；条带外拖动一律原生滚动，多选与滚动共存。
+          // 条带内拖选进行中手指停到列表上下边缘区时另有边缘自动
+          // 滚动（见 dragSelAuto* 系列），其区界基准是 List 本体区段
+          .onAreaChange((oldArea: Area, newArea: Area) => {
+            this.dragSelListTop = this.areaNum(newArea.globalPosition.y);
+            this.dragSelListBottom = this.dragSelListTop + this.areaNum(newArea.height);
+          })
+          .onTouch((event: TouchEvent) => {
+            // r447：新触摸 Down 即清 click 守卫（守卫只拦拖选那一次
+            // 触摸收尾的 click，见 dragSelClickGuard 字段注）
+            if (event.type === TouchType.Down) {
+              this.dragSelClickGuard = '';
+            }
+          })
+          // r451：页签栏滚动隐藏——滚动中把当前 offset 喂跟踪器
+          // （判定见 onBarScrollFeed 与 TabBarScrollHideTracker 注）。
+          // r452：r450 给 FAB 独立挂的 onScrollStart / onScrollStop
+          // 滚动门已整段撤除——FAB 显隐改随本跟踪器写的同一座桥、
+          // 与页签栏同步（见 fabBarHidden 字段注）
+          .onDidScroll(() => {
+            this.onBarScrollFeed();
+          })
+            // r448：拖选条带（仅多选态挂载）——右对齐覆盖选择圈列，
+            // 条带内点按/拖动归条带，条带外仍是列表原生滚动
+            if (this.multiSelect) {
+              this.dragSelStrip()
+            }
+          }.width('100%').layoutWeight(1)
         }
 
         // r406：页内操作条（r285–r404 的 HdsActionBar + 玻璃壳）整段删除——
@@ -2491,19 +3011,34 @@ export struct HomeTab {
       }.width('100%').height('100%')
 
       // r417：多选操作条定版回页内直挂（推翻 r406 弹窗 / r410 迷你栏，
-      // 用户最终拍板）——根 Stack 底部居中一条自绘磨砂玻璃胶囊（内容
-      // 组件 MultiSelectBarContent，计数/动作桥与旧宿主同一套键，见
-      // MultiSelectBarDialog）；距底与页签栏 barBottomMargin 同式
-      // max(bottomInsetVp, 28) + 8：进多选时页签栏由 MainTabs 隐藏动画
-      // 整条收起，胶囊正落在原页签栏位置（r404 形态）。外层 Row 整宽 +
-      // 内部居中——根 Stack 的 BottomEnd 对齐只定纵向落点，满宽 Row 的
-      // 横向由自身 justifyContent 居中；多选时列表底部留白（List
-      // padding 的多选式）已按此壳位预留，最后一行不被遮。
-      if (this.multiSelect) {
+      // 用户最终拍板）——根 Stack 底部居中一条操作条（计数/动作桥与旧
+      // 宿主同一套键，见 MultiSelectBarDialog）；距底与页签栏
+      // barBottomMargin 同式 max(bottomInsetVp, 28) + 8：进多选时页签栏
+      // 由 MainTabs 隐藏动画整条收起，操作条正落在原页签栏位置（r404
+      // 形态）。外层 Row 整宽 + 内部居中——根 Stack 的 BottomEnd 对齐只
+      // 定纵向落点，满宽 Row 的横向由自身 justifyContent 居中；多选时
+      // 列表底部留白（List padding 的多选式）已按此壳位预留，最后一行
+      // 不被遮。
+      // r433：条本体换 HdsTabs 宿主的真系统材质悬浮栏（MultiSelectBarHost，
+      // 华为工单 D657224 demo 形态）；距底改经宿主的 bottomMargin 传入
+      // （= 原 padding-bottom 同值），外层 Row 不再带 padding。
+      // r446：挂载条件由 multiSelect 本体改闸门 msHostShown（进多选延
+      // 时等页签栏收净、退多选即刻撤，见 onMultiSelectChanged）；入场
+      // 一次短促升起+淡入（200ms），退场无过渡即刻消失（不对称转场，
+      // 保证与页签栏恢复动画零重叠）
+      if (this.msHostShown) {
         Row() {
-          MultiSelectBarContent({ page: 'home' })
-        }.width('100%').justifyContent(FlexAlign.Center)
-        .padding({ bottom: Math.max(this.bottomInsetVp, 28) + 8 })
+          MultiSelectBarHost({ page: 'home', bottomMargin: Math.max(this.bottomInsetVp, 28) + 8 })
+        }.width('100%').height('100%').justifyContent(FlexAlign.Center)
+        // r442：宿主改全屏覆盖（见 MultiSelectBarDialog 头注）——外层
+        // Row 同步撑满根 Stack 并设 Transparent，胶囊外区域不阻塞
+        // 列表点按 / 滚动与侧滑，命中只落在胶囊本体上
+        .hitTestBehavior(HitTestMode.Transparent)
+        .transition(TransitionEffect.asymmetric(
+          TransitionEffect.OPACITY.combine(TransitionEffect.translate({ y: 16 }))
+            .animation({ duration: 200, curve: Curve.EaseOut }),
+          TransitionEffect.OPACITY.animation({ duration: 0 })
+        ))
       }
 
       // r364：原悬浮页眉带（r350–r363 的标题行 + 条件行整段）删除——标题行 /
@@ -2514,13 +3049,26 @@ export struct HomeTab {
       // 在真机上对悬浮按钮无效（r254 底栏同类问题，r255 用 Stack 对齐修好），此处照抄
       // r276：多选模式下隐藏——否则它会压住多选底部操作条最右的「取消」按钮
       // （用户 2026-11-25 在三个方案里选了「多选时隐藏+号」）；退出多选后随状态自动恢复
-      if (!this.multiSelect) {
+      // r449：智感握姿换位——基准位（BottomEnd + 右 margin 16）与尺寸/配色/
+      // 阴影一概不动，只叠一层横向 translate：左手握持时 fabShiftX 变为镜像
+      // 位移、整盘滑到左下（左 margin 16 等效），.animation 让平移 250ms
+      // 平滑滑动而非跳变；握姿事件源与降级见 fabLeft 字段注
+      // r453：静止自动变淡已撤除（用户「我不要自动变淡」）——FAB
+      // 可见时恒实心，无 opacity 修饰
+      // r452：挂载条件 = !multiSelect && !fabBarHidden（与页签栏共用
+      // 'tabBarScrollHidden' 桥同步显隐，状态模型见 fabBarHidden 字段
+      // 注）——整钮撤挂与多选隐藏同一机制，显隐走 200ms 透明度转场
+      // （进出对称，与 r446 操作条的转场同款写法）
+      if (!this.multiSelect && !this.fabBarHidden) {
         Button() {
           SymbolGlyph($r('sys.symbol.plus')).fontSize(30).fontWeight(FontWeight.Bold).fontColor([Color.White])
         }.width(56).height(56).borderRadius(28)
           .backgroundColor('#007AFF')
           .shadow({ radius: 16, color: 'rgba(0, 122, 255, 0.4)', offsetY: 4 })
           .margin({ right: 16, bottom: 104 })
+          .translate({ x: this.fabShiftX })
+          .animation({ duration: 250, curve: Curve.EaseInOut })
+          .transition(TransitionEffect.OPACITY.animation({ duration: 200, curve: Curve.EaseInOut }))
           .onClick(() => {
             this.openAddSheet();
           })
@@ -2568,6 +3116,15 @@ export struct HomeTab {
     // Theme.background() 不读任何状态，切深色后本行永不重算、页底冻浅色。
     .backgroundColor(this.themeTick >= 0 ? Theme.background() : Theme.background())
     .alignContent(Alignment.BottomEnd)
+    // r449：实测根栈宽供 FAB 握姿平移量计算（见 fabStackWidth 字段注）；
+    // 只记宽度数字，不触发任何额外渲染
+    .onAreaChange((oldArea: Area, newArea: Area) => {
+      const w: number = this.areaNum(newArea.width);
+      if (w > 0 && w !== this.fabStackWidth) {
+        this.fabStackWidth = w;
+        this.updateFabShift();
+      }
+    })
     // r370：r368 在此补的 expandSafeArea 随穿栏线一并撤除（真机几何实证
     // 帧上扩从未发生，见 helpers 删除处 r370 注），布局链回到 r366 原样。
   }

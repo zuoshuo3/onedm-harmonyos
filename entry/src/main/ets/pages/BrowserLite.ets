@@ -39,7 +39,7 @@ import { NavStore } from '../services/NavStore';
 import { HttpClient } from '../utils/HttpClient';
 import { WebViewFetcher } from '../services/WebViewFetcher';
 import { NavWebFetcher } from '../services/NavWebFetcher';
-import { formatSize, isHashLikeName, isGenericMediaName, fallbackMediaName, guessFileName, hostOf, registrableDomain, redirectorTarget, sameUrl, isMediaContentType, isM3u8ContentType, encodeUrlForLoad } from '../utils/UrlUtils';
+import { formatSize, isHashLikeName, isGenericMediaName, fallbackMediaName, guessFileName, hostOf, registrableDomain, redirectorTarget, sameUrl, isMediaContentType, isM3u8ContentType, encodeUrlForLoad, isHlsTechName, hlsTitleFileName, titleAsPrefix } from '../utils/UrlUtils';
 import { logInfo, logWarn } from '../utils/Logger';
 import { MountTrace } from '../utils/MountTrace';
 import { Immersive, AvoidAreaSize } from '../services/Immersive';
@@ -786,6 +786,34 @@ function grabVideoScore(link: GrabbedLink): number {
   }
   score += dur * 1000;
   return score;
+}
+
+/** 地址里的画质数值（如 1080），取不到返回 0 */
+function qualityNumOf(url: string): number {
+  const m: RegExpExecArray | null = /(\d{3,4})[pP]/.exec(url);
+  return m ? parseInt(m[1], 10) : 0;
+}
+
+/**
+ * r464：HLS 候选之间的主选规则（用户定版）：先比真实时长（长者胜出，正片靠这个
+ * 压过短预览/广告），时长相同再比画质（高者胜出），最后才比既有评分。
+ * 主清单没有 #EXTINF、真实时长按 0 算——不再吃 grabVideoScore 里给主清单的
+ * 3600 秒兜底，所以同一视频里最高画质的变体能压过主清单当 ★ 主视频。
+ * 返回正数 = a 胜出，负数 = b 胜出，0 = 全平。
+ * 只用在 HLS 候选彼此之间（去重保优、组内排序、命名定主），非 HLS 的判定不走这里。
+ */
+function hlsPrimaryCompare(a: GrabbedLink, b: GrabbedLink): number {
+  const durA: number = playlistDurationSeconds(a.playlistText);
+  const durB: number = playlistDurationSeconds(b.playlistText);
+  if (durA !== durB) {
+    return durA - durB;
+  }
+  const qA: number = qualityNumOf(a.url);
+  const qB: number = qualityNumOf(b.url);
+  if (qA !== qB) {
+    return qA - qB;
+  }
+  return grabVideoScore(a) - grabVideoScore(b);
 }
 
 /** 清理抓取显示的文件名：去掉 CDN 地址开头的 (m=...)(mh=...) 参数段 */
@@ -4228,6 +4256,33 @@ export struct BrowserLite {
       // 先倒序再按分排：同分时取最新的地址（播放器刚换的新签名），旧的签名可能已过期（404）
       ? sniffedVideos.slice().reverse().sort((a: GrabbedLink, b: GrabbedLink) => grabVideoScore(b) - grabVideoScore(a))
       : sniffed;
+    // r464：同一视频的 HLS 候选在组内按主选规则（真实时长→画质→评分）重排、组外不动：
+    // grabVideoScore 给主清单记了 3600 秒兜底时长，它恒排在自家变体前面，
+    // ★ 就标在了主清单上；重排后最高画质变体回到组首（列表首位即 ★）。
+    {
+      const groupPos: Map<string, number[]> = new Map<string, number[]>();
+      sniffedOrdered.forEach((l: GrabbedLink, i: number) => {
+        if (l.isM3u8 && isVideoLink(l)) {
+          const k: string = grabVideoKey(l.url);
+          const arr: number[] | undefined = groupPos.get(k);
+          if (arr) {
+            arr.push(i);
+          } else {
+            groupPos.set(k, [i]);
+          }
+        }
+      });
+      groupPos.forEach((positions: number[]) => {
+        if (positions.length < 2) {
+          return;
+        }
+        const group: GrabbedLink[] = positions.map((i: number) => sniffedOrdered[i]);
+        group.sort((a: GrabbedLink, b: GrabbedLink) => hlsPrimaryCompare(b, a));
+        positions.forEach((pos: number, j: number) => {
+          sniffedOrdered[pos] = group[j];
+        });
+      });
+    }
     this.grabItems = sniffedOrdered.map((link: GrabbedLink, i: number) => {
       const item: GrabItem = new GrabItem(link, sniffedVideos.length > 0 ? i === 0 : true);
       if (link.isM3u8) {
@@ -4352,7 +4407,29 @@ export struct BrowserLite {
   /** 把选中的链接加进下载队列（链接对象直接从弹窗传进来，带请求头/清单正文/文件名，不再按 URL 回查 grabItems） */
   private addGrabUrlsToQueue(links: GrabbedLink[]): void {
     const title: string = this.grabPageTitle();
+    // r464：派发前把 HLS 命名再定一次稿：队列内的 HLS 按主选规则（真实时长→画质→评分）
+    // 定主，★ 用纯标题、其余档用“标题-画质”；静态抓取定稿已跑过时这里算出来一致、不变样，
+    // 没等定稿就点下载（嗅探列表阶段）时靠这里兜住。
+    const prefix: string = titleAsPrefix(title);
+    let primaryHls: GrabbedLink | null = null;
     for (const link of links) {
+      if (!link.isM3u8 || !isVideoLink(link)) {
+        continue;
+      }
+      const curPrimary: GrabbedLink | null = primaryHls;
+      if (curPrimary === null || hlsPrimaryCompare(link, curPrimary) > 0) {
+        primaryHls = link;
+      }
+    }
+    for (const link of links) {
+      if (link.isM3u8 && (isHashLikeName(link.fileName) || isGenericMediaName(link.fileName) ||
+        isHlsTechName(link.fileName) || (prefix.length > 0 && link.fileName.startsWith(prefix)))) {
+        const titled: string = hlsTitleFileName(link.url, title, link.playlistText, link === primaryHls);
+        if (titled.length > 0) {
+          link.fileName = titled;
+          continue;
+        }
+      }
       // 兜底：还是哈希名/通用名就换成“标题/站点_清晰度_短码”（下载列表里也才会是人话）
       if (isHashLikeName(link.fileName) || isGenericMediaName(link.fileName)) {
         link.fileName = fallbackMediaName(link.url, link.isM3u8, title);
@@ -4527,11 +4604,52 @@ export struct BrowserLite {
       // 用当前标题重新算名：嗅探到的链接文件名是嗅探时算的，那时标题可能还是加载占位
       // （"Wait a moment, loading..."），现在页面已加载、标题是对的，按 URL 原名重新判一次：
       // 是通用/哈希名就用当前标题兜底，真名不动；fMP4（清单里有 #EXT-X-MAP）的成品改叫 .mp4。
+      // r464：HLS 先按 key 分组定主（主选规则：真实时长→画质→评分），命名分开处理：
+      // ★ 主视频用纯标题、其余档用“标题-画质”，主清单的画质按其正文里实际会下到的档取。
       const nowTitle: string = this.currentPageTitle();
+      const nowPrefix: string = titleAsPrefix(nowTitle);
+      const hlsPrimarySet: Set<GrabbedLink> = new Set<GrabbedLink>();
+      {
+        const groups: Map<string, GrabbedLink[]> = new Map<string, GrabbedLink[]>();
+        for (const l of links) {
+          if (!l.isM3u8 || !isVideoLink(l)) {
+            continue;
+          }
+          const k: string = grabVideoKey(l.url);
+          const arr: GrabbedLink[] | undefined = groups.get(k);
+          if (arr) {
+            arr.push(l);
+          } else {
+            groups.set(k, [l]);
+          }
+        }
+        groups.forEach((arr: GrabbedLink[]) => {
+          let best: GrabbedLink = arr[0];
+          for (const l of arr) {
+            if (hlsPrimaryCompare(l, best) > 0) {
+              best = l;
+            }
+          }
+          hlsPrimarySet.add(best);
+        });
+      }
       for (const l of links) {
         const orig: string = l.isM3u8
           ? guessFileName(l.url).replace(/\.m3u8$/i, '.ts')
           : guessFileName(l.url);
+        // HLS：原名是技术名/哈希名/通用名，或构造时已按标题命过名（标题可能已变，按新标题重算）
+        if (l.isM3u8 && (isHashLikeName(orig) || isGenericMediaName(orig) || isHlsTechName(orig) ||
+          (nowPrefix.length > 0 && l.fileName.startsWith(nowPrefix)))) {
+          const titled: string = hlsTitleFileName(l.url, nowTitle, l.playlistText, hlsPrimarySet.has(l));
+          if (titled.length > 0) {
+            let nm: string = titled;
+            if (l.playlistText.includes('#EXT-X-MAP') && nm.toLowerCase().endsWith('.ts')) {
+              nm = nm.substring(0, nm.length - 3) + '.mp4';
+            }
+            l.fileName = nm;
+            continue;
+          }
+        }
         if (isHashLikeName(orig) || isGenericMediaName(orig)) {
           let nm: string = fallbackMediaName(l.url, l.isM3u8, nowTitle);
           if (l.playlistText.includes('#EXT-X-MAP') && nm.toLowerCase().endsWith('.ts')) {
@@ -4582,7 +4700,18 @@ export struct BrowserLite {
         const key: string = `${grabVideoKey(link.url)}|${link.isM3u8 ? 'hls' : 'file'}`;
         const cur: GrabbedLink | undefined = bestByKey.get(key);
         // 同分也替换：后到的链接是播放器刚换的新签名地址，旧的可能已过期（404）
-        if (!cur || grabVideoScore(link) >= grabVideoScore(cur)) {
+        // r464：HLS 同 key 之间改按主选规则（真实时长→画质→评分）保优——
+        // grabVideoScore 里主清单有 3600 秒兜底时长，纯按分保优永远留主清单、丢高画质变体，
+        // 与“时长最长、画质最高当主视频”的定版口径冲突；非 HLS 仍按原评分。
+        let take: boolean;
+        if (!cur) {
+          take = true;
+        } else if (link.isM3u8 && cur.isM3u8) {
+          take = hlsPrimaryCompare(link, cur) >= 0;
+        } else {
+          take = grabVideoScore(link) >= grabVideoScore(cur);
+        }
+        if (take) {
           bestByKey.set(key, link);
         }
       }

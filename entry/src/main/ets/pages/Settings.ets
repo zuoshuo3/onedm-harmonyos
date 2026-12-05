@@ -18,6 +18,7 @@ import { PublicDownloadDir } from '../services/PublicDownloadDir';
 import { LightSensor } from '../services/LightSensor';
 import { NotificationOptOutStore, NotificationType } from '../services/NotificationOptOutStore';
 import { GlassDialog } from '../components/GlassDialog';
+import { TabScrollers, TabBarScrollHideTracker } from '../services/TabScrollers';
 import { DownloadEngine } from '../services/DownloadEngine';
 import { logInfo, logWarn } from '../utils/Logger';
 
@@ -40,7 +41,11 @@ interface MenuAnchor {
 /** r288 A6：本组件两个身份——主入口第 4 个页签，以及 HdsNavigation 目标页（从浏览页/
  * 浏览器菜单打开时压栈）。不再是 @Entry 路由页；目标页形态下子菜单开着时先关子菜单
  * 的返回逻辑由宿主目标页的 onBackPressed 接管（读同一个 settingsSubMenu），本组件
- * 内部页眉（分组标题/子菜单标题/返回箭头）保持原样，宿主隐藏原生标题栏 */
+ * 内部页眉（分组标题/子菜单标题/返回箭头）保持原样，宿主隐藏原生标题栏。
+ * r424：页签形态改走 tabHosted（MainTabs 传入）——标题改由 Home 目标页的
+ * 宿主标题栏承载（渐变模糊滚动联动需内容钻到栏下，页内页眉无此作用面）：
+ * 页内页眉停渲、根 Scroll 绑 TabScrollers.settings 并在内容首加栏高占位；
+ * 压栈形态（tabHosted=false）渲染与滚动逐项不变 */
 @Component
 export struct Settings {
   // 浏览器
@@ -71,6 +76,19 @@ export struct Settings {
   @StorageProp('topInsetVp') topInsetVp: number = 48;
   /** r254：嵌入主入口页签时底部留出悬浮页签栏的高度；独立打开时为 0 */
   @Prop bottomPadding: number = 0;
+  /** r424：页签托管形态（仅 MainTabs 页签实例传 true）：标题由宿主标题栏
+   * 承载（见文件头 r424 注）；压栈目标页恒 false、原样渲染 */
+  @Prop tabHosted: boolean = false;
+  /** r424：压栈形态下根 Scroll 的私有控制器（无人引用、仅占位——根
+   * Scroll 构造须按 tabHosted 二选一传实例，tabHosted 时传
+   * TabScrollers.settings 供宿主 bindToScrollable 绑定） */
+  private localScroller: Scroller = new Scroller();
+  /** r451：底部页签栏滚动隐藏跟踪器（与 HomeTab 同构，判定与阈值见
+   * TabScrollers 的 TabBarScrollHideTracker 注）——仅页签形态喂入：
+   * 根 Scroll 的 onScroll 回调给绝对 offset、多选概念不适用恒不
+   * suppressed；压栈形态无页签栏、不喂。结果经 'tabBarScrollHidden'
+   * 桥由 MainTabs 消费 */
+  private barScrollHide: TabBarScrollHideTracker = new TabBarScrollHideTracker();
   @State wifiOnly: boolean = false;
   @State speedLimitKBps: number = 0;
   @State speedLimitText: string = '0';
@@ -305,15 +323,23 @@ export struct Settings {
   }
 
   build(): void {
-    Scroll() {
+    // r424：页签形态绑 TabScrollers.settings（宿主标题栏滚动联动），压栈
+    // 形态传私有占位实例（行为与旧无控制器一致）
+    Scroll(this.tabHosted ? TabScrollers.settings : this.localScroller) {
       Column() {
-        // 顶部标题：主菜单“设置”，二级菜单显示子菜单名。
-        // r290：子菜单返回按钮已按用户要求删除（连同 r262 为它配的右侧 40 宽平衡占位），
-        // 退出子菜单走系统返回手势（onBackPress 已接管，见上方注释）。
-        Row({ space: 8 }) {
-          Text(this.subMenu === '' ? '设置' : (this.subMenu === 'download' ? '下载' : (this.subMenu === 'browser' ? '浏览器' : (this.subMenu === 'engine' ? '搜索引擎' : (this.subMenu === 'language' ? '应用语言' : '外观')))))
-            .fontSize(20).fontWeight(FontWeight.Bold).fontColor(Theme.text()).layoutWeight(1).textAlign(TextAlign.Center)
-        }.padding({ left: 16, right: 16, top: Math.max(this.topInsetVp, 36) + 12, bottom: 12 })
+        if (this.tabHosted) {
+          // r424：栏高占位（宿主标题栏关组件安全区后内容从 y=0 铺起，
+          // 静止时把首行顶到栏下；滚动时随内容滑走、卡片钻到栏下）
+          Column().width('100%').height(this.topInsetVp + 56)
+        } else {
+          // 顶部标题：主菜单“设置”，二级菜单显示子菜单名。
+          // r290：子菜单返回按钮已按用户要求删除（连同 r262 为它配的右侧 40 宽平衡占位），
+          // 退出子菜单走系统返回手势（onBackPress 已接管，见上方注释）。
+          Row({ space: 8 }) {
+            Text(this.subMenu === '' ? '设置' : (this.subMenu === 'download' ? '下载' : (this.subMenu === 'browser' ? '浏览器' : (this.subMenu === 'engine' ? '搜索引擎' : (this.subMenu === 'language' ? '应用语言' : '外观')))))
+              .fontSize(20).fontWeight(FontWeight.Bold).fontColor(Theme.text()).layoutWeight(1).textAlign(TextAlign.Center)
+          }.padding({ left: 16, right: 16, top: Math.max(this.topInsetVp, 36) + 12, bottom: 12 })
+        }
 
         if (this.subMenu === '') {
           // ---- r254 主菜单：原版分组卡片样式 ----
@@ -974,7 +1000,15 @@ export struct Settings {
         }
 
       }.padding({ left: 16, right: 16, top: Immersive.statusBarHeightVp, bottom: Immersive.navBarHeightVp + this.bottomPadding }).backgroundColor(Theme.background())
-    }.width('100%').height('100%').backgroundColor(Theme.background())
+    }
+    // r451：页签栏滚动隐藏——页签形态下把根 Scroll 的当前 offset 喂
+    // 跟踪器（判定见 barScrollHide 字段注与 TabBarScrollHideTracker 注）
+    .onScroll((xOffset: number, yOffset: number) => {
+      if (this.tabHosted) {
+        this.barScrollHide.feed(yOffset, false);
+      }
+    })
+    .width('100%').height('100%').backgroundColor(Theme.background())
       .onAreaChange((oldArea: Area, newArea: Area) => {
         // r253：记页面宽高（下拉菜单定位夹紧/翻面用）
         this.pageWidthVp = Number(newArea.width) || 0;

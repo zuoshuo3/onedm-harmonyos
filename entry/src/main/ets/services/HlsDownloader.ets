@@ -116,6 +116,23 @@ interface SegmentProgress {
   total: number;
 }
 
+/** r463：Aria2 批量下载项（与 Aria2Bridge.Aria2BatchItem 同形状；桥是动态
+ * import 的，不静态引类型，避免提前触发 libentry.so 加载）。 */
+interface HlsAria2BatchItem {
+  url: string;
+  outPath: string;
+  headers: Record<string, string>;
+  /** "" 表示整文件，否则 "start-end" */
+  range: string;
+}
+
+/** r463：Aria2 批量下载逐项结果（与 Aria2Bridge.Aria2BatchItemResult 同形状）。 */
+interface HlsAria2BatchResult {
+  ok: boolean;
+  error: string;
+  cancelled: boolean;
+}
+
 /** 一份解析好的播放列表：媒体分片 + fMP4 初始化分片（#EXT-X-MAP）。
  *  initUri 为空 = 传统 TS 流；非空 = fMP4 流，下载时先写初始化分片再写媒体分片。 */
 interface HlsPlaylist {
@@ -150,6 +167,13 @@ export class HlsDownloader {
   private static instance: HlsDownloader | null = null;
   private cancelFlags: Set<string> = new Set<string>();
   private pauseFlags: Set<string> = new Set<string>();
+  // r456：每个任务当前运行代次的 Aria2 取消键（任务id → “任务id#代次”）。
+  // start() 每开一轮换新键：暂停/取消按当前键调 native 取消，只断这一代次的
+  // 在途分片；续传是新代次、新键，旧代次的取消不会误伤。条目不主动删——
+  // 键带代次全局唯一，残留条目指向的键永远不会再有下载登记，是惰性的；
+  // 无运行在跑时按它取消也只是 native 侧空操作。
+  private runKeys: Map<string, string> = new Map<string, string>();
+  private runCounter: number = 0;
   private keyCache: Map<string, Uint8Array> = new Map<string, Uint8Array>();
   private segmentProgress: Map<string, SegmentProgress> = new Map();
   // r247：Aria2 桥接模块缓存（动态 import，.so 缺失/加载失败时为 null，不抛错）。
@@ -178,11 +202,42 @@ export class HlsDownloader {
 
   cancel(taskId: string): void {
     this.cancelFlags.add(taskId);
+    // r456：与 pause 同口径，立刻掐断在途 Aria2 分片——删任务/取消时别让
+    // worker 还把整批下完（写进已 unlink 的 fd 纯耗流量，见引擎 deleteTask 注）。
+    this.cancelAria2Run(taskId);
   }
 
-  /** 暂停（下一批分片边界停下） */
+  /** 暂停（r456 起不止批次边界：同时调 native 取消，在途 Aria2 分片 ≲1 秒内
+   * 被摘除、本批立即结算，worker 随即走暂停对账退出——不等用户点继续） */
   pause(taskId: string): void {
     this.pauseFlags.add(taskId);
+    this.cancelAria2Run(taskId);
+  }
+
+  /**
+   * r456：按任务当前运行代次的取消键调 Aria2 桥的 native 取消（fire-and-forget）。
+   * 桥模块在任务运行期间必然已加载（分片正经它下），getAria2 走缓存、微任务内
+   * 就能发出；没有键（任务没在跑）或桥不可用时静默跳过——pauseFlags 仍会在
+   * 分片边界兜底停下，只是回到旧节奏。
+   */
+  private cancelAria2Run(taskId: string): void {
+    const key: string | undefined = this.runKeys.get(taskId);
+    if (!key) {
+      return;
+    }
+    HlsDownloader.getAria2().then((bridge: typeof import('./Aria2Bridge') | null): void => {
+      if (bridge) {
+        bridge.cancelDownload(key);
+      }
+    }).catch((): void => {
+      // 桥加载失败也不影响暂停标志兜底
+    });
+  }
+
+  /** r456：这个错误是不是 Aria2 被取消（native 原因串带 ARIA2_CANCELLED 标记）。
+   * 取消不是失败：分片层不许拿它走兜底/重试链（否则暂停会被重试越拖越久）。 */
+  private static isAria2Cancelled(e: Object | string): boolean {
+    return HlsDownloader.errorText(e).indexOf('ARIA2_CANCELLED') >= 0;
   }
 
   getSegmentProgress(taskId: string): SegmentProgress | undefined {
@@ -296,6 +351,11 @@ export class HlsDownloader {
   /** 执行一个 HLS 任务：解析 → 下载 → 解密 → 合并 */
   async start(task: DownloadTaskInfo, hooks: HlsHooks): Promise<void> {
     const store: DownloadStore = DownloadStore.getInstance();
+    // r456：开一轮先换新的 Aria2 取消键（任务id#代次）。本轮所有 Aria2 分片
+    // 都带此键，暂停/取消按它一键全断；上一轮残留的在途调用带的是旧键，
+    // 只会被旧键的取消命中（暂停时已发过），不会误伤本轮。
+    this.runCounter++;
+    this.runKeys.set(task.id, `${task.id}#${this.runCounter}`);
     this.resetFlags(task.id);
     // r390：按用户决定去掉 r228 的 FFmpeg 整流预检——该路线在实际站点上必失败
     //（网络输入补完 extradata 后无法 seek 回开头，且另见 4XX/数据无效），每次
@@ -460,10 +520,49 @@ export class HlsDownloader {
           }
           const batch: HlsSegment[] = segments.slice(i, i + batchSize);
           let bufs: ArrayBuffer[];
+          // r456：本批写盘后是否按暂停/取消收尾（见下面逐片结算的说明）
+          let stopAfterBatch: boolean = false;
           try {
-            bufs = await Promise.all(
-              batch.map((seg: HlsSegment) => this.fetchSegment(task, seg,
-                () => hooks.onProgress(task, done, segments.length))));
+            // r456：逐片结算，不再 Promise.all 一损俱损。暂停的 native 取消会让
+            // 本批在途 Aria2 分片立刻报错；整批等齐后看第一处失败：
+            // - 是暂停/取消（标志已置，或错误本身就是取消）：失败点之前的成功
+            //   前缀照常走下面的写盘流程（已下的不白下），缺口及之后的分片不写、
+            //   续传时按 hlsDoneSegments 重下，文件不会留洞；
+            // - 不是（真实失败）：抛第一处错误，走下面 catch 的既有逻辑
+            //   （stale-url 刷清单重试 / 失败收尾），与旧版行为逐字一致。
+            // 非 Aria2 兜底路线的在途分片不受 native 取消影响，按自身结果结算：
+            // 成功且在失败点之前就进前缀，仍在跑的会等它自己结束才结算本批。
+            const settledBufs: (ArrayBuffer | null)[] = [];
+            const settledErrs: (Error | null)[] = [];
+            for (let k = 0; k < batch.length; k++) {
+              settledBufs.push(null);
+              settledErrs.push(null);
+            }
+            // r463：整批改走 fetchBatchSettled（Aria2 单会话批量下载 + 逐片
+            // 结算），结算口径与此前逐片 Promise.all 调 fetchSegment 完全一致：
+            // 成功前缀、第一处失败、暂停/取消的“停止”判定都在下面原样走。
+            await this.fetchBatchSettled(task, batch, settledBufs, settledErrs,
+              () => hooks.onProgress(task, done, segments.length));
+            let failIdx: number = -1;
+            for (let k = 0; k < batch.length; k++) {
+              if (settledErrs[k]) {
+                failIdx = k;
+                break;
+              }
+            }
+            if (failIdx < 0) {
+              bufs = settledBufs.map((b: ArrayBuffer | null): ArrayBuffer => b as ArrayBuffer);
+            } else {
+              const firstErr: Error = settledErrs[failIdx] as Error;
+              const stopping: boolean = this.cancelFlags.has(task.id) ||
+                this.pauseFlags.has(task.id) || HlsDownloader.isAria2Cancelled(firstErr);
+              if (!stopping) {
+                throw firstErr;
+              }
+              bufs = settledBufs.slice(0, failIdx)
+                .map((b: ArrayBuffer | null): ArrayBuffer => b as ArrayBuffer);
+              stopAfterBatch = true;
+            }
           } catch (e) {
             // r154：分片 403 可能是地址过期了（不是限速），重拉一次清单拿新地址再试。
             // r216：auth_key 过期后有些站不回 403、而是掐断连接（partial file），同样重拉清单。
@@ -499,7 +598,9 @@ export class HlsDownloader {
           for (const b of bufs) {
             unwritten += b.byteLength;
           }
-          for (let j = 0; j < batch.length; j++) {
+          // r456：全批成功时 bufs 与 batch 等长（同旧版）；暂停/取消的前缀路径下
+          // bufs 只含失败点之前的成功分片，写盘只跑这截，batch[j] 仍按原下标取。
+          for (let j = 0; j < bufs.length; j++) {
             const seg: HlsSegment = batch[j];
             let data: Uint8Array = new Uint8Array(bufs[j]);
             if (seg.keyUri.length > 0) {
@@ -528,6 +629,14 @@ export class HlsDownloader {
             // 每写完一个分片就落库一次（只更新分片数 / 落盘字节 / 已下载，不带清单正文）：
             // 批中间被杀/挂后台回来时，落库数和文件里已写分片数一致，续传不会重复下、也不会漏下。
             await store.updateHlsProgress(task.id, done, written);
+          }
+          if (stopAfterBatch) {
+            // r456：暂停/取消收尾——与批次边界暂停同口径：进度对齐真实落盘
+            // 字节后退出（fetch 期按到达字节累加过的计数在这里收敛回真值，
+            // 被取消分片和缺口后的分片都不算已下），引擎 startTask 的尾巴
+            // 随后走 onTaskPaused 对账；点继续就是全新一轮 start 续下。
+            task.downloadedSize = written;
+            return;
           }
         }
       } finally {
@@ -1167,6 +1276,7 @@ export class HlsDownloader {
     logInfo(`Aria2 拉分片 ${seg.index}: ${seg.uri.substring(0, 100)}`);
     // 本分片 native 已报字节数（增量基准）：进度回调报的是本分片绝对字节，
     // 转增量再累加；完成时按实际字节数补齐余量，不双算。
+    // r456：带本轮取消键——暂停/取消时 native 按键摘除本分片（见 pause）。
     let segCompleted: number = 0;
     const buf: ArrayBuffer = await bridge.fetchArrayBuffer(seg.uri, headers, tmpPath, range,
       (completed: number, total: number): void => {
@@ -1176,7 +1286,7 @@ export class HlsDownloader {
         if (onBytes) {
           onBytes(task);
         }
-      });
+      }, this.runKeys.get(task.id) ?? '');
     if (seg.byteRange.length > 0) {
       // Range 语义：aria2 下到的应正好是该区间；服务器若回 200（整文件）长度会对不上，
       // 抛错落回原有链路（WebView 下载会整文件拉下来再截区间）。
@@ -1192,6 +1302,198 @@ export class HlsDownloader {
     }
     await SpeedLimiter.getInstance().throttle(task.id, task.url, buf.byteLength);
     return buf;
+  }
+
+  /** r463：读 Aria2 批量下载落下的临时文件（与 Aria2Bridge.fetchArrayBuffer 的
+   * 读法同口径：空文件算失败；临时文件的删除由调用方负责）。 */
+  private static readAria2TmpFile(tmpPath: string): ArrayBuffer {
+    const stat: fs.Stat = fs.statSync(tmpPath);
+    if (stat.size <= 0) {
+      throw new Error('Aria2 拉到的文件是空的');
+    }
+    const f: fs.File = fs.openSync(tmpPath, fs.OpenMode.READ_ONLY);
+    try {
+      const buf: ArrayBuffer = new ArrayBuffer(stat.size);
+      fs.readSync(f.fd, buf);
+      return buf;
+    } finally {
+      fs.closeSync(f);
+    }
+  }
+
+  /**
+   * r463：一批分片的批量结算——整批先走一次 Aria2 单会话批量下载（一个会话
+   * 挂满本批分片并发下，见 Aria2Bridge.downloadBatch），逐片结果填进
+   * settledBufs/settledErrs，口径与此前逐片 Promise.all 调 fetchSegment 一致：
+   * - 批量成功 → 读临时文件成 ArrayBuffer（BYTERANGE 长度校验、进度按实际
+   *   字节补齐、限速节流，都与 fetchSegmentViaAria2 的收尾一致）；
+   * - 批量取消 → 该片记取消错误，不走兜底（结算层按“停止”处理，同 r456）；
+   * - 批量失败（或整批没跑起来且不是取消）→ 该片走 fetchSegmentAfterAria2
+   *   兜底链（跳过 Aria2 首试——批量里已经试过一轮），多片并发跑；
+   * - 桥不可用 → 整批退回旧逐片路径（fetchSegment 逐片调）。
+   * 批量期间的进度增量按逐片已报字节累加（同 fetchSegmentViaAria2 的
+   * segCompleted 口径）；失败片已报的增量不回扣，与旧单片路径一致
+   * （写盘/暂停收尾时按真实落盘字节重新锚定）。
+   */
+  private async fetchBatchSettled(task: DownloadTaskInfo, batch: HlsSegment[],
+    settledBufs: (ArrayBuffer | null)[], settledErrs: (Error | null)[],
+    onBytes?: (task: DownloadTaskInfo) => void): Promise<void> {
+    const bridge: typeof import('./Aria2Bridge') | null = await HlsDownloader.getAria2();
+    if (!bridge || typeof bridge.downloadBatch !== 'function') {
+      await Promise.all(batch.map(async (seg: HlsSegment, idx: number): Promise<void> => {
+        try {
+          settledBufs[idx] = await this.fetchSegment(task, seg, onBytes);
+        } catch (e) {
+          settledErrs[idx] = e instanceof Error ? e : new Error(`${e}`);
+        }
+      }));
+      return;
+    }
+    const dir: string = task.filePath.substring(0, task.filePath.lastIndexOf('/'));
+    // 组装批量项：请求头/Range/临时路径与 fetchSegmentViaAria2 逐字同口径。
+    // Range 非法的片不进批量（记预置错误、稍后走兜底——与单片路径里
+    // fetchSegmentViaAria2 先抛错再落兜底的行为一致）。
+    const items: HlsAria2BatchItem[] = [];
+    const itemBatchIdx: number[] = [];
+    const nativePos: Map<number, number> = new Map<number, number>();
+    const preErrs: Map<number, Error> = new Map<number, Error>();
+    for (let idx = 0; idx < batch.length; idx++) {
+      const seg: HlsSegment = batch[idx];
+      let range: string = '';
+      if (seg.byteRange.length > 0) {
+        const parts: string[] = seg.byteRange.split('@');
+        const len: number = parseInt(parts[0], 10);
+        const off: number = parts.length > 1 ? parseInt(parts[1], 10) : 0;
+        if (isNaN(len) || isNaN(off) || len <= 0 || off < 0) {
+          preErrs.set(idx, new Error(`分片 BYTERANGE 非法: ${seg.byteRange}`));
+          continue;
+        }
+        range = `${off}-${off + len - 1}`;
+      }
+      nativePos.set(idx, items.length);
+      itemBatchIdx.push(idx);
+      items.push({
+        url: seg.uri,
+        outPath: `${dir}/.hls_aria2_seg_${task.id}_${seg.index}.tmp`,
+        headers: this.headersFor(task, seg.uri),
+        range: range
+      });
+    }
+    const batchStartMs: number = Date.now();
+    logInfo(`Aria2 批量拉分片 ${batch[0].index}~${batch[batch.length - 1].index}（${items.length} 片一会话）: ${batch[0].uri.substring(0, 100)}`);
+    // 逐片已报字节（增量基准，同 fetchSegmentViaAria2 的 segCompleted）
+    const segCompleted: number[] = new Array<number>(batch.length).fill(0);
+    let results: HlsAria2BatchResult[] | null = null;
+    let batchError: Error | null = null;
+    if (items.length > 0) {
+      try {
+        results = await bridge.downloadBatch(items,
+          (index: number, completed: number, total: number): void => {
+            if (index < 0 || index >= itemBatchIdx.length) {
+              return;
+            }
+            const bIdx: number = itemBatchIdx[index];
+            const delta: number = Math.max(0, completed - segCompleted[bIdx]);
+            segCompleted[bIdx] = completed;
+            task.downloadedSize += delta;
+            if (onBytes) {
+              onBytes(task);
+            }
+          }, this.runKeys.get(task.id) ?? '');
+      } catch (e) {
+        // 整批没跑起来（native 缺失/参数非法）：不是取消就全片走兜底，
+        // 是取消就全片记取消（与单片路径 fetchSegment 的取消上抛同语义）。
+        batchError = e instanceof Error ? e : new Error(`${e}`);
+      }
+    }
+    // 逐片归置：成功读文件、取消记错、失败攒起来并发走兜底
+    const fallbackIdx: number[] = [];
+    const fallbackErr: Map<number, Error> = new Map<number, Error>();
+    for (let idx = 0; idx < batch.length; idx++) {
+      const seg: HlsSegment = batch[idx];
+      const pre: Error | undefined = preErrs.get(idx);
+      if (pre) {
+        fallbackIdx.push(idx);
+        fallbackErr.set(idx, pre);
+        continue;
+      }
+      if (batchError) {
+        if (HlsDownloader.isAria2Cancelled(batchError)) {
+          settledErrs[idx] = batchError;
+        } else {
+          fallbackIdx.push(idx);
+          fallbackErr.set(idx, batchError);
+        }
+        continue;
+      }
+      const pos: number | undefined = nativePos.get(idx);
+      const r: HlsAria2BatchResult | undefined =
+        (results && pos !== undefined) ? results[pos] : undefined;
+      if (!r) {
+        fallbackIdx.push(idx);
+        fallbackErr.set(idx, new Error('Aria2 批量下载无结果'));
+        continue;
+      }
+      if (r.cancelled) {
+        settledErrs[idx] = new Error(r.error.length > 0 ? r.error : 'ARIA2_CANCELLED: 下载已被暂停取消');
+        continue;
+      }
+      if (!r.ok) {
+        logWarn(`分片 ${seg.index} Aria2 批量拉取失败，改试原有链路: ${r.error}`);
+        fallbackIdx.push(idx);
+        fallbackErr.set(idx, new Error(r.error));
+        continue;
+      }
+      const tmpPath: string = `${dir}/.hls_aria2_seg_${task.id}_${seg.index}.tmp`;
+      try {
+        const buf: ArrayBuffer = HlsDownloader.readAria2TmpFile(tmpPath);
+        if (seg.byteRange.length > 0) {
+          // 与单片路径同口径：Range 下到的应正好是该区间，长度不对抛错落兜底
+          const wantLen: number = parseInt(seg.byteRange.split('@')[0], 10);
+          if (buf.byteLength !== wantLen) {
+            throw new Error(`Aria2 分片 BYTERANGE 长度不对: 要 ${wantLen}，得 ${buf.byteLength}`);
+          }
+        }
+        // 进度回调可能因节流丢了尾巴：按实际字节补齐余量（只加余量，不双算）
+        task.downloadedSize += Math.max(0, buf.byteLength - segCompleted[idx]);
+        if (onBytes) {
+          onBytes(task);
+        }
+        await SpeedLimiter.getInstance().throttle(task.id, task.url, buf.byteLength);
+        settledBufs[idx] = buf;
+      } catch (e) {
+        logWarn(`分片 ${seg.index} Aria2 批量结果读取失败，改试原有链路: ${(e as Error).message}`);
+        fallbackIdx.push(idx);
+        fallbackErr.set(idx, e instanceof Error ? e : new Error(`${e}`));
+      } finally {
+        try {
+          fs.unlinkSync(tmpPath);
+        } catch (e2) {
+          // 临时文件删不掉也不阻塞
+        }
+      }
+    }
+    // 失败片的临时文件清掉（aria2 可能留了半截文件；与单片路径
+    // fetchArrayBuffer 的 finally 删临时文件同口径），再并发走兜底链。
+    for (const idx of fallbackIdx) {
+      const seg: HlsSegment = batch[idx];
+      try {
+        fs.unlinkSync(`${dir}/.hls_aria2_seg_${task.id}_${seg.index}.tmp`);
+      } catch (e) {
+        // 不存在/删不掉都不阻塞
+      }
+    }
+    await Promise.all(fallbackIdx.map(async (idx: number): Promise<void> => {
+      const seg: HlsSegment = batch[idx];
+      try {
+        settledBufs[idx] = await this.fetchSegmentAfterAria2(task, seg,
+          this.headersFor(task, seg.uri), fallbackErr.get(idx) ?? null, onBytes);
+      } catch (e) {
+        settledErrs[idx] = e instanceof Error ? e : new Error(`${e}`);
+      }
+    }));
+    const okCount: number = settledBufs.filter((b: ArrayBuffer | null): boolean => b !== null).length;
+    logInfo(`Aria2 批量分片结算: ${okCount}/${batch.length} 片已就绪（本批用时 ${Date.now() - batchStartMs}ms）`);
   }
 
   /** r247：经 Aria2 拉 fMP4 初始化分片。BYTERANGE 时按区间拉（必须是 206 语义，aria2 发 Range 头）。 */
@@ -1279,9 +1581,29 @@ export class HlsDownloader {
     try {
       return await this.fetchSegmentViaAria2(task, seg, headers, onBytes);
     } catch (e) {
+      // r456：被暂停/取消摘除的 Aria2 分片立刻上抛——它不是失败，落进下面的
+      // 兜底/重试链会把“立即暂停”拖成几十秒的重试，语义全错。
+      if (HlsDownloader.isAria2Cancelled(e as Error)) {
+        throw e instanceof Error ? e : new Error(`${e}`);
+      }
       lastError = e as Error;
       logWarn(`分片 Aria2 拉取失败，改试原有链路: ${(e as Error).message}`);
     }
+    return await this.fetchSegmentAfterAria2(task, seg, headers, lastError, onBytes);
+  }
+
+  /**
+   * r463 拆分：fetchSegment 在 Aria2 首试失败后的全部兜底链（WebView 优先路 →
+   * 原生 3 次重试 → WebView/CDP 兜底），逻辑与拆分前逐字一致，只是入口改成
+   * 由 fetchSegment 与批量路径共同调用。aria2Error 是 Aria2 首试（单片或批量）
+   * 的错误，进来时作 lastError 初值，后续分支对它的读写与拆分前完全相同。
+   * 批量路径跳过 Aria2 首试是刻意的：批量里已经试过一轮，再单下一遍纯浪费
+   * （超时类失败还会把整批拖住几十秒）。
+   */
+  private async fetchSegmentAfterAria2(task: DownloadTaskInfo, seg: HlsSegment,
+    headers: Record<string, string>, aria2Error: Error | null,
+    onBytes?: (task: DownloadTaskInfo) => void): Promise<ArrayBuffer> {
+    let lastError: Error | null = aria2Error;
     // 这条任务之前走过 WebView 兜底：默认后续分片直接走 WebView，不再浪费时间原生重试。
     // r229：先试 WebView“下载”（不走 CORS，.ts 能过），再试 WebView fetch（CORS 会拦 .ts）。
     // 但 WebView 也会失败（站点按 IP 限速/风控时，浏览器上下文一样 403）——以前这里直接 return，

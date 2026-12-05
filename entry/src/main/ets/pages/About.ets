@@ -6,6 +6,7 @@
  */
 import { uiMaterial } from '@kit.ArkUI';
 import { Theme } from '../services/Theme';
+import { PageScrollers } from '../services/PageScrollers';
 import { Immersive } from '../services/Immersive';
 import { SettingsStore } from '../services/SettingsStore';
 
@@ -13,6 +14,7 @@ import { SettingsStore } from '../services/SettingsStore';
  * 返回走导航栈的原生返回，不再是 @Entry 路由页，也不再自带标题行/边缘滑动返回） */
 @Component
 export struct About {
+  @StorageProp('topInsetVp') topInsetVp: number = 48;
   /** 运行时读当前全局沉浸光感状态（getMaterialInfo().state）：ENABLE=全开 / DEFAULT=默认 / DISABLE=关闭 */
   private materialStateText(): string {
     try {
@@ -31,15 +33,17 @@ export struct About {
 
   build(): void {
     Column() {
-      Scroll() {
+      Scroll(PageScrollers.about) {
         Column() {
+          // r423：栏高占位（topInsetVp + 56，宿主标题栏改渐变模糊后内容从 y=0 铺起，见 MainTabs）
+          Column().width('100%').height(this.topInsetVp + 56)
           Text('1DM（鸿蒙移植版）').fontSize(20).fontWeight(FontWeight.Bold).fontColor(Theme.text())
-          Text('版本 3.1.400（versionCode 400）').fontSize(14).fontColor(Theme.muted())
+          Text('版本 3.1.401（versionCode 401）').fontSize(14).fontColor(Theme.muted())
           Text('目标：HarmonyOS 7.0（API 26）').fontSize(14).fontColor(Theme.muted())
           Text('原版：1DM+ 18.2（除 BitTorrent 外，核心功能 1:1 还原）').fontSize(14).fontColor(Theme.text()).margin({ top: 12 })
 
           Text('检查更新').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text()).margin({ top: 16 })
-          Text('本移植版没有内置更新服务器。当前已是最新构建（3.1.400）。新版本由助手提供，拿到新 .hap 后重新签名安装即可覆盖升级。').fontSize(14).fontColor(Theme.text())
+          Text('本移植版没有内置更新服务器。当前已是最新构建（3.1.401）。新版本由助手提供，拿到新 .hap 后重新签名安装即可覆盖升级。').fontSize(14).fontColor(Theme.text())
 
           Text('沉浸式诊断').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text()).margin({ top: 16 })
           Text(`开关：${SettingsStore.getInstance().immersive ? '开' : '关'}；状态栏 ${Math.round(Immersive.statusBarHeightVp)}vp`).fontSize(14).fontColor(Theme.text())

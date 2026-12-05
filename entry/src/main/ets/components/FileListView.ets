@@ -15,12 +15,12 @@ import { fileManagerService } from '@kit.FileManagerServiceKit';
 import { SegmentButton, SegmentButtonOptions, uiMaterial, ComponentContent } from '@kit.ArkUI';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { NavStore } from '../services/NavStore';
-import { buildMsBarContent, MsBarParams, MultiSelectBarContent } from '../components/MultiSelectBarDialog';
+import { buildMsBarContent, MsBarParams, MultiSelectBarHost, MS_BAR_SWAP_DELAY_MS } from '../components/MultiSelectBarDialog';
 import { PlayerQueue, PlayerQueueItem } from '../services/PlayerQueue';
 import { ImageQueue, ImageQueueItem } from '../services/ImageQueue';
 import uniformTypeDescriptor from '@ohos.data.uniformTypeDescriptor';
 import { Theme } from '../services/Theme';
-import { TabScrollers } from '../services/TabScrollers';
+import { TabScrollers, TabBarScrollHideTracker } from '../services/TabScrollers';
 import { GlassDialog } from '../components/GlassDialog';
 import { FileLister, ListedFile, FileKind, FileKindCounts } from '../utils/FileLister';
 import { DownloadEngine } from '../services/DownloadEngine';
@@ -69,6 +69,33 @@ export struct FileListView {
   /** r406：多选态变化驱动操作条弹窗开/关（见 onMsMultiSelectChanged） */
   @Watch('onMsMultiSelectChanged') @Link multiSelect: boolean;
   @Link selectedPaths: string[];
+  /** r447：滑动多选会话态（与 HomeTab 同构；驱动见 List 上的
+   * PanGesture 与 dragSel* 方法）——active：本次拖动是否在行上起手；
+   * select：方向由起手行定（未选→全程选、已选→全程取消）；startPath：
+   * 起手行（收尾守卫用）；lastY：上次事件全局 Y（区段扫掠防跳行）；
+   * visited：本次拖动已处理过的行（回拖不重复应用） */
+  private dragSelActive: boolean = false;
+  private dragSelSelect: boolean = true;
+  private dragSelStartPath: string = '';
+  private dragSelLastY: number = 0;
+  private dragSelVisited: Set<string> = new Set<string>();
+  /** r447：滑动多选收尾的起手行 click 守卫（与 HomeTab 同款）——防
+   * 手势收尾后派来的 click 把起手行刚应用的方向翻回去；下一次 List
+   * 触摸 Down 无条件清除，不误伤后续真实点按 */
+  private dragSelClickGuard: string = '';
+  /** r448：滑动多选边缘自动滚动会话态（与 HomeTab 同构）——fingerY：
+   * 最近一次手势事件的手指全局 Y；lastIdx：最近应用行在当前可见序
+   * 中的下标（自动滚动下标补齐用）；listTop / listBottom：List 本体
+   * 全局纵区段（List.onAreaChange 实测，0 = 未知、自动滚动不启用）；
+   * autoTimer：边缘滚动定时器 id（-1 = 未跑）；autoPrevOffset /
+   * autoStuckArm：到头检测（上一拍滚动前偏移 + 已发过滚动的武装位） */
+  private dragSelFingerY: number = 0;
+  private dragSelLastIdx: number = -1;
+  private dragSelListTop: number = 0;
+  private dragSelListBottom: number = 0;
+  private dragSelAutoTimer: number = -1;
+  private dragSelAutoPrevOffset: number = 0;
+  private dragSelAutoStuckArm: boolean = false;
   /** r254：父页面（文件页/详细信息页）发来的全选信号：selectAllSignal 自增触发 */
   @Prop @Watch('onSelectAllSignal') selectAllSignal: number = 0;
   /** r254：父页面发来的删除信号：自增触发删除确认弹窗 */
@@ -96,6 +123,19 @@ export struct FileListView {
   /** r406：多选操作条弹窗（驱动与桥见 onMsMultiSelectChanged 一带） */
   private msBarContent: ComponentContent<MsBarParams> | null = null;
   private msBarShown: boolean = false;
+  /** r446：页内操作条宿主的挂载闸门（与 multiSelect 本体分开，与
+   * HomeTab 同构）——仅页签形态（barTopInset > 0）有页签栏可换：进
+   * 多选先等页签栏隐藏动画走完（MS_BAR_SWAP_DELAY_MS）再置 true 挂
+   * 载，退多选即刻置 false 撤挂；详细信息页形态无页签栏，即刻置
+   * true（与旧行为一致）。驱动见 onMsMultiSelectChanged */
+  @State msHostShown: boolean = false;
+  private msHostTimer: number = -1;
+  /** r451：底部页签栏滚动隐藏跟踪器（与 HomeTab 同构，判定与阈值见
+   * TabScrollers 的 TabBarScrollHideTracker 注）——仅页签形态
+   * （barTopInset > 0）喂入：文件 List 的 onDidScroll 喂当前 offset，
+   * 多选期间 suppressed 让位多选规则；详细信息页形态无页签栏、不喂
+   * 不复位。结果经 'tabBarScrollHidden' 桥由 MainTabs 消费 */
+  private barScrollHide: TabBarScrollHideTracker = new TabBarScrollHideTracker();
   /** r406：弹窗三钮的动作信号（内容组件先写 'filesMsBarActionName' 再自增本键） */
   @StorageProp('filesMsBarActionSignal') @Watch('onFilesMsBarActionSignal') filesMsBarActionSignal: number = 0;
   private lastMsBarActionSignal: number = 0;
@@ -113,10 +153,24 @@ export struct FileListView {
   bottomOffset: number = 100;
   tapMode: string = 'detailsPage';
   /** r422：宿主标题栏总高占位（vp）——仅文件页签传（Home 目标页标题栏关
-   * 组件安全区后内容从 y=0 铺起，见 MainTabs r422 注）：>0 时在根列顶部
-   * 留同高空白，把搜索行顶到栏下；详细信息页（自有标题栏 + 组件安全区
-   * 如旧）不传、恒 0、布局不变 */
+   * 组件安全区后内容从 y=0 铺起，见 MainTabs r422 注）：>0 时把搜索行顶
+   * 到栏下；详细信息页（自有标题栏 + 组件安全区如旧）不传、恒 0、布局
+   * 不变。r424：页签形态的占位改在 List 首部（见 build 内 r424 注，
+   * r422 的根列占位形态实测无滚动模糊、已废）。r425：两行再移出 List、
+   * 改钉顶玻璃头部区（filesGlassHeader）。r427：玻璃带整带删除——搜索
+   * 行 + 筛选分段行搬进宿主标题栏 bottomBuilder（MainTabs 的
+   * filesBarBottom，与首页分段同托管同系统材质，用户定版要与首页
+   * 一模一样的效果）；本字段回到「页签形态开关 + List 首占位高」两职，
+   * 高度已含 bottomBuilder 的 FILES_BAR_BOTTOM_HEIGHT（FilesTab 传参） */
   barTopInset: number = 0;
+  /** r427：标题栏两行的状态桥（仅页签形态消费，守卫见两 Watch 方法；
+   * 状态本体仍归本组件的 keyword / filter，栏侧只写 AppStorage 本体、
+   * 本组件落状态——与栏侧点按页内分段 / 页内搜索的原落点同一处）。
+   * 'filesKeyword'：栏内搜索框 onChange 与 ✕ 清空写它；'filesFilterKind'：
+   * 栏内分段点按写它。发布方向（计数 / 关键词 / 筛选键 / 激活标记的
+   * 初始对齐）在 aboutToAppear 与 publishFilterCounts */
+  @StorageProp('filesKeyword') @Watch('onBarKeywordChanged') barKeyword: string = '';
+  @StorageProp('filesFilterKind') @Watch('onBarFilterKindChanged') barFilterKind: string = 'all';
   /** r254：初始筛选（详细信息页带入文件页当时的筛选，如 'video'） */
   @Prop initialFilter: string = 'all';
   private engine: DownloadEngine = DownloadEngine.getInstance();
@@ -142,12 +196,30 @@ export struct FileListView {
     // r417：每次到访恒撤防——树里先只有占位行，真框靠点按激活（见
     // searchReady 字段注）；r416 的 120ms 定时置 true 已删（没拦住）
     this.searchReady = false;
+    // r427：页签形态把标题栏两行的桥初始对齐到本组件状态（状态本体在
+    // 本组件、栏侧只读渲染）：筛选键与关键词按本次到访的初值发布、
+    // 激活标记恒撤防（与 searchReady 同规则——进页时栏里先是占位行，
+    // 真框靠点按激活）。计数在 refresh() 里随文件集发布。详细信息页
+    // 形态（barTopInset=0）不碰这套桥（其两行是页内本地状态）
+    if (this.barTopInset > 0) {
+      AppStorage.setOrCreate<string>('filesFilterKind', this.filter);
+      AppStorage.setOrCreate<string>('filesKeyword', this.keyword);
+      AppStorage.setOrCreate<boolean>('filesSearchArmed', false);
+      // r451：进页时页签栏滚动隐藏复位为显示
+      this.barScrollHide.reset();
+    }
     this.refresh();
   }
 
   aboutToDisappear(): void {
     // r417：离页即撤防——下次进页时树里永远先是占位行（见 searchReady 字段注）
     this.searchReady = false;
+    // r427：栏内搜索框同规则离页撤防（仅页签形态，理由见 aboutToAppear）
+    if (this.barTopInset > 0) {
+      AppStorage.setOrCreate<boolean>('filesSearchArmed', false);
+    }
+    // r448：离页停边缘自动滚动定时器（防会话外残留滚动）
+    this.dragSelAutoStop();
     // r406：弹窗是窗口级浮层，本组件销毁（如详细信息页退栈）时必须收掉，
     // 否则会悬在下层页面上方
     this.closeMsBarDialog();
@@ -212,6 +284,57 @@ export struct FileListView {
     }
   }
 
+  /** r427：标题栏搜索框的关键词到达 → 落本组件 keyword（与页内搜索框
+   * onChange 的落点、副作用逐项一致：落状态 + 弹窗计数桥刷新）。
+   * 守卫：仅页签形态消费（详细信息页形态的两行是页内本地状态，不受
+   * AppStorage 影响）；同值不落（本组件在 aboutToAppear 的发布会让
+   * 镜像同值到达，无副作用） */
+  private onBarKeywordChanged(): void {
+    if (this.barTopInset <= 0) {
+      return;
+    }
+    if (this.barKeyword !== this.keyword) {
+      this.keyword = this.barKeyword;
+      this.publishMsBarCounts();
+    }
+  }
+
+  /** r427：标题栏分段点按的筛选键到达 → 落本组件 filter（与页内分段
+   * onFilterSegmentClicked 的落点、副作用逐项一致）。守卫同
+   * onBarKeywordChanged */
+  private onBarFilterKindChanged(): void {
+    if (this.barTopInset <= 0) {
+      return;
+    }
+    if (this.barFilterKind !== this.filter) {
+      this.filter = this.barFilterKind;
+      this.publishMsBarCounts();
+    }
+  }
+
+  /** r427：筛选计数桥（标题栏文件分段的文案数据源，MainTabs 以
+   * @StorageProp 镜像后原地改字）。计数口径与页内分段同源
+   * （kindCounts() 现算 this.files 全集）；值未变不写，与
+   * publishMsBarCounts 同款守卫；仅页签形态发布 */
+  private publishFilterCounts(): void {
+    if (this.barTopInset <= 0) {
+      return;
+    }
+    const counts: FileKindCounts = this.kindCounts();
+    if (AppStorage.get<number>('filesCountAll') !== counts.all) {
+      AppStorage.setOrCreate<number>('filesCountAll', counts.all);
+    }
+    if (AppStorage.get<number>('filesCountVideo') !== counts.video) {
+      AppStorage.setOrCreate<number>('filesCountVideo', counts.video);
+    }
+    if (AppStorage.get<number>('filesCountPhoto') !== counts.photo) {
+      AppStorage.setOrCreate<number>('filesCountPhoto', counts.photo);
+    }
+    if (AppStorage.get<number>('filesCountAudio') !== counts.audio) {
+      AppStorage.setOrCreate<number>('filesCountAudio', counts.audio);
+    }
+  }
+
   /** r406：多选态变化 → 操作条弹窗开/关（进多选先刷新计数再开，
    * 保证弹窗首帧数字就是本实例的）
    * r410：计数桥照常发布（迷你栏内容读同一套键）；弹窗打开断开——操作条
@@ -219,11 +342,47 @@ export struct FileListView {
    * 原样作回退，关闭调用保持（没开过时关也无害）
    * r417：操作条定版改页内直挂（build 根 Stack 底部），本方法只剩计数
    * 发布与休眠弹窗的关闭保持，打开仍断开 */
+  /** r451：文件 List 滚动回调（List.onDidScroll）——把当前 offset 喂
+   * 页签栏隐藏跟踪器（仅页签形态，见 barScrollHide 字段注）；offset
+   * 直读 Scroller 本体（与拖选边缘自动滚动同一读法），多选态作
+   * suppressed 传入 */
+  private onBarScrollFeed(): void {
+    if (this.barTopInset > 0) {
+      this.barScrollHide.feed(TabScrollers.files.currentOffset().yOffset, this.multiSelect);
+    }
+  }
+
   private onMsMultiSelectChanged(): void {
+    // r446：宿主挂载时序（闸门见 msHostShown 字段注，与 HomeTab 同构）
+    // ——每次状态变化先作废待发延时；页签形态进多选重新排队（回调内
+    // 复查 multiSelect，期间已退出则不挂），详细信息页形态即刻挂载；
+    // 退多选即刻撤挂（页签栏恢复动画在已空出的栏位里播）
+    if (this.msHostTimer >= 0) {
+      clearTimeout(this.msHostTimer);
+      this.msHostTimer = -1;
+    }
     if (this.multiSelect) {
       this.publishMsBarCounts();
+      if (this.barTopInset > 0) {
+        this.msHostTimer = setTimeout(() => {
+          this.msHostTimer = -1;
+          if (this.multiSelect) {
+            this.msHostShown = true;
+          }
+        }, MS_BAR_SWAP_DELAY_MS);
+      } else {
+        this.msHostShown = true;
+      }
       return;
     }
+    this.msHostShown = false;
+    // r447：退多选时作废可能残留的滑动多选会话（与 HomeTab 同款）
+    this.dragSelActive = false;
+    this.dragSelStartPath = '';
+    this.dragSelVisited.clear();
+    // r448：退多选同时停边缘自动滚动并复位下标
+    this.dragSelAutoStop();
+    this.dragSelLastIdx = -1;
     this.closeMsBarDialog();
   }
 
@@ -321,6 +480,8 @@ export struct FileListView {
     // r406：文件集变了 → 分段计数文案与弹窗计数桥同步刷新
     this.syncFilterSegmentTexts();
     this.publishMsBarCounts();
+    // r427：标题栏分段的计数桥同帧发布（仅页签形态，方法内守卫）
+    this.publishFilterCounts();
   }
 
   private visibleFiles(): ListedFile[] {
@@ -339,6 +500,244 @@ export struct FileListView {
     }
     this.allSelected = this.isAllSelected();
     this.publishMsBarCounts();
+  }
+
+  /** r447：滑动多选——把一行设到目标选中态（与点按 toggleSelect 同一
+   * 状态字段与收尾口径：整表赋值 + allSelected 回写 + 计数桥发布，
+   * 拖动过程中操作条计数实时刷新） */
+  private setFileSelected(path: string, select: boolean): void {
+    const has: boolean = this.isSelected(path);
+    if (select === has) {
+      return;
+    }
+    if (select) {
+      this.selectedPaths = [...this.selectedPaths, path];
+    } else {
+      this.selectedPaths = this.selectedPaths.filter((p: string) => p !== path);
+    }
+    this.allSelected = this.isAllSelected();
+    this.publishMsBarCounts();
+  }
+
+  /** r447：滑动多选——全局 Y 命中哪一行（fileItemAreas 是 r270 起
+   * 卡片 Row.onAreaChange 实测的全局纵区段，与手势 fingerList 的
+   * globalY 同为窗口坐标；按当前可见顺序查，行间 8vp 间隙不在表
+   * 内、天然不命中） */
+  private dragSelRowAt(globalY: number): string {
+    const visible: ListedFile[] = this.visibleFiles();
+    for (const f of visible) {
+      const area: ItemArea | undefined = this.fileItemAreas.get(f.path);
+      if (area !== undefined && area.h > 0 && globalY >= area.y && globalY < area.y + area.h) {
+        return f.path;
+      }
+    }
+    return '';
+  }
+
+  /** r447：滑动多选——把 [y0, y1] 区段扫过的每一行应用当前方向
+   * （区段扫掠防快速拖动跳行；visited 保证一次拖动每行只处理
+   * 一次、回拖不翻转） */
+  private dragSelSweep(y0: number, y1: number): void {
+    const lo: number = Math.min(y0, y1);
+    const hi: number = Math.max(y0, y1);
+    const visible: ListedFile[] = this.visibleFiles();
+    for (const f of visible) {
+      if (this.dragSelVisited.has(f.path)) {
+        continue;
+      }
+      const area: ItemArea | undefined = this.fileItemAreas.get(f.path);
+      if (area === undefined || area.h <= 0) {
+        continue;
+      }
+      if (area.y < hi && area.y + area.h > lo) {
+        this.dragSelVisited.add(f.path);
+        this.setFileSelected(f.path, this.dragSelSelect);
+      }
+    }
+  }
+
+  /** r448：滑动多选——全局 Y 命中行的可见序下标（dragSelRowAt 的
+   * 下标版；自动滚动时内容在静止手指下移动，靠下标定位当前行） */
+  private dragSelIndexAt(globalY: number): number {
+    const visible: ListedFile[] = this.visibleFiles();
+    for (let i = 0; i < visible.length; i++) {
+      const area: ItemArea | undefined = this.fileItemAreas.get(visible[i].path);
+      if (area !== undefined && area.h > 0 && globalY >= area.y && globalY < area.y + area.h) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  /** r448：滑动多选——把可见序下标 [lastIdx, hitIdx] 区间内的每一行
+   * 应用当前方向（自动滚动专用补齐：内容在静止手指下位移，单靠当前
+   * 点命中会漏掉被位移带过的行；visited 仍保证每行只处理一次） */
+  private dragSelFillTo(hitIdx: number): void {
+    const visible: ListedFile[] = this.visibleFiles();
+    if (hitIdx < 0 || hitIdx >= visible.length) {
+      return;
+    }
+    if (this.dragSelLastIdx < 0) {
+      this.dragSelLastIdx = hitIdx;
+    }
+    const lo: number = Math.min(this.dragSelLastIdx, hitIdx);
+    const hi: number = Math.max(this.dragSelLastIdx, hitIdx);
+    for (let i = lo; i <= hi; i++) {
+      const f: ListedFile = visible[i];
+      if (!this.dragSelVisited.has(f.path)) {
+        this.dragSelVisited.add(f.path);
+        this.setFileSelected(f.path, this.dragSelSelect);
+      }
+    }
+    this.dragSelLastIdx = hitIdx;
+  }
+
+  /** r448：多选操作条栏带高（胶囊 58 + 距底 bottomOffset，两形态
+   * 通用）——列表底缘以下这段被胶囊盖住，自动滚动的底部边缘区以
+   * 胶囊顶缘为有效底界 */
+  private dragSelBandH(): number {
+    return 58 + this.bottomOffset;
+  }
+
+  /** r448：手指 Y 的边缘区判定——回 [方向, 步长]：方向 −1 上滚 /
+   * +1 下滚 / 0 不在区内；边缘区为列表顶缘内 64vp 与有效底界（胶囊
+   * 顶缘）上 64vp；步长随侵入深度由 2vp 线性放大到 14vp */
+  private dragSelEdge(y: number): number[] {
+    if (this.dragSelListBottom <= this.dragSelListTop) {
+      return [0, 0];
+    }
+    const topEnd: number = this.dragSelListTop + 64;
+    if (y < topEnd) {
+      const depth: number = Math.min(64, Math.max(0, topEnd - y));
+      return [-1, 2 + 12 * depth / 64];
+    }
+    const botStart: number = this.dragSelListBottom - this.dragSelBandH() - 64;
+    if (y > botStart) {
+      const depth: number = Math.min(64, Math.max(0, y - botStart));
+      return [1, 2 + 12 * depth / 64];
+    }
+    return [0, 0];
+  }
+
+  /** r448：停边缘自动滚动定时器（并复位到头检测） */
+  private dragSelAutoStop(): void {
+    if (this.dragSelAutoTimer >= 0) {
+      clearInterval(this.dragSelAutoTimer);
+      this.dragSelAutoTimer = -1;
+    }
+    this.dragSelAutoPrevOffset = 0;
+    this.dragSelAutoStuckArm = false;
+  }
+
+  /** r448：按当前手指 Y 启停边缘自动滚动（拖选起手/拖动事件时调用；
+   * 手指停在边缘区时手势事件停发，靠定时器接管滚动与应用） */
+  private dragSelAutoUpdate(): void {
+    if (!this.dragSelActive) {
+      this.dragSelAutoStop();
+      return;
+    }
+    if (this.dragSelEdge(this.dragSelFingerY)[0] !== 0) {
+      if (this.dragSelAutoTimer < 0) {
+        this.dragSelAutoTimer = setInterval(() => {
+          this.dragSelAutoTick();
+        }, 40);
+      }
+    } else {
+      this.dragSelAutoStop();
+    }
+  }
+
+  /** r448：边缘自动滚动一拍——先按当前区段表把静止手指下的行应用
+   * （含下标补齐），再滚动一步：区段表随滚动经 onAreaChange 在下一
+   * 拍前更新，一拍的滞后由下标补齐兜住；每拍步长 ≤14vp 小于一行
+   * 高，不会整行跳过。到头（偏移纹丝不动）即停表 */
+  private dragSelAutoTick(): void {
+    if (!this.dragSelActive || !this.multiSelect) {
+      this.dragSelAutoStop();
+      return;
+    }
+    const edge: number[] = this.dragSelEdge(this.dragSelFingerY);
+    if (edge[0] === 0) {
+      this.dragSelAutoStop();
+      return;
+    }
+    const offset: number = TabScrollers.files.currentOffset().yOffset;
+    if (this.dragSelAutoStuckArm && offset === this.dragSelAutoPrevOffset) {
+      this.dragSelAutoStop();
+      return;
+    }
+    this.dragSelFillTo(this.dragSelIndexAt(this.dragSelFingerY));
+    TabScrollers.files.scrollBy(0, edge[0] * edge[1]);
+    this.dragSelAutoPrevOffset = offset;
+    this.dragSelAutoStuckArm = true;
+  }
+
+  /** r448：右侧条带点按——切换点中行（与卡片点按多选分支同一路径
+   * toggleSelect；条带已遮住选择圈列，卡片本体不会再收到这次点按，
+   * 不会二次翻转） */
+  private dragSelTapToggle(globalY: number): void {
+    const path: string = this.dragSelRowAt(globalY);
+    if (path.length === 0) {
+      return;
+    }
+    // 新触摸先清拖选守卫（与 List 触摸 Down 清守卫同规则）
+    this.dragSelClickGuard = '';
+    this.toggleSelect(path);
+  }
+
+  /** r447：滑动多选起手（条带 PanGesture 识别时触发）——起手行
+   * 决定整段方向并立即应用；起手不在任何行上则整段拖动惰性 */
+  private dragSelBegin(globalY: number): void {
+    this.dragSelVisited.clear();
+    // r448：新拖动先清上一段拖选可能残留的 click 守卫（条带触摸不
+    // 经 List，List 触摸 Down 的清守卫够不着它，见 dragSelTapToggle）
+    this.dragSelClickGuard = '';
+    this.dragSelFingerY = globalY;
+    const path: string = this.dragSelRowAt(globalY);
+    if (path.length === 0) {
+      this.dragSelActive = false;
+      this.dragSelLastIdx = -1;
+      this.dragSelAutoStop();
+      return;
+    }
+    this.dragSelActive = true;
+    this.dragSelStartPath = path;
+    this.dragSelSelect = !this.isSelected(path);
+    this.dragSelLastY = globalY;
+    this.dragSelLastIdx = this.dragSelIndexAt(globalY);
+    this.dragSelVisited.add(path);
+    this.setFileSelected(path, this.dragSelSelect);
+    this.dragSelAutoUpdate();
+  }
+
+  /** r447：滑动多选拖动中——扫掠上次 Y 到本次 Y 的区段 */
+  private dragSelMove(globalY: number): void {
+    if (!this.dragSelActive) {
+      return;
+    }
+    this.dragSelFingerY = globalY;
+    this.dragSelSweep(this.dragSelLastY, globalY);
+    this.dragSelLastY = globalY;
+    // r448：同步最近应用行下标（自动滚动下标补齐的起点）
+    const idx: number = this.dragSelIndexAt(globalY);
+    if (idx >= 0) {
+      this.dragSelLastIdx = idx;
+    }
+    this.dragSelAutoUpdate();
+  }
+
+  /** r447：滑动多选收尾（抬手/手势取消）——置起手行 click 守卫并清
+   * 会话态（守卫语义见 dragSelClickGuard 字段注） */
+  private dragSelFinish(): void {
+    // r448：收尾先停边缘自动滚动（抬手/取消/退多选都经此或 Watch）
+    this.dragSelAutoStop();
+    if (this.dragSelActive && this.dragSelStartPath.length > 0) {
+      this.dragSelClickGuard = this.dragSelStartPath;
+    }
+    this.dragSelActive = false;
+    this.dragSelStartPath = '';
+    this.dragSelLastIdx = -1;
+    this.dragSelVisited.clear();
   }
 
   private selectAll(): void {
@@ -395,6 +794,12 @@ export struct FileListView {
    * 其余走预览/系统打开），不再先进 FileDetails 页 */
   private onCardTap(file: ListedFile): void {
     if (this.multiSelect) {
+      // r447：滑动多选收尾守卫——本次触摸若已走完一段拖选，起手行
+      // 的点按跳过一次，防刚应用的方向被翻回（见 dragSelClickGuard）
+      if (this.dragSelClickGuard === file.path) {
+        this.dragSelClickGuard = '';
+        return;
+      }
       this.toggleSelect(file.path);
       return;
     }
@@ -1088,77 +1493,163 @@ export struct FileListView {
     return FileLister.countByKind(this.files);
   }
 
+  /** r424：搜索行本体（原 build 内联行抽出为构建器，代码逐项不变）。
+   * inList=false（根列形态：详细信息页恒用、页签形态的加载/空态分支也用）
+   * 与旧版一致；inList=true（页签形态作 List 首部条目）时去掉自有横向与
+   * 竖向 padding——横向 16 由 List padding 承担、行距由 List space 8
+   * 给出（HomeTab r422 同式），行内几何与 r417 点按激活制原样保留。
+   * r425：页签形态曾改由钉顶玻璃头部区以 inList=false 调用本行；
+   * r427：玻璃带删除、页签形态的两行改住宿主标题栏（MainTabs 的
+   * filesBarBottom 另有同源一份），本行自此只剩详细信息页形态
+   * （inList=false）一个调用点，inList=true 分支保留备回退 */
+  @Builder
+  private filesSearchRow(inList: boolean) {
+    // 搜索框（文件名过滤，带清除 ✕）
+    Row({ space: 8 }) {
+      if (this.searchReady) {
+        TextInput({ placeholder: '搜索文件名', text: this.keyword }).height(40).borderRadius(20)
+          .id('filesSearchInput')
+          .padding({ left: 16, right: 12 }).layoutWeight(1)
+          .backgroundColor(Theme.isDark() ? '#262629' : '#F2F3F5')
+          .placeholderColor('#8E8E93').fontColor(Theme.text())
+          .onChange((value: string) => {
+            this.keyword = value;
+            // r406：可见集随关键词变，弹窗计数桥的总量同步刷新
+            this.publishMsBarCounts();
+          })
+      } else {
+        // r417：占位行——与真框同几何、同底色，不可聚焦；点按即激活：
+        // 挂真框后约 50ms 显式把焦点给它（focusControl.requestFocus
+        // 按组件 id 派发、下一帧生效，50ms 是等真框挂载落位），用户
+        // 点按意图明确、此时键盘升起是对的。有关键词时照样显示关键
+        // 词与右侧 ✕（✕ 在本 if 之外，不受影响）
+        Row() {
+          Text(this.keyword.length > 0 ? this.keyword : '搜索文件名').fontSize(16)
+            .fontColor(this.keyword.length > 0 ? Theme.text() : '#8E8E93')
+        }.height(40).borderRadius(20).padding({ left: 16, right: 12 }).layoutWeight(1)
+        .alignItems(VerticalAlign.Center)
+        .backgroundColor(Theme.isDark() ? '#262629' : '#F2F3F5')
+        .onClick(() => {
+          this.searchReady = true;
+          setTimeout(() => {
+            focusControl.requestFocus('filesSearchInput');
+          }, 50);
+          logInfo('文件页搜索框已点按激活');
+        })
+      }
+      if (this.keyword.length > 0) {
+        Button('✕').border({ width: 1, color: Theme.controlBorder() }).width(36).height(36).borderRadius(18).fontSize(14)
+          .systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
+          .onClick(() => {
+            this.keyword = '';
+          })
+      }
+    }.padding({ left: inList ? 0 : 16, right: inList ? 0 : 16, top: inList ? 0 : 8, bottom: inList ? 0 : 8 }).width('100%')
+  }
+
+  /** r424：筛选分段行本体（原 build 内联行抽出，理由同 filesSearchRow；
+   * inList 的 padding 取舍同上）。r427：调用点只剩详细信息页形态，
+   * 理由同 filesSearchRow 的 r427 注 */
+  @Builder
+  private filterPillsRow(inList: boolean) {
+    // r406：筛选改 SegmentButton capsule（代自绘 chip，计数走选项原地
+    // 改字，选中黑底白字——见 filterSegmentOptions 字段注；材质在内容区
+    // 的渲染属真机待验）。行 padding 与原 chip 行逐字一致。
+    Row() {
+      SegmentButton({
+        options: this.filterSegmentOptions,
+        selectedIndexes: $filterSegmentIndexes,
+        onItemClicked: (index: number) => {
+          this.onFilterSegmentClicked(index);
+        }
+      })
+    }.padding({ left: inList ? 0 : 16, right: inList ? 0 : 16, bottom: inList ? 0 : 8 }).width('100%')
+  }
+
+  /** r448：多选拖选条带——列表右缘 64vp 透明覆盖列（仅多选态挂载，
+   * 与 List 同 Stack 叠放、右对齐正盖选择圈列，与 HomeTab 同构）：
+   * 条带内的触摸全归它——点按切换点中行、纵向拖动走滑动多选；
+   * 条带外拖动一律是列表本体的原生滚动，多选与滚动自此共存。
+   * Tap 与 Pan 以 Exclusive 手势组仲裁：移动超 5vp 由 Pan 接管、
+   * Tap 取消；原地抬手则 Tap 命中，不会双触发 */
+  @Builder
+  private dragSelStrip() {
+    Column()
+      .width(64)
+      .height('100%')
+      .backgroundColor(Color.Transparent)
+      .gesture(
+        GestureGroup(GestureMode.Exclusive,
+          TapGesture({ count: 1 })
+            .onAction((event: GestureEvent) => {
+              if (event.fingerList.length > 0) {
+                this.dragSelTapToggle(event.fingerList[0].globalY);
+              }
+            }),
+          PanGesture({ fingers: 1, direction: PanDirection.Vertical, distance: 5 })
+            .onActionStart((event: GestureEvent) => {
+              if (event.fingerList.length > 0) {
+                this.dragSelBegin(event.fingerList[0].globalY);
+              }
+            })
+            .onActionUpdate((event: GestureEvent) => {
+              if (event.fingerList.length > 0) {
+                this.dragSelMove(event.fingerList[0].globalY);
+              }
+            })
+            .onActionEnd(() => {
+              this.dragSelFinish();
+            })
+            .onActionCancel(() => {
+              this.dragSelFinish();
+            })
+        )
+      )
+  }
+
   build() {
     Stack({ alignContent: Alignment.Bottom }) {
       Column() {
-        // r422：文件页签的栏高占位（barTopInset，见字段注）；详细信息页为
-        // 0、不渲染，本页其余布局与旧版逐项一致
-        if (this.barTopInset > 0) {
-          Column().width('100%').height(this.barTopInset)
+        // r427：页签形态（barTopInset>0）的搜索/分段两行已搬进宿主标题
+        // 栏 bottomBuilder（MainTabs 的 filesBarBottom，与首页分段同托管
+        // 同系统材质——r425/r426 的内容区自绘玻璃带观感与系统材质不同、
+        // 真机被否，整带删除），本列只剩列表/加载/空态，顶部以 barTopInset
+        // 等高占位让开整个标题栏（栏高已含 bottomBuilder 两行，见
+        // barTopInset 字段注）。详细信息页形态（barTopInset=0）根列两行
+        // 与旧版逐项一致、无占位
+        if (this.barTopInset === 0) {
+          this.filesSearchRow(false)
+          this.filterPillsRow(false)
         }
-        // 搜索框（文件名过滤，带清除 ✕）
-        Row({ space: 8 }) {
-          if (this.searchReady) {
-            TextInput({ placeholder: '搜索文件名', text: this.keyword }).height(40).borderRadius(20)
-              .id('filesSearchInput')
-              .padding({ left: 16, right: 12 }).layoutWeight(1)
-              .backgroundColor(Theme.isDark() ? '#262629' : '#F2F3F5')
-              .placeholderColor('#8E8E93').fontColor(Theme.text())
-              .onChange((value: string) => {
-                this.keyword = value;
-                // r406：可见集随关键词变，弹窗计数桥的总量同步刷新
-                this.publishMsBarCounts();
-              })
-          } else {
-            // r417：占位行——与真框同几何、同底色，不可聚焦；点按即激活：
-            // 挂真框后约 50ms 显式把焦点给它（focusControl.requestFocus
-            // 按组件 id 派发、下一帧生效，50ms 是等真框挂载落位），用户
-            // 点按意图明确、此时键盘升起是对的。有关键词时照样显示关键
-            // 词与右侧 ✕（✕ 在本 if 之外，不受影响）
-            Row() {
-              Text(this.keyword.length > 0 ? this.keyword : '搜索文件名').fontSize(16)
-                .fontColor(this.keyword.length > 0 ? Theme.text() : '#8E8E93')
-            }.height(40).borderRadius(20).padding({ left: 16, right: 12 }).layoutWeight(1)
-            .alignItems(VerticalAlign.Center)
-            .backgroundColor(Theme.isDark() ? '#262629' : '#F2F3F5')
-            .onClick(() => {
-              this.searchReady = true;
-              setTimeout(() => {
-                focusControl.requestFocus('filesSearchInput');
-              }, 50);
-              logInfo('文件页搜索框已点按激活');
-            })
-          }
-          if (this.keyword.length > 0) {
-            Button('✕').border({ width: 1, color: Theme.controlBorder() }).width(36).height(36).borderRadius(18).fontSize(14)
-              .systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
-              .onClick(() => {
-                this.keyword = '';
-              })
-          }
-        }.padding({ left: 16, right: 16, top: 8, bottom: 8 }).width('100%')
-
-        // r406：筛选改 SegmentButton capsule（代自绘 chip，计数走选项原地
-        // 改字，选中黑底白字——见 filterSegmentOptions 字段注；材质在内容区
-        // 的渲染属真机待验）。行 padding 与原 chip 行逐字一致。
-        Row() {
-          SegmentButton({
-            options: this.filterSegmentOptions,
-            selectedIndexes: $filterSegmentIndexes,
-            onItemClicked: (index: number) => {
-              this.onFilterSegmentClicked(index);
-            }
-          })
-        }.padding({ left: 16, right: 16, bottom: 8 }).width('100%')
 
         // 文件列表
         if (this.loading) {
+          // r427：页签形态以栏总高（barTopInset，已含栏内两行）占位，
+          // 文案起始位与 r426（栏高 + 玻璃带实高）逐项等值
+          if (this.barTopInset > 0) {
+            Column().width('100%').height(this.barTopInset)
+          }
           Text('加载中…').textAlign(TextAlign.Center).layoutWeight(1).fontColor(Theme.text())
         } else if (this.visibleFiles().length === 0) {
+          if (this.barTopInset > 0) {
+            Column().width('100%').height(this.barTopInset)
+          }
           Text(this.files.length === 0 ? '还没有文件，去下载点东西吧' : '没有匹配的文件')
             .textAlign(TextAlign.Center).layoutWeight(1).padding(24).fontColor(Theme.text())
         } else {
+          // r448：列表与拖选条带同 Stack 叠放（条带见 dragSelStrip，
+          // 仅多选态挂载、右对齐覆盖选择圈列）
+          Stack({ alignContent: Alignment.End }) {
           List({ space: 8, scroller: TabScrollers.files }) {
+            if (this.barTopInset > 0) {
+              // r427：List 顶到组件顶（y=0）钻宿主标题栏之下滚动；首占位
+              // 高 = barTopInset − 8：占位 + List space 8 后首卡顶缘正落
+              // 栏底（barTopInset 已含栏内搜索/分段两行高），与 r426 静止
+              // 几何（旧栏高 + 玻璃带实高）逐项等值
+              ListItem() {
+                Column().width('100%').height(this.barTopInset - 8)
+              }
+            }
             // r304：key 必须带上选中态与搜索命中态——ForEach 按 key 缓存条目视图，key 只用 path 时
             // selectedPaths / keyword 变化不会重跑条目构建，全选后卡片的选择圈停在空心（真机录屏证实，
             // 计数条靠 r287 的分支重建才对得上）；key 随状态变，条目即按新状态重建
@@ -1211,10 +1702,13 @@ export struct FileListView {
               // 同款写法），多选时传 {} 不启用
               .swipeAction(this.multiSelect ? {} : { end: { builder: () => { this.fileSwipeEndActions(file); } } })
             }, (file: ListedFile) => file.path + '|' + (this.isSelected(file.path) ? '1' : '0') + '|' + (this.isMatched(file) ? '1' : '0'))
-          }.layoutWeight(1).padding({ left: 16, right: 16, bottom: this.multiSelect ? 58 + this.bottomOffset + 8 : 0 })
+          }.width('100%').height('100%').padding({ left: 16, right: 16, bottom: 0 })
           // r404：多选时列表底部留白 = 壳高 58 + 距底 bottomOffset + 间隙 8——
           // 本页操作条是 Stack 悬浮覆盖（非在流布局），不留白则最后一行滚不到
           // 壳上方；非多选留白 0、原行为不变
+          // r445：撤掉多选留白（两模式恒 0，与 HomeTab 同步）——审计定案
+          // 同 HomeTab r445 注：留白高过整条栏带、内容到不了栏后方；
+          // 撤后内容可滑到胶囊下羽化，与主底栏压列表行为一致
           // r347：同 HomeTab，文件列表也开弹性越界（Spring + alwaysEnabled，
           // 内容不足一屏时也能跟手滑出、松手弹回，照奇妙下载录屏手感）
           .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
@@ -1223,6 +1717,35 @@ export struct FileListView {
           // 它头上、输入法自动升起（录屏实证）；列表拿默认焦点后不再自动
           // 弹，搜索框点按聚焦行为不变
           .defaultFocus(true)
+          // r448：滑动多选改条带分区模型（推翻 r447 的整表手势仲裁，
+          // 与 HomeTab 同构）——列表滚动交互两态都恢复原生（不再关
+          // enableScrollInteraction、List 本体不再挂 PanGesture），
+          // 拖选改由右缘条带独占（见 dragSelStrip）；条带外拖动一律
+          // 原生滚动，多选与滚动共存。条带内拖选进行中手指停到列表
+          // 上下边缘区时另有边缘自动滚动（见 dragSelAuto* 系列），
+          // 其区界基准是 List 本体区段
+          .onAreaChange((oldArea: Area, newArea: Area) => {
+            this.dragSelListTop = this.areaNum(newArea.globalPosition.y);
+            this.dragSelListBottom = this.dragSelListTop + this.areaNum(newArea.height);
+          })
+          .onTouch((event: TouchEvent) => {
+            // r447：新触摸 Down 即清 click 守卫（守卫只拦拖选那一次
+            // 触摸收尾的 click，见 dragSelClickGuard 字段注）
+            if (event.type === TouchType.Down) {
+              this.dragSelClickGuard = '';
+            }
+          })
+          // r451：页签栏滚动隐藏——滚动中把当前 offset 喂跟踪器
+          // （判定见 onBarScrollFeed 与 TabBarScrollHideTracker 注）
+          .onDidScroll(() => {
+            this.onBarScrollFeed();
+          })
+            // r448：拖选条带（仅多选态挂载）——右对齐覆盖选择圈列，
+            // 条带内点按/拖动归条带，条带外仍是列表原生滚动
+            if (this.multiSelect) {
+              this.dragSelStrip()
+            }
+          }.width('100%').layoutWeight(1)
         }
       }.width('100%').height('100%')
 
@@ -1231,19 +1754,33 @@ export struct FileListView {
       // 与 MultiSelectBarDialog），列表底部留白（List padding 的多选式）
       // 维持 r404 口径不变。
       // r417：操作条定版回页内直挂（推翻弹窗 / 迷你栏，用户最终拍板）——
-      // 根 Stack 底部（alignContent Bottom）居中一条自绘磨砂玻璃胶囊
-      // （MultiSelectBarContent，计数/动作桥与旧宿主同一套键）；距底
-      // bottomOffset：文件页由 FilesTab 传页签栏同式 max(bottomInsetVp,
-      // 28) + 8，进多选时页签栏由 MainTabs 隐藏动画整条收起、胶囊正落
-      // 原页签栏位（r404 形态）；详细信息页宿主传的值同理（与旧弹窗的
-      // 偏移语义一致）。外层 Row 整宽 + 内部居中，Stack 横向默认居中
-      // 与之不冲突；列表底部留白（多选式 58 + bottomOffset + 8）已按
-      // 此壳位预留，最后一行不被遮。
-      if (this.multiSelect) {
+      // 根 Stack 底部（alignContent Bottom）居中一条操作条（计数/动作
+      // 桥与旧宿主同一套键）；距底 bottomOffset：文件页由 FilesTab 传
+      // 页签栏同式 max(bottomInsetVp, 28) + 8，进多选时页签栏由
+      // MainTabs 隐藏动画整条收起、操作条正落原页签栏位（r404 形态）；
+      // 详细信息页宿主传的值同理（与旧弹窗的偏移语义一致）。外层 Row
+      // 整宽 + 内部居中，Stack 横向默认居中与之不冲突；列表底部留白
+      // （多选式 58 + bottomOffset + 8）已按此壳位预留，最后一行不被遮。
+      // r433：条本体换 HdsTabs 宿主的真系统材质悬浮栏（MultiSelectBarHost，
+      // 华为工单 D657224 demo 形态）；距底改经宿主的 bottomMargin 传入
+      // （= this.bottomOffset 原值），外层 Row 不再带 padding。
+      // r446：挂载条件由 multiSelect 本体改闸门 msHostShown（进多选延
+      // 时等页签栏收净、退多选即刻撤，见 onMsMultiSelectChanged）；
+      // 入场一次短促升起+淡入（200ms），退场无过渡即刻消失（不对称
+      // 转场，保证与页签栏恢复动画零重叠）
+      if (this.msHostShown) {
         Row() {
-          MultiSelectBarContent({ page: 'files' })
-        }.width('100%').justifyContent(FlexAlign.Center)
-        .padding({ bottom: this.bottomOffset })
+          MultiSelectBarHost({ page: 'files', bottomMargin: this.bottomOffset })
+        }.width('100%').height('100%').justifyContent(FlexAlign.Center)
+        // r442：宿主改全屏覆盖（见 MultiSelectBarDialog 头注）——外层
+        // Row 同步撑满根 Stack 并设 Transparent，胶囊外区域不阻塞
+        // 列表点按 / 滚动与侧滑，命中只落在胶囊本体上
+        .hitTestBehavior(HitTestMode.Transparent)
+        .transition(TransitionEffect.asymmetric(
+          TransitionEffect.OPACITY.combine(TransitionEffect.translate({ y: 16 }))
+            .animation({ duration: 200, curve: Curve.EaseOut }),
+          TransitionEffect.OPACITY.animation({ duration: 0 })
+        ))
       }
     }.width('100%').layoutWeight(1)
     .onVisibleAreaChange([0.5], (visible: boolean) => {

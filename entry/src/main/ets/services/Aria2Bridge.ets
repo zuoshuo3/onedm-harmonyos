@@ -32,18 +32,122 @@ function headersToString(headers: Record<string, string>): string {
 export type Aria2ProgressCallback = (completed: number, total: number) => void;
 
 /** Aria2 下载单个文件到 outPath（outPath 父目录须已存在）。成功 resolve，失败 reject。
- *  r253：可选 onProgress，下载进行中约每 200ms 报一次进度。 */
+ *  r253：可选 onProgress，下载进行中约每 200ms 报一次进度。
+ *  r456：可选 cancelKey——本轮下载的取消键，cancelDownload(同键) 可中断它；
+ *  被取消时 reject 的 Error message 含 ARIA2_CANCELLED 标记（见 isAria2Cancelled）。 */
 export async function download(url: string, outPath: string,
   headers: Record<string, string>, range?: string,
-  onProgress?: Aria2ProgressCallback): Promise<void> {
-  await downloadOrThrow(url, outPath, headers, range, onProgress);
+  onProgress?: Aria2ProgressCallback, cancelKey?: string): Promise<void> {
+  await downloadOrThrow(url, outPath, headers, range, onProgress, cancelKey);
+}
+
+/** r463：批量下载的一项（与 HLS 一批分片一一对应，下标即批内序号）。 */
+export interface Aria2BatchItem {
+  url: string;
+  outPath: string;
+  headers: Record<string, string>;
+  /** "" 表示整文件，否则 "start-end"（BYTERANGE 分片用） */
+  range: string;
+}
+
+/** r463：批量下载的一项结果（与 items 按下标严格对齐）。 */
+export interface Aria2BatchItemResult {
+  ok: boolean;
+  /** 该项失败/取消的原因串（成功时为空）；cancelled 为 true 时含 ARIA2_CANCELLED 标记 */
+  error: string;
+  cancelled: boolean;
+}
+
+/** r463：批量进度回调：index 是项下标，completed/total 同单文件口径。 */
+export type Aria2BatchProgressCallback = (index: number, completed: number, total: number) => void;
+
+/** native 逐项结果 JSON 的形状（与 napi_init.cpp 的 SerializeBatchResults 对应）。 */
+interface Aria2BatchResultJson {
+  i: number;
+  ok: boolean;
+  bytes: number;
+  cancelled: boolean;
+  err: string;
 }
 
 /**
- * r250：下载失败时，把 native 侧留下的 aria2.log 尾部（约 2KB）记进运行日志，再删掉
- * 日志文件。native 侧失败时不删 aria2.log（成功时才删），所以这里能读到 Aria2 底层
+ * r463：Aria2 单会话批量下载——一次 native 调用里一个会话挂多项并发下
+ * （见 aria2_bridge.h 的纪律说明：全程仍只有一个会话，多会话并发是 r461 的死路）。
+ * resolve 的是逐项结果（单项失败只记该项、不整批 reject）；reject 只发生在
+ * 整批没跑起来（参数非法/native 缺失）。有任一项失败（非取消）时，把会话的
+ * aria2 日志尾部记进运行日志一次（与单文件失败同口径，日志是会话共用的一个）。
+ * 旧 .so 没有此导出时抛错，调用方据此退回逐片单下路径。
+ */
+export async function downloadBatch(items: Aria2BatchItem[],
+  onProgress?: Aria2BatchProgressCallback, cancelKey?: string): Promise<Aria2BatchItemResult[]> {
+  if (items.length === 0) {
+    return [];
+  }
+  const fn = (aria2 as Record<string, Object>)['downloadAria2Batch'];
+  if (typeof fn !== 'function') {
+    throw new Error('Aria2 批量下载不可用（native 无此导出）');
+  }
+  const urls: string[] = items.map((it: Aria2BatchItem): string => it.url);
+  const outs: string[] = items.map((it: Aria2BatchItem): string => it.outPath);
+  const headersArr: string[] = items.map((it: Aria2BatchItem): string => headersToString(it.headers));
+  const ranges: string[] = items.map((it: Aria2BatchItem): string => it.range);
+  let json: string;
+  try {
+    json = await (fn as (urls: string[], outs: string[], headers: string[], ranges: string[],
+      options: string, onProgress?: Aria2BatchProgressCallback,
+      cancelKey?: string) => Promise<string>)(urls, outs, headersArr, ranges,
+      SettingsStore.getInstance().aria2OptionsString(), onProgress, cancelKey ?? '');
+  } catch (e) {
+    dumpAria2LogTail(items[0].outPath);
+    throw e instanceof Error ? e : new Error(`${e}`);
+  }
+  const parsed: Aria2BatchResultJson[] = JSON.parse(json) as Aria2BatchResultJson[];
+  const out: Aria2BatchItemResult[] = items.map((): Aria2BatchItemResult =>
+    ({ ok: false, error: 'Aria2 批量下载无结果', cancelled: false }));
+  let anyFailed: boolean = false;
+  for (const r of parsed) {
+    if (r.i >= 0 && r.i < out.length) {
+      out[r.i] = { ok: r.ok, error: r.err ?? '', cancelled: r.cancelled };
+      if (!r.ok && !r.cancelled) {
+        anyFailed = true;
+      }
+    }
+  }
+  if (anyFailed) {
+    dumpAria2LogTail(items[0].outPath);
+  }
+  return out;
+}
+
+/**
+ * r456：按取消键中断在途的 Aria2 下载（HLS 暂停/取消任务时用）。
+ * 同步、立即返回：native 侧只置标志，下载线程在自己的轮询里（≲1 秒）摘除下载。
+ * 没有同键下载在跑时是空操作；native 不支持（旧 .so 无此导出）时静默忽略——
+ * 调用方的暂停标志仍会在分片边界兜底停下，只是慢一拍。
+ */
+export function cancelDownload(cancelKey: string): void {
+  if (cancelKey.length === 0) {
+    return;
+  }
+  try {
+    aria2.cancelAria2Download(cancelKey);
+  } catch (e) {
+    // 忽略：见函数说明
+  }
+}
+
+/** r456：这个错误是不是“被取消”（native 返回 ARIA2_CANCELLED 码、原因串带同名标记）。 */
+export function isAria2Cancelled(e: Object | string): boolean {
+  const msg: string = e instanceof Error ? e.message : `${e}`;
+  return msg.indexOf('ARIA2_CANCELLED') >= 0;
+}
+
+/**
+ * r250：下载失败时，把 native 侧留下的 aria2 日志尾部（约 2KB）记进运行日志，再删掉
+ * 日志文件。native 侧失败时不删日志（成功时才删），所以这里能读到 Aria2 底层
  * 的失败原文；下次用户发来的日志里直接有真原因，不用再猜。读不到/删不掉都不阻塞。
- * 注意：下载是全局锁串行的，这里在同一轮调用里同步读完就删，不会和下一轮的日志撞上。
+ * r462：native 侧日志名随 r461 回滚恢复同目录固定名 aria2.log（见 aria2_bridge.cpp），
+ * 这里拼回固定名；串行下载下同目录同时只有一个日志，无互串问题。
  */
 function dumpAria2LogTail(outPath: string): void {
   const slash: number = outPath.lastIndexOf('/');
@@ -72,13 +176,13 @@ function dumpAria2LogTail(outPath: string): void {
   }
 }
 
-/** 调 native 下载；失败时先把 aria2.log 尾部记进运行日志、删掉日志文件，再把原错抛回。 */
+/** 调 native 下载；失败时先把 aria2 日志尾部记进运行日志、删掉日志文件，再把原错抛回。 */
 async function downloadOrThrow(url: string, outPath: string,
   headers: Record<string, string>, range?: string,
-  onProgress?: Aria2ProgressCallback): Promise<void> {
+  onProgress?: Aria2ProgressCallback, cancelKey?: string): Promise<void> {
   try {
     await aria2.downloadAria2(url, outPath, headersToString(headers), range ?? '',
-      SettingsStore.getInstance().aria2OptionsString(), onProgress);
+      SettingsStore.getInstance().aria2OptionsString(), onProgress, cancelKey ?? '');
   } catch (e) {
     dumpAria2LogTail(outPath);
     // ArkTS 不允许 throw 任意类型：是 Error 就原样抛，否则包成 Error（HlsDownloader 同款写法）。
@@ -88,9 +192,9 @@ async function downloadOrThrow(url: string, outPath: string,
 
 /** Aria2 拉文本（清单）：下到 tmpPath，读成字符串，删临时文件。 */
 export async function fetchText(url: string, headers: Record<string, string>,
-  tmpPath: string): Promise<string> {
+  tmpPath: string, cancelKey?: string): Promise<string> {
   try {
-    await downloadOrThrow(url, tmpPath, headers, '');
+    await downloadOrThrow(url, tmpPath, headers, '', undefined, cancelKey);
     const stat: fs.Stat = fs.statSync(tmpPath);
     if (stat.size <= 0) {
       throw new Error('Aria2 拉到的文件是空的');
@@ -111,9 +215,10 @@ export async function fetchText(url: string, headers: Record<string, string>,
  * r253：可选 onProgress，下载进行中约每 200ms 报一次进度。
  */
 export async function fetchArrayBuffer(url: string, headers: Record<string, string>,
-  tmpPath: string, range?: string, onProgress?: Aria2ProgressCallback): Promise<ArrayBuffer> {
+  tmpPath: string, range?: string, onProgress?: Aria2ProgressCallback,
+  cancelKey?: string): Promise<ArrayBuffer> {
   try {
-    await downloadOrThrow(url, tmpPath, headers, range, onProgress);
+    await downloadOrThrow(url, tmpPath, headers, range, onProgress, cancelKey);
     const stat: fs.Stat = fs.statSync(tmpPath);
     if (stat.size <= 0) {
       throw new Error('Aria2 拉到的文件是空的');
@@ -137,7 +242,7 @@ export async function fetchArrayBuffer(url: string, headers: Record<string, stri
 
 /** Aria2 拉文本并返回字节（解密密钥等要原始字节时用，不经过 TextDecoder）。 */
 export async function fetchBytes(url: string, headers: Record<string, string>,
-  tmpPath: string, range?: string): Promise<Uint8Array> {
-  const buf: ArrayBuffer = await fetchArrayBuffer(url, headers, tmpPath, range);
+  tmpPath: string, range?: string, cancelKey?: string): Promise<Uint8Array> {
+  const buf: ArrayBuffer = await fetchArrayBuffer(url, headers, tmpPath, range, undefined, cancelKey);
   return new Uint8Array(buf);
 }

@@ -8,6 +8,7 @@ import { HdsColorPicker } from '@kit.UIDesignKit';
 import { ShortcutStore, ShortcutItem } from '../services/ShortcutStore';
 import { Theme } from '../services/Theme';
 import { Immersive } from '../services/Immersive';
+import { PageScrollers } from '../services/PageScrollers';
 
 const SHORTCUT_COLORS: string[] = ['#1A73E8', '#D93025', '#188038', '#E8710A', '#9334E6', '#00796B', '#5F6368'];
 
@@ -18,6 +19,7 @@ export struct Shortcuts {
   @State titleInput: string = '';
   @State urlInput: string = '';
   @State colorInput: string = '#1A73E8';
+  @StorageProp('topInsetVp') topInsetVp: number = 48;
 
   async aboutToAppear(): Promise<void> {
     await this.reload();
@@ -29,8 +31,19 @@ export struct Shortcuts {
 
   build(): void {
     Column() {
-      Text('浏览器底部的快捷方式栏：点一下打开对应网页。')
-        .fontSize(13).fontColor(Theme.muted()).padding({ left: 16, right: 16, bottom: 8 })
+      List({ scroller: PageScrollers.shortcuts }) {
+        // r424：栏高占位 + 说明行 + 新增表单卡改作 List 首部条目
+        // （HomeTab r422 同式）——滚动时头部随列表滑走、条目钻到宿主
+        // 标题栏下成为渐变模糊的作用面（r423 根列形态实测无此效）。
+        // 说明行的横向 16 改由 List padding 承担（去掉自有横向 padding）
+        ListItem() {
+          Column().width('100%').height(this.topInsetVp + 56)
+        }
+        ListItem() {
+          Text('浏览器底部的快捷方式栏：点一下打开对应网页。')
+            .fontSize(13).fontColor(Theme.muted()).padding({ bottom: 8 })
+        }
+        ListItem() {
 
       Column() {
         Text('新增快捷方式').fontSize(15).fontColor(Theme.text())
@@ -68,8 +81,8 @@ export struct Shortcuts {
           }
         }).systemMaterial(Theme.material())
       }.padding(12).backgroundColor(Theme.surface()).borderRadius(8)
+        }
 
-      List() {
         ForEach(this.items, (item: ShortcutItem) => {
           ListItem() {
             Row({ space: 8 }) {

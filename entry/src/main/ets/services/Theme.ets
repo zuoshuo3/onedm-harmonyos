@@ -101,6 +101,16 @@ export class Theme {
   }
 
   /**
+   * r433：悬浮栏 gradientMask 的罩色——页底色加 40% alpha（0x66），照华为
+   * 工单 D657224 demo 的 #66F1F3F5（= 浅色页底 #F2F3F5 @ 40%）；深色自动
+   * 跟深色页底 #121212 → #66121212，不写死浅色。MainTabs 主底栏与多选
+   * 操作条宿主共用。
+   */
+  static gradientMaskColor(): string {
+    return Theme.withAlpha(Theme.background(), '66');
+  }
+
+  /**
    * 卡片/输入框底色。r348 用户指令：浅色卡片改纯白 #FFFFFF——此前与页底
    * 同为 #F2F3F5，真机上卡片与灰页底糊成一片（用户红圈对照奇妙下载的白卡）；
    * 本函数全部消费方均为卡片/行/输入类表面（设置行、任务卡、文件行、各列表

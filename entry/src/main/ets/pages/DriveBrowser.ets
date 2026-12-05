@@ -14,6 +14,7 @@ import { Theme } from '../services/Theme';
 import { formatSize } from '../utils/UrlUtils';
 import { logWarn } from '../utils/Logger';
 import { Immersive } from '../services/Immersive';
+import { PageScrollers } from '../services/PageScrollers';
 import common from '@ohos.app.ability.common';
 
 @Component
@@ -27,6 +28,7 @@ export struct DriveBrowser {
   @State currentFolderId: string = '';
   @State folderPath: string[] = [];
   @State folderNames: string[] = [];
+  @StorageProp('topInsetVp') topInsetVp: number = 48;
 
   private codeVerifier: string = '';
 
@@ -40,8 +42,37 @@ export struct DriveBrowser {
 
 
 
+  /** r424：路径行本体（原 build 内联行抽出，代码逐项不变）——根列形态
+   * （加载/空态）与 List 首部条目形态共用；作条目时自有横向 padding 与
+   * 文件行条目的内边距同为 16、叠加 List padding 后同处 32 内缩，恰与
+   * 文件行对齐（旧根列形态路径行在 16、文件行在 32，本就不齐） */
+  @Builder
+  private drivePathRow() {
+    Row({ space: 8 }) {
+      if (this.folderPath.length > 0) {
+        Button('上级').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).onClick(() => {
+          this.goUp();
+        }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)}
+      Text(this.folderNames.length > 0 ? this.folderNames.join(' / ') : '根目录')
+        .layoutWeight(1)
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+      Button('刷新').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).onClick(() => {
+        this.loadFolder(this.currentFolderId);
+      }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
+    Button('退出登录').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).onClick(() => {
+        this.logout();
+      }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)}.padding({ left: 16, right: 16, bottom: 8 })
+  }
+
   build(): void {
     Column() {
+      // r423：栏高占位（根列顶部，授权表单与文件列表两种状态都让开标题栏）
+      // r424：文件列表态改由 List 首部占位承担（见 List 内注），根列占位
+      // 只在无 List 的状态（未授权表单 / 加载中 / 空文件夹）渲染
+      if (!this.authorized || this.loading || this.files.length === 0) {
+        Column().width('100%').height(this.topInsetVp + 56)
+      }
 
       if (!this.authorized) {
         // 授权区
@@ -78,28 +109,23 @@ export struct DriveBrowser {
         }.padding({ left: 16, right: 16, top: 12, bottom: 12 }).alignItems(HorizontalAlign.Start)
       } else {
         // 文件浏览区
-        Row({ space: 8 }) {
-          if (this.folderPath.length > 0) {
-            Button('上级').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).onClick(() => {
-              this.goUp();
-            }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)}
-          Text(this.folderNames.length > 0 ? this.folderNames.join(' / ') : '根目录')
-            .layoutWeight(1)
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-          Button('刷新').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).onClick(() => {
-            this.loadFolder(this.currentFolderId);
-          }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
-        Button('退出登录').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).onClick(() => {
-            this.logout();
-          }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)}.padding({ left: 16, right: 16, bottom: 8 })
+        this.drivePathRow()
 
         if (this.loading) {
           Text('加载中…').textAlign(TextAlign.Center).layoutWeight(1)
         } else if (this.files.length === 0) {
           Text('这个文件夹是空的').textAlign(TextAlign.Center).layoutWeight(1)
         } else {
-          List({ space: 8 }) {
+          List({ space: 8, scroller: PageScrollers.driveBrowser }) {
+            // r424：栏高占位 + 路径行作 List 首部条目（HomeTab r422
+            // 同式）——滚动时路径行随列表滑走、文件行钻到宿主标题栏下
+            // 成为渐变模糊的作用面（r423 根列形态实测无此效）
+            ListItem() {
+              Column().width('100%').height(this.topInsetVp + 56)
+            }
+            ListItem() {
+              this.drivePathRow()
+            }
             ForEach(this.files, (file: DriveFile) => {
               ListItem() {
                 Row() {

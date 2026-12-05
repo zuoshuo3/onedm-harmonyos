@@ -6,6 +6,7 @@
 import { SettingsStore } from '../services/SettingsStore';
 import { Theme } from '../services/Theme';
 import { Immersive } from '../services/Immersive';
+import { PageScrollers } from '../services/PageScrollers';
 import { logWarn } from '../utils/Logger';
 
 /** 文本/数字编辑弹窗（点行右侧的值打开，输完点保存） */
@@ -94,6 +95,7 @@ export struct Aria2Settings {
   @State timeoutSec: number = 60;
   @State maxTries: number = 5;
   @State retryWaitSec: number = 0;
+  @StorageProp('topInsetVp') topInsetVp: number = 48;
 
   private editController: CustomDialogController | null = null;
   private optionController: CustomDialogController | null = null;
@@ -218,8 +220,10 @@ export struct Aria2Settings {
   }
 
   build(): void {
-    Scroll() {
+    Scroll(PageScrollers.aria2Settings) {
       Column() {
+        // r423：栏高占位（topInsetVp + 56）
+        Column().width('100%').height(this.topInsetVp + 56)
         Text('基础设置').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text())
           .width('100%').textAlign(TextAlign.Center).padding({ top: 20, bottom: 8 })
         Column() {

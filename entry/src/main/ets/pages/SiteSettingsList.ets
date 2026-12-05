@@ -7,6 +7,7 @@ import promptAction from '@ohos.promptAction';
 import { SiteSettingsStore, SiteSettings } from '../services/SiteSettingsStore';
 import { Theme } from '../services/Theme';
 import { Immersive } from '../services/Immersive';
+import { PageScrollers } from '../services/PageScrollers';
 
 @Component
 export struct SiteSettingsList {
@@ -14,6 +15,7 @@ export struct SiteSettingsList {
   @State editing: SiteSettings | null = null;
   @State showEdit: boolean = false;
   @State editUa: string = '';
+  @StorageProp('topInsetVp') topInsetVp: number = 48;
 
   async aboutToAppear(): Promise<void> {
     await this.reload();
@@ -29,9 +31,17 @@ export struct SiteSettingsList {
   build(): void {
     Stack() {
       Column() {
-      Text('每个网站可以单独设广告拦截、桌面模式、JavaScript、UA，没设过的站走全局设置。').fontSize(13).fontColor(Theme.muted()).padding({ left: 16, right: 16, top: 12, bottom: 8 })
-
-      List() {
+      List({ scroller: PageScrollers.siteSettings }) {
+        // r424：栏高占位 + 说明行改作 List 首部条目（HomeTab r422
+        // 同式）——滚动时说明行随列表滑走、条目钻到宿主标题栏下成为
+        // 渐变模糊的作用面（r423 根列形态实测无此效）。本页 List 无
+        // 横向 padding（条目自带 margin），说明行自有 padding 原样保留
+        ListItem() {
+          Column().width('100%').height(this.topInsetVp + 56)
+        }
+        ListItem() {
+          Text('每个网站可以单独设广告拦截、桌面模式、JavaScript、UA，没设过的站走全局设置。').fontSize(13).fontColor(Theme.muted()).padding({ left: 16, right: 16, top: 12, bottom: 8 })
+        }
         ForEach(this.sites, (s: SiteSettings) => {
           ListItem() {
             Column() {

@@ -1,40 +1,118 @@
 /**
- * r406：多选操作条的弹窗内容（首页 / 文件页共用一个组件，靠 page 参数分桥）。
- * 背景：HdsActionBar 挂不上 systemMaterial（r403 编译器实证拒绝），改走
- * promptAction 自定义弹窗承载（计数 + 三枚圆钮），几何照 r357 定版的操作
- * 条：总宽 306、高 58、计数区 64、钮 48×3、间距 24、两端内距 13（306 =
- * 13 + 64 + 24 + 48×3 + 24×2 + 13）。
- * r407：r406 把材质挂在弹窗选项的 systemMaterial 上，真机盒面完全透明、
- * 没画出来；改挂内容根 Row 自己的胶囊（r365 定案弹窗内组件级
- * systemMaterial 可渲染），弹窗只做无模态透明容器，选项不再带材质。
- * r409：r407 真机胶囊成了不透明的白块，用户拍板要的是和底部导航栏一样
- * 的沉浸光感材质、不要玻璃 + 模糊替代配方。最终形态：材质回弹窗选项级
- * systemMaterial，但用打开处现造的独立新实例（见 HomeTab / FileListView，
- * 不走 Theme.immersive 缓存单例）；内容恢复透明、只留描边勾勒胶囊轮廓。
- * 注：选项 backgroundColor 在 BaseDialogOptions 里不存在（仅另一个重载
- * 的 CustomDialogOptions 有），编译器拒绝，故未加。
- * 桥：计数经 AppStorage 读（首页 homeSelectedCount / homeVisibleCount 由
- * HomeTab 现有 publishBarSelection 发布；文件页 filesBarSelectedCount /
- * filesBarVisibleCount 由 FileListView 发布）；三钮点按先写动作名键、再自增
- * 信号键回宿主页执行现成处理（与标题栏信号桥同款，先写值后发信号）。
- * r414：当前页改走 AppStorage 键 'msBarPage'（见 pageNow）——迷你栏宿主
- * 里 ComponentContent.update 改参与装配/展开动画抢跑会被吞（r413 文件页
- * 计数 0/0 实证），构造参数 page 只作弹窗回退与懒创建兜底。
- * r417：宿主定版改为页内直挂（HomeTab / FileListView 根 Stack 底部，多选
- * 时渲染），迷你栏路线推翻、MainTabs 不再写 'msBarPage'（该键恒空，
- * pageNow 自动回落构造参数）。胶囊表面改回磨砂玻璃配方：Theme.glass()
- * 底色 + backgroundBlurStyle(Thin) + controlBorder 描边（迷你栏时期靠宿主
- * 供底的透明做法作废）；几何定版全宽版：壳 306×58、计数区 64、三钮 48
- * （字形 20）、间隙 24、两端内距 12（内排 12+64+24+48+24+48+24+48+12
- * = 304，壳宽 306 含描边余量）。本文件现状即此版（上一轮 240 缩进版未
- * 落地，几何无需改回，只有内距 13→12、钮字形 24→20 两处微调）。
- * r419：胶囊表面再进一步——删 backgroundColor(glass) 与 backgroundBlurStyle，
- * 换成 backgroundEffect(Theme.glassEffect())：模糊半径、饱和度、亮度、染色、
- * adaptiveColor 按沉浸光感厚度三档标定，玻璃能透出并提鲜底下颜色；几何、
- * 描边、禁用态与桥一律不变。本组件无 systemMaterial，不受「材质接管后
- * backgroundEffect 不生效」的官方限制影响。
+ * 多选操作条（首页 / 文件页共用一个组件，靠 page 参数分桥）。
+ * 历史：r406 弹窗承载 → r407/r409 材质几经反复 → r410 迷你栏 → r417 页内
+ * 直挂自绘磨砂玻璃胶囊（壳 306×58、计数区 64、三钮 48、间隙 24、两端
+ * 内距 12）→ r419 胶囊表面换 backgroundEffect 玻璃配方。
+ * r433（本版）：渲染换华为工单 D657224 官方 demo 的形态——HdsTabs 纯作
+ * 悬浮工具栏宿主（一个空 TabContent + 自定义 tabBar + barOverlap +
+ * barFloatingStyle{ barWidth / barBottomMargin / gradientMask /
+ * systemMaterialEffect }），胶囊本体由系统材质绘制，与主底栏同源；自绘
+ * 玻璃壳（backgroundEffect + 描边 + 圆角）整段删除。内容（计数 + 分享 /
+ * 保存 / 删除三钮）、几何（小屏宽 306、高 58、计数区 64、钮 48、间隙
+ * 24、内距 12）、禁用逻辑、AppStorage 桥（计数读键、动作先写名后自增
+ * 信号键）与 r419 逐项一致，只换渲染层。
+ * 材质参数走 Theme.hdsBarMaterialParams()（与主底栏同一个助手：类型
+ * ADAPTIVE、档位跟设置里的沉浸光感厚度），不写死 demo 的 ADAPTIVE 档位。
+ * gradientMask：maskColor = Theme.gradientMaskColor()（页底 @40%），
+ * maskHeight 92（demo 值）。
+ * 宿主几何：HdsTabs 本体宽 306、高 = 58 + bottomMargin（页面传入，与旧
+ * 胶囊宿主的 padding-bottom 同值同式），barBottomMargin = bottomMargin，
+ * 停在根 Stack 底部——覆盖面只有胶囊本体 + 其正下方 306 宽的距底带
+ * （该带正对列表多选时预留的底部留白区，无行内容需要交互），页面其余
+ * 区域（含胶囊左右）不被遮挡，列表照常滚动 / 点选。
+ * 弹窗回退路径（HomeTab / FileListView 的 openMsBarDialog，r410 起休眠）
+ * 继续经 buildMsBarContent 承载，内容改渲染本宿主（bottomMargin=0，盒子
+ * 偏移仍由弹窗 offset 承担）——全仓只有这一份操作条实现，无双份内容。
+ * r434：① HdsTabs 宿主层抽成共用组件 MaterialBarHost（本组件与
+ * TaskDialogs 的弹窗底部动作栏共用），本组件只留内容（计数 + 三钮）与
+ * 桥；② 三钮按 demo 口径改透明底——r433 真机上旧实心填充（浅 #E9E9EB /
+ * 深 #262629）在真材质胶囊上读成扁平灰盘（用户：「按钮有问题」），
+ * demo 里栏上按钮一律透明、材质从钮底透出，本版照此去掉填充，几何 /
+ * 字形 / 配色 / 禁用逻辑不变。
+ * r435（崩溃假设修复）：r434 真机点「多选」进多选即崩（系统 APP_CRASH，
+ * 应用日志无堆栈）。r433 自含宿主真机正常；r434 在多选路径上的结构增
+ * 量只有宿主层抽成 MaterialBarHost——内容改经跨组件 @BuilderParam 传
+ * 入、宿主多一层组件嵌套与第二份主题监听、几何改参数化（宽走条件表
+ * 达式、高由独立参数拼）。本版按调试消元法只撤这一步：MultiSelectBarHost
+ * 恢复 r433 自含形态（HdsTabs 宿主层内嵌本组件、tabBar 用本组件自己的
+ * msBarContent、宽固定 306、高 58 + bottomMargin、悬浮样式主题重算用
+ * 本组件自己的 themeTick），不再经 MaterialBarHost；对外接口（page /
+ * bottomMargin、buildMsBarContent）与 r434 逐字不变，调用方零改动；
+ * r434 的三钮透明底保留。弹窗动作栏仍走 MaterialBarHost（弹窗路径真
+ * 机可开可渲染，不在本假设范围内）。本修复为假设，真机验证前不定案。
+ * r437（多选条两修）：① 三钮按用户意见改中道样式——controlBorder
+ * 描边 + systemMaterial + glass() 轻底 + BlurStyle.Thin（标题栏圆钮
+ * 配方），不再是无边框的裸字形，也不回实心灰盘；② 内容偏下修正——
+ * 截图像素实测胶囊中心比内容盒中心高约 5.1vp，msBarContent 的 Row
+ * 加 bottom 内距 10 把内容中心上移对齐胶囊中心，宿主几何不动。
+ * r438：横向居中补偿——实测 HdsTabs 给自定义 tabBar 内容加 +12 前导
+ * 内嵌（内容整列右移约 12vp），msBarContent 的 Row 左内距 12→0 抵
+ * 消，内容列回胶囊内左右对称。另注：胶囊下方那条软灰带经像素剖面
+ * 定案为 HDS 悬浮栏自带的下向投影（紧贴胶囊底最深、向下约 18vp 渐
+ * 隐，胶囊上方与两侧中高处无带），HdsTabsFloatingStyle 与
+ * HdsTabsAttribute 里都没有阴影开关，SDK 层无解，不在本版处理。
+ * r439 真机后用户拍板「沉浸光感材质保留」：退回自绘玻璃胶囊的方案
+ * 取消、材质宿主保留。用户同时澄清：灰带问题不在钮形（钮保持 r439
+ * 配方、本版不动），而在胶囊下方那块灰，并指出主底栏（同为 HdsTabs
+ * 悬浮材质栏）就没有这块。r440（本版）只处理这块灰：两栏逐字段对
+ * 照，材质参数逐字相同（同走 Theme.hdsBarMaterialParams），差异在
+ * 宿主几何——主栏宿主全屏、胶囊靠 barSideMargin 24 悬在整屏里，投
+ * 影四周有羽化余地；本宿主被压成与胶囊同宽（306）的窄带，投影横向
+ * 零余地、被宿主边界齐边裁断（r438 像素剖面：灰带上缘宽 304≈宿主
+ * 宽、侧缘近垂直），才读成一块硬边灰板。修法：宿主宽 306→346，悬
+ * 浮样式改照主栏口径以 barSideMargin 20 定胶囊位（306 = 346 −
+ * 2×20、居中不变），投影左右各得 20vp 羽化空间；胶囊尺寸/位置/
+ * 距底、内容、桥全不动。gradientMask 不跟：它管栏后内容羽化、非
+ * 投影，且在本窄带宿主上 r436 已因读成平灰矩形撤除过，不回头。
+ * r441（本版）：r440 真机证伪——统一胶囊消失，计数区独占一只小胶
+ * 囊、三钮散成独立浅圆、分享钮半出右缘、删除钮出屏，内容铺展超
+ * 出整屏宽。即：撤掉 barWidth 改 barSideMargin 后，自定义 tabBar
+ * 内容的排布基准不再是胶囊宽（306），而是随无钉死的栏几何放大；
+ * 「全宽宿主 + barSideMargin 30」与 r440 只差宿主宽与边距值、机
+ * 制相同，一并否决（MainTabs 的 barSideMargin 成立靠的是框架原
+ * 生 BottomTabBarStyle 页签项、框架全权排版，不能类推到自定义
+ * @Builder 内容行）。本版两件事：① 几何精确恢复 r439——宿主宽
+ * 回 306、floatingStyle 回 barWidth{306/400/500} 钉死（断点按本
+ * 体宽选、恒走小档 306）；② 三钮按用户「按钮不是圆的」改确定性
+ * 圆形构造——撤 Button，改 48×48 Stack + borderRadius 24 +
+ * clip(true)，描边与 glass 轻底 + BlurStyle.Thin 照旧，撤
+ * systemMaterial（钮坐在材质栏上不需要自带材质；且 Button 的材
+ * 质/模糊底板按自身圆角几何绘制、不跟 borderRadius 24，是方片
+ * 轮廓的头号嫌疑），点按改容器 onClick + 选中数门控（0 选时不
+ * 触发、opacity 0.35 照旧）。投影问题随几何恢复回到 r439 状态
+ * （硬边灰带仍在），待另案处理。
+ * r442（本版）：用户定案——多选弹出的这个栏压根不是悬浮的、和主底栏
+ * 不是一个东西：主底栏是全屏 HdsTabs 的悬浮栏，本条此前是压进底部窄
+ * 带的小 HdsTabs。本版把页内宿主改成与 MainTabs 主栏逐字段同构：全
+ * 屏覆盖宿主（宽高 100%、单空 TabContent、barOverlap、barPosition
+ * End），悬浮样式整套照抄主栏 tabsFloatingStyle——barSideMargin 定
+ * 宽（本机屏宽 366、胶囊保持 306 → 边距 30）、barBottomMargin 仍走
+ * 页面传入的 bottomMargin（与主栏同式同值）、gradientMask 启用
+ * （maskColor = Theme.gradientMaskColor()、maskHeight 92；r436 在窄
+ * 带里撤罩的理由随宿主全屏化消失）、lightColor '#007AFF'、材质同助
+ * 手；barWidth 整段撤除。触摸穿透（硬要求）以 SDK 的 HitTestMode 语
+ * 义为据：页面外层 Row 与 HdsTabs 本体设 Transparent（自身与子节点
+ * 响应、但不阻塞兄弟节点命中），TabContent 的空 Column 设 None（自
+ * 身不响应、不阻塞任何节点），scrollable(false) 使宿主无竞争性滑动
+ * 识别器；胶囊正下方是列表按多选预留的底部空白带、无点按目标，
+ * BrowserLite 当年 Transparent 包栏被网页同收点击的失败模式在此无
+ * 落点。内容与两处补偿（r437 bottom:10、r438 left:0）逐字不动：补
+ * 偿是悬浮栏内部对自定义 tabBar 内容的排布属性（r437/r438 实测均相
+ * 对胶囊量得），只随胶囊几何走——胶囊仍 306×58、距底不变，宿主尺
+ * 寸不进胶囊内部排布，像素对齐原样带过来。弹窗回退路径
+ * （buildMsBarContent）传 fullHost=false、保持 r441 窄带形态逐字不
+ * 变（弹窗内百分比尺寸无确定基准，全屏形态只限页内）。
  */
+import { HdsTabs, HdsTabsFloatingStyle } from '@kit.UIDesignKit';
 import { Theme } from '../services/Theme';
+
+/** r446：进多选时操作条宿主的挂载延时（ms）——等 MainTabs 页签栏的
+ * HDS 隐藏动画走完再挂，避免两栏同域重叠透叠（用户录屏逐帧实测：
+ * 状态翻转后页签栏约 200ms 才收净，此间旧版操作条即刻挂载、与正在
+ * 收起的页签栏互相透叠）。两页（HomeTab / FileListView）的挂载闸门
+ * 共用此值；退多选不走延时——宿主即刻撤挂、页签栏恢复动画在空域
+ * 里播。延时回调内复查多选态，快速反复进出不留错位状态。 */
+export const MS_BAR_SWAP_DELAY_MS: number = 250;
 
 /** ComponentContent 的参数（字段名与内容组件的属性一一对应） */
 export interface MsBarParams {
@@ -43,19 +121,25 @@ export interface MsBarParams {
 
 @Builder
 export function buildMsBarContent(params: MsBarParams) {
-  MultiSelectBarContent({ page: params.page })
+  MultiSelectBarHost({ page: params.page, bottomMargin: 0, fullHost: false })
 }
 
 @Component
-export struct MultiSelectBarContent {
+export struct MultiSelectBarHost {
   /** 'home' = 首页任务多选；'files' = 文件页 / 详细信息页文件多选 */
   page: string = 'home';
-  /** r414：当前页的 AppStorage 通道（迷你栏路径）——MainTabs 驱动在展开
-   * 前先写 'msBarPage'，本组件响应式读；非空时优先于构造参数 page（参数
-   * 只剩弹窗回退路径与懒创建兜底在用）。原 ComponentContent.update 改参
-   * 与装配/展开动画抢跑会被吞（r413 文件页计数 0/0），故改走此键。
-   * r417：迷你栏路线推翻、MainTabs 不再写此键（恒空），pageNow 恒回落
-   * 构造参数；本字段保留无害（页内直挂/弹窗回退都靠参数定页） */
+  /** 胶囊距页面底边的距离（vp）：首页传 max(bottomInsetVp, 28) + 8、文件
+   * 页传宿主的 bottomOffset，与旧胶囊宿主 padding-bottom 同值；弹窗回退
+   * 路径传 0（偏移由弹窗 offset 承担） */
+  bottomMargin: number = 36;
+  /** r442：宿主形态——true（页内直挂，默认）= 全屏覆盖宿主、悬浮样式
+   * 与 MainTabs 主底栏同构（barSideMargin 定宽 + gradientMask +
+   * lightColor）；false（弹窗回退 buildMsBarContent）= r441 窄带形态
+   * （宽 306、高 58 + bottomMargin、barWidth 钉死、无罩），弹窗内百
+   * 分比尺寸无确定基准，不套全屏形态 */
+  fullHost: boolean = true;
+  /** r414 的 AppStorage 通道（迷你栏时代遗留）：MainTabs 自 r417 起不再
+   * 写 'msBarPage'（恒空），pageNow 恒回落构造参数；保留无害 */
   @StorageProp('msBarPage') msBarPage: string = '';
   @StorageProp('homeSelectedCount') homeSel: number = 0;
   @StorageProp('homeVisibleCount') homeTotal: number = 0;
@@ -75,8 +159,7 @@ export struct MultiSelectBarContent {
     Theme.offThemeChanged(this.themeListener);
   }
 
-  /** r414：有效页——msBarPage 非空用它（迷你栏路径），否则用构造参数
-   * page（弹窗回退路径靠参数，不受影响） */
+  /** 有效页——msBarPage 非空用它（迷你栏路径遗留），否则用构造参数 page */
   private pageNow(): string {
     return this.msBarPage.length > 0 ? this.msBarPage : this.page;
   }
@@ -98,25 +181,40 @@ export struct MultiSelectBarContent {
     AppStorage.setOrCreate<number>(signalKey, n + 1);
   }
 
-  /** 圆钮（几何与配色照现 HdsActionBar 条观感：48 圆、字形 20、浅色浅灰底、
-   * 深色深灰底；禁用态由组件内直读选中数决定，不靠参数传值——原
-   * HdsActionBar 的 hasSelection 分支重建就是为了绕开参数不刷新，这里同理直读） */
+  /** 圆钮（48×48、字形 20；禁用态由组件内直读选中数决定，不靠参数传值）
+   * r434 起按 demo 口径透明底，r435 真机用户判「没有边框」——纯字形飘在
+   * 胶囊上不像钮。r437 改中道：controlBorder 1vp 描边 + systemMaterial +
+   * glass() 轻底 + BlurStyle.Thin。但 r439/r440 真机上三钮仍读作圆角方
+   * 片（用户：「按钮不是圆的」）——Button 的材质/模糊底板按其自身圆角
+   * 几何绘制、不跟手设的 borderRadius 24，方片轮廓出自那块底板。
+   * r441（本版）：撤 Button，改确定性圆形构造——48×48 Stack +
+   * borderRadius 24 + clip(true) 把描边 / 轻底 / 字形一并裁成正圆；
+   * 配方只留描边 + glass() 轻底 + BlurStyle.Thin，撤 systemMaterial
+   * （钮本就坐在系统材质栏上，自带材质多余且正是方片嫌疑源）；点按
+   * 改容器 onClick，门控照旧（0 选时不触发 fire、opacity 0.35）。 */
   @Builder
   private barButton(icon: Resource, tint: string, action: string) {
-    Button() {
+    Stack() {
       SymbolGlyph(icon).fontSize(20).fontColor([tint])
-    }.width(48).height(48).borderRadius(24)
-    .backgroundColor(Theme.isDark() ? '#262629' : '#E9E9EB')
-    .enabled(this.selNow() > 0)
+    }.width(48).height(48).borderRadius(24).clip(true)
+    .border({ width: 1, color: Theme.controlBorder() })
+    .backgroundColor(Theme.glass())
+    .backgroundBlurStyle(BlurStyle.Thin)
     .opacity(this.selNow() > 0 ? 1 : 0.35)
     .onClick(() => {
-      this.fire(action);
+      if (this.selNow() > 0) {
+        this.fire(action);
+      }
     })
   }
 
-  build() {
+  /** r433：栏内容（demo 的 toolbarContent 位）——计数区 + 三钮，内容与
+   * 旧胶囊内排逐项一致（Row space 24、计数区宽 64、两端内距 12、高 58）；
+   * 壳（圆角 / 描边 / 底面）不再自绘，由 HdsTabs 悬浮栏的系统材质承担 */
+  @Builder
+  private msBarContent() {
     Row({ space: 24 }) {
-      // 计数区（与两页 actionBarCount 同内容：选中 ≥1 蓝勾、未选 muted 空心圆）
+      // 计数区（选中 ≥1 蓝勾、未选 muted 空心圆）
       Row({ space: 6 }) {
         if (this.selNow() > 0) {
           SymbolGlyph($r('sys.symbol.checkmark_circle_fill')).fontSize(20).fontColor(['#007AFF'])
@@ -128,16 +226,103 @@ export struct MultiSelectBarContent {
       this.barButton($r('sys.symbol.share'), Theme.text(), 'share')
       this.barButton($r('sys.symbol.square_and_arrow_down'), Theme.text(), 'save')
       this.barButton($r('sys.symbol.trash'), '#FF0000', 'delete')
-    }.width(306).height(58).padding({ left: 12, right: 12 })
+    }.width('100%').height(58).padding({ left: 0, right: 12, bottom: 10 })
     .alignItems(VerticalAlign.Center)
-    .borderRadius(29)
-    .border({ width: 1, color: Theme.controlBorder() })
-    // r419：胶囊表面换 backgroundEffect 高级配方（Theme.glassEffect()：
-    // 模糊半径/饱和度/亮度/染色/adaptiveColor 按沉浸光感厚度三档标定），
-    // 替代 r417 的 glass 半透底 + BlurStyle.Thin 平模糊；描边仍用上面的
-    // controlBorder。表达式读 themeTick 使主题/厚度切换时整条重画。本组件
-    // 无 systemMaterial，与材质接管不冲突（官方论坛答复：设了 systemMaterial
-    // 后 backgroundEffect 才不生效）。
-    .backgroundEffect(this.themeTick >= 0 ? Theme.glassEffect() : Theme.glassEffect())
+    // r437：底部内距 10 是居中补偿——r435 截图像素实测：材质胶囊高约
+    // 55.4vp、其中心比 58 高的内容盒中心高约 5.1vp（悬浮栏把胶囊偏上
+    // 绘制、栏区底部留了阴影余量），整排内容（计数 + 三钮）按内容盒
+    // 居中便均匀偏下 5.1vp（用户：「按钮偏下」）。Row 加 bottom: 10 后
+    // 内容在 48 高的区域里居中、中心上移到胶囊中心；胶囊与宿主几何
+    // （宽 306、高 58 + bottomMargin）一概不动。
+    // r438：横向同理补偿——r437 真机截图像素实测：计数勾心与三钮字形
+    // 心相对本 Row 按代码排布的预期位置整齐右移约 12vp（四处地标实测
+    // 偏移 11.7–12.2、误差 ≤0.3vp），即 HdsTabs 给自定义 tabBar 内容
+    // 加了一层 +12 的前导内嵌，内容列被整体推右、删除钮几乎贴胶囊右
+    // 缘（用户：「按钮偏右」）。本 Row 左内距 12→0 抵消它：内容列实
+    // 际跨度回到胶囊内左右各 12 对称。纵向 bottom: 10 不动（r437 已
+    // 对齐，r437 截图复测字形心与胶囊中心同高）。
+  }
+
+  /** 悬浮样式（r433 自含形态，r435 恢复）：宽度断点小 306 / 中 400 /
+   * 大 500（demo 值；断点按 HdsTabs 本体宽选，本体恒 306 故恒走小档）；
+   * 材质与主底栏同助手。
+   * r436：撤掉 gradientMask——本宿主只有 58 + bottomMargin 高，92 高的
+   * 渐变罩塞不进这条窄带，r435 真机上罩色（页底 @40%）在胶囊四周读成
+   * 一块平灰矩形（用户：「为什么底下有一块灰色」）；主底栏的罩在全高
+   * 宿主里羽化正常，不动。胶囊几何与材质参数不变。
+   * r440：撤 barWidth 改 barSideMargin 20（照 MainTabs 主栏口径）——
+   * 宿主已放宽到 346（见 build），胶囊宽 = 346 − 2×20 = 306、左右
+   * 对称，位置由边距算定、不依赖悬浮栏的居中语义；原 barWidth 三档
+   * 在 306 宽宿主下恒走小档 306，本改动不改变胶囊的实际宽与位。
+   * r441：r440 真机证伪后精确恢复本 r439 形态——barWidth 三档钉死
+   * 回归（本体恒 306、恒走小档），barSideMargin 整字段撤除；全宽
+   * 宿主 + barSideMargin 的替代路线同机制、一并否决（定案见头注
+   * r441 段）。
+   * r442：按 fullHost 分流——页内（true）整套照抄 MainTabs 主栏
+   * tabsFloatingStyle：barSideMargin 30（屏宽 366 − 2×30 = 胶囊
+   * 306）、gradientMask 启用（页底 @40%、maskHeight 92）、
+   * lightColor '#007AFF'、材质同助手，无 barWidth；弹窗回退
+   * （false）保持 r441 窄带形态逐字不变（barWidth 三档钉死、无
+   * 罩、无 lightColor）。barBottomMargin 两路同走页面传入值。
+   * r444：页内路撤掉 gradientMask（诊断性单变量）——r443 真机上
+   * 胶囊四周/下方积着一层灰洗（截图实测胶囊下 RGB≈(237,238,240)
+   * 对页底 (244,245,246)，两侧透不出内容）；头号嫌疑是罩色
+   * @40% 铺在列表底部空白带上读成灰托盘。本版无罩：灰洗消失
+   * 则罩是元凶、本版即修复；灰洗原样则它是悬浮栏自带投影、
+   * 无 API 开关，问题就此定案。其余逐字不动。
+   * r445：恢复页内路 gradientMask（r443 原式，与主底栏同）——
+   * r444 真机灰洗不变后审计定案：根源不在罩、也不在投影，而是
+   * 布局预留——两页列表多选时底部留白（HomeTab ≈102–110vp、
+   * FileListView 同式）高过整条栏带，内容永远到不了栏后方，
+   * 两侧自然透不出东西；非多选时留白 0、内容恒从主底栏后穿过，
+   * 正是此差。本版已同步撤掉两页的多选留白（两模式恒 0），
+   * 内容能滑到栏后，罩按主栏原义羽化。其余逐字不动。 */
+  private floatingStyle(): HdsTabsFloatingStyle {
+    if (this.fullHost) {
+      return {
+        barWidth: { smallWidth: 306, mediumWidth: 400, largeWidth: 500 },
+        barBottomMargin: this.bottomMargin,
+        gradientMask: { maskColor: Theme.gradientMaskColor(), maskHeight: 92 },
+        lightColor: '#007AFF',
+        systemMaterialEffect: Theme.hdsBarMaterialParams()
+      };
+    }
+    return {
+      barWidth: { smallWidth: 306, mediumWidth: 400, largeWidth: 500 },
+      barBottomMargin: this.bottomMargin,
+      systemMaterialEffect: Theme.hdsBarMaterialParams()
+    };
+  }
+
+  build() {
+    // r433 自含宿主（r435 恢复，见头注）：HdsTabs 纯宿主（demo 形态）
+    // 直接在本组件内渲染胶囊——单个空 TabContent 撑条带、tabBar 用本
+    // 组件的 msBarContent；scrollable(false) 不抢下层手势。本体高 =
+    // 条高 58 + 距底 margin，由宿主页根 Stack 贴底居中（外层 Row），
+    // 覆盖面不越出胶囊及其正下方距底带，列表其余区域照常交互。
+    // r440：本体宽 306→346——胶囊仍 306（barSideMargin 20 定），多出
+    // 的左右各 20vp 是给胶囊投影留的羽化余地（定案见头注 r440 段）；
+    // 该带与原距底带一样正对列表底部预留空白，无行内容需要交互。
+    // r441：本体宽恢复 306（r440 的 346 撤除，真机证伪见头注）。
+    // r442：页内形态（fullHost）改全屏覆盖宿主（宽高 100%），与
+    // MainTabs 主栏同构——悬浮栏停在全屏宿主底部、胶囊靠
+    // barSideMargin 30 定宽 306（见 floatingStyle 的 r442 注）。
+    // 触摸穿透：本体 Transparent（自身与子节点响应、不阻塞兄弟节
+    // 点命中）+ TabContent 空 Column 设 None（不响应、不阻塞），
+    // 胶囊外区域的点按 / 滑动全部落回页面；弹窗形态（!fullHost）
+    // 保持 r441 窄带几何与 Default 命中，逐字不变。
+    HdsTabs({ barPosition: BarPosition.End, index: 0 }) {
+      TabContent() {
+        Column().width('100%').height('100%')
+          .hitTestBehavior(HitTestMode.None)
+      }.tabBar(this.msBarContent)
+    }
+    .barOverlap(true)
+    .vertical(false)
+    .scrollable(false)
+    .barFloatingStyle(this.themeTick >= 0 ? this.floatingStyle() : this.floatingStyle())
+    .hitTestBehavior(this.fullHost ? HitTestMode.Transparent : HitTestMode.Default)
+    .width(this.fullHost ? '100%' : 306)
+    .height(this.fullHost ? '100%' : 58 + this.bottomMargin)
   }
 }

@@ -68,7 +68,8 @@ import { HdsTabs, HdsTabsController, HdsNavigation, HdsNavDestination, ScrollEff
 import { logInfo } from '../utils/Logger';
 import EntryAbility from '../entryability/EntryAbility';
 import { Theme } from '../services/Theme';
-import { TabScrollers } from '../services/TabScrollers';
+import { TabScrollers, FILES_BAR_BOTTOM_HEIGHT, HOME_BAR_BOTTOM_HEIGHT } from '../services/TabScrollers';
+import { PageScrollers } from '../services/PageScrollers';
 import { Immersive } from '../services/Immersive';
 import { NavStore } from '../services/NavStore';
 import { HomeTab } from '../components/HomeTab';
@@ -109,6 +110,10 @@ struct MainTabs {
   /** r404：文件页多选镜像（FilesTab 同步写入 'filesMultiSelect'，与 onBackPress
    * 读的同一键）——与 barMultiSelect 一起驱动页签栏显隐（见 syncTabBarVisibility） */
   @StorageProp('filesMultiSelect') @Watch('onFilesMultiSelectChanged') barFilesMultiSelect: boolean = false;
+  /** r451：页签栏滚动隐藏桥（状态本体归各页签的 TabBarScrollHideTracker，
+   * 写 AppStorage 'tabBarScrollHidden' 本体）——与多选判据一起驱动页签栏
+   * 显隐（见 syncTabBarVisibility）：下滑隐藏、上滑出现 */
+  @StorageProp('tabBarScrollHidden') @Watch('onTabBarScrollHiddenChanged') barScrollHidden: boolean = false;
   /** r417：页签栏隐藏状态已施加到的值（syncTabBarVisibility 的幂等守卫，
    * 状态未变不重复调 hide/show 动画）。r404–r409 本字段守的即此隐藏动画，
    * r410–r416 迷你栏期改守 applyMiniBarStyle，r417 随路线回退恢复原职 */
@@ -120,6 +125,42 @@ struct MainTabs {
    * 已选计数与全选标记，供 filesBarTitleRow 渲染「已选 N 个」与全选钮文案 */
   @StorageProp('filesSelectedCount') barFilesSelectedCount: number = 0;
   @StorageProp('filesAllSelected') barFilesAllSelected: boolean = false;
+  /** r427：文件页标题栏 bottomBuilder 两行（搜索 + 筛选分段）的渲染侧
+   * 订阅——状态本体归 FileListView（页签形态）：关键词与点按激活标记只读
+   * 渲染、写回走 AppStorage 本体；筛选键带 Watch 对齐分段选中态、四计数
+   * 带 Watch 原地改分段文案（与首页段的 homeBarSegmentIndex / 计数改字
+   * 同构，见 onFilesBarFilterKindChanged / onFilesBarCountsChanged） */
+  @StorageProp('filesKeyword') barFilesKeyword: string = '';
+  @StorageProp('filesSearchArmed') barFilesSearchArmed: boolean = false;
+  @StorageProp('filesFilterKind') @Watch('onFilesBarFilterKindChanged') barFilesFilterKind: string = 'all';
+  @StorageProp('filesCountAll') @Watch('onFilesBarCountsChanged') barFilesCountAll: number = 0;
+  @StorageProp('filesCountVideo') @Watch('onFilesBarCountsChanged') barFilesCountVideo: number = 0;
+  @StorageProp('filesCountPhoto') @Watch('onFilesBarCountsChanged') barFilesCountPhoto: number = 0;
+  @StorageProp('filesCountAudio') @Watch('onFilesBarCountsChanged') barFilesCountAudio: number = 0;
+  /** r430：首页标题栏 bottomBuilder 搜索行（homeBarSearchRow）的渲染侧
+   * 订阅——状态本体归 HomeTab（searchKeyword），栏侧只读渲染、写回走
+   * AppStorage 本体（'homeKeyword' 输入/清空、'homeSearchArmed' 点按
+   * 激活），与文件页 barFilesKeyword / barFilesSearchArmed 同构 */
+  @StorageProp('homeKeyword') barHomeKeyword: string = '';
+  @StorageProp('homeSearchArmed') barHomeSearchArmed: boolean = false;
+  @State filesSegmentIndexes: number[] = [0];
+  /** r427：文件筛选分段的选项对象（与 FileListView 页内版逐项同源：
+   * capsule、字号 14、buttonPadding 8、ULTRA_THIN 材质；选中配色按用户
+   * 定版黑底白字 #000000 / #FFFFFF——与首页段的 sys 资源钉法不同，这里
+   * 是显式色对、深浅两态同值，无需主题同步改色）。计数文案由
+   * onFilesBarCountsChanged 原地改字（@Observed，与首页段同法） */
+  @State filesSegmentOptions: SegmentButtonOptions = SegmentButtonOptions.capsule({
+    buttons: [{ text: '全部(0)' }, { text: '视频(0)' }, { text: '照片(0)' }, { text: '音频(0)' }],
+    fontSize: 14,
+    selectedFontSize: 14,
+    selectedBackgroundColor: '#000000',
+    selectedFontColor: '#FFFFFF',
+    buttonPadding: { top: 8, bottom: 8, left: 8, right: 8 },
+    backgroundSystemMaterial: Theme.immersive(uiMaterial.ImmersiveStyle.ULTRA_THIN)
+  });
+  /** r425：设置页签子菜单的 @StorageProp 镜像已整套删除——本栏标题与
+   * 返回箭头都撤掉后（见 settingsBarTitleRow 注）再无渲染侧消费者；子
+   * 菜单的返回消费在 handleRootBack 里直读 AppStorage 本体，不经镜像 */
   @StorageProp('homeDlCount') @Watch('onHomeBarCountsChanged') barDlCount: number = 0;
   @StorageProp('homeCompCount') @Watch('onHomeBarCountsChanged') barCompCount: number = 0;
   @StorageProp('homeBarSegmentIndex') @Watch('onHomeBarSegmentIndexChanged') barSegmentIndex: number = 0;
@@ -194,6 +235,10 @@ struct MainTabs {
     // 此处主动同步一次兜底，两方法自带同值守卫、重复调用无副作用）
     this.onHomeBarCountsChanged();
     this.onHomeBarSegmentIndexChanged();
+    // r427：文件分段的计数改字 / 选中对齐同理兜底同步一次（两方法自带
+    // 同值守卫，重复调用无副作用）
+    this.onFilesBarCountsChanged();
+    this.onFilesBarFilterKindChanged();
     // 回到主入口，同步一次状态栏图标反色（按系统主题反色）
     Immersive.syncStatusBarIconColor(getContext(this) as common.UIAbilityContext);
     // idmtheme 主题链接：从其他应用点主题链接进来时跳去主题预览
@@ -394,6 +439,67 @@ struct MainTabs {
     }
   }
 
+  /** r427：筛选键 ↔ 分段下标（与 FileListView 的同名映射逐项一致） */
+  private filesFilterIndexOf(key: string): number {
+    if (key === 'video') {
+      return 1;
+    }
+    if (key === 'photo') {
+      return 2;
+    }
+    if (key === 'audio') {
+      return 3;
+    }
+    return 0;
+  }
+
+  private filesFilterKeyAt(index: number): string {
+    if (index === 1) {
+      return 'video';
+    }
+    if (index === 2) {
+      return 'photo';
+    }
+    if (index === 3) {
+      return 'audio';
+    }
+    return 'all';
+  }
+
+  /** r427：FileListView（页签形态）发布的筛选计数到达后，原地改标题栏
+   * 文件分段的条目文案（与 onHomeBarCountsChanged 同法，文案未变不写） */
+  private onFilesBarCountsChanged(): void {
+    const texts: string[] = [
+      `全部(${this.barFilesCountAll})`,
+      `视频(${this.barFilesCountVideo})`,
+      `照片(${this.barFilesCountPhoto})`,
+      `音频(${this.barFilesCountAudio})`
+    ];
+    for (let i = 0; i < texts.length && i < this.filesSegmentOptions.buttons.length; i++) {
+      if (this.filesSegmentOptions.buttons[i].text !== texts[i]) {
+        this.filesSegmentOptions.buttons[i].text = texts[i];
+      }
+    }
+  }
+
+  /** r427：FileListView 回发布的筛选键 → 对齐标题栏文件分段选中态。
+   * 守卫与 onHomeBarSegmentIndexChanged 同款：点按时 $$ 绑定已先把
+   * filesSegmentIndexes 写成同值，回发布到达时同值不重复赋值；
+   * 本方法从不写 AppStorage，无反馈环 */
+  private onFilesBarFilterKindChanged(): void {
+    const idx: number = this.filesFilterIndexOf(this.barFilesFilterKind);
+    if (this.filesSegmentIndexes.length < 1 || this.filesSegmentIndexes[0] !== idx) {
+      this.filesSegmentIndexes = [idx];
+    }
+  }
+
+  /** r427：标题栏文件分段点按 → 落筛选键到 AppStorage 本体，FileListView
+   * （页签形态）的 @Watch 消费后落其 filter 状态（与点按其页内分段的
+   * onFilterSegmentClicked 同一落点、同一副作用） */
+  private onFilesBarSegmentClicked(index: number): void {
+    AppStorage.setOrCreate<string>('filesFilterKind', this.filesFilterKeyAt(index));
+  }
+
   /** r394（追加）：首页进入多选 → “回浏览器”武装作废。多选期间返回先退
    * 多选是既有规则（handleRootBack 的首页分支在消费判断之前先处理多选）；
    * 若不作废，用户退出多选后再按返回会意外跳去浏览页签，而不是按平常
@@ -402,13 +508,37 @@ struct MainTabs {
     if (this.barMultiSelect) {
       this.returnToBrowserArmed = false;
     }
+    // r451：进出多选都复位滚动隐藏——多选期间显隐由多选判据独占，
+    // 滚动隐藏状态不得进出多选（页面侧跟踪器在多选期间亦自复位）
+    AppStorage.setOrCreate<boolean>('tabBarScrollHidden', false);
     // r404：首页多选态变化 → 校准页签栏显隐（r417 恢复隐藏版，见 syncTabBarVisibility）
     this.syncTabBarVisibility();
   }
 
   /** r404：文件页多选态变化 → 校准页签栏显隐（r417 恢复隐藏版） */
   private onFilesMultiSelectChanged(): void {
+    // r451：同 onHomeMultiSelectChanged，进出多选复位滚动隐藏
+    AppStorage.setOrCreate<boolean>('tabBarScrollHidden', false);
     this.syncTabBarVisibility();
+  }
+
+  /** r451：滚动隐藏桥变化 → 校准页签栏显隐（判定合并见 syncTabBarVisibility） */
+  private onTabBarScrollHiddenChanged(): void {
+    this.syncTabBarVisibility();
+  }
+
+  /** r424：Home 目标页标题栏的滚动绑定按当前页签取——destinationBuilder
+   * 读 selectedTab（@State）重建时本方法随之重算：首页绑首页 List、文件
+   * 绑文件 List、设置绑设置 Scroll；浏览页签无 ArkUI Scroller（Web 原生
+   * 面），回退绑首页实例（栏在该页签隐藏，绑定无实际作用、仅占位） */
+  private homeBarScrollables(): Scroller[] {
+    if (this.selectedTab === 1) {
+      return [TabScrollers.files];
+    }
+    if (this.selectedTab === 3) {
+      return [TabScrollers.settings];
+    }
+    return [TabScrollers.home];
   }
 
   /** r417：多选时隐藏页签栏（恢复 r404 形态，用户最终拍板）——判据：
@@ -416,8 +546,9 @@ struct MainTabs {
    * 选中）。隐藏/恢复走控制器 applyHideAnimation / applyShowAnimation
    * （HdsAnimationMode.SCROLL_ANIMATION，与 r404 真机定版同式；r404
    * 真机实证整栏干净收起、恢复干净）。操作条本体不在本页：两页各自在
-   * 根 Stack 底部直挂 MultiSelectBarContent（页内自绘磨砂玻璃胶囊，
-   * 距底与本栏 barBottomMargin 同式），栏收起后胶囊正落在原页签栏位。
+   * 根 Stack 底部直挂 MultiSelectBarHost（r433 起为 HdsTabs 宿主的真
+   * 材质悬浮栏，距底与本栏 barBottomMargin 同式），栏收起后操作条正
+   * 落在原页签栏位。
    * 调用点与 r404 版相同：两页多选镜像的 Watch、HdsTabs.onChange（切
    * 页签改变判定输入）、Home 目标页 onShown（压栈返回兜底——多选态在
    * 被盖住期间变化时 @Watch 可能被吸收，r395/r396 教训；本方法直读
@@ -428,8 +559,15 @@ struct MainTabs {
    * 迷你栏与页签栏是 56↔253.7 此消彼长的双段式（真机日志实证），变
    * 不成单条胶囊，用户拍板回本形态，细节见各版构建日志。 */
   private syncTabBarVisibility(): void {
+    // r451：判据并入滚动隐藏（下滑隐藏 / 上滑出现，各页签列表的
+    // TabBarScrollHideTracker 经 'tabBarScrollHidden' 桥发布）。优先序：
+    // 多选判据在前——多选期间桥已被复位为 false（进出多选的 Watch 与
+    // 切页签的 onChange 都先复位该键、页面侧跟踪器多选期间亦自复位），
+    // 故并集判定下多选恒独占、滚动隐藏不进出多选；浏览页签无 ArkUI
+    // Scroller、无人写桥，到达该页签时 onChange 已复位，栏保持常显
+    // （与本版之前行为一致）
     const hide: boolean = (this.selectedTab === 0 && this.barMultiSelect) ||
-      (this.selectedTab === 1 && this.barFilesMultiSelect);
+      (this.selectedTab === 1 && this.barFilesMultiSelect) || this.barScrollHidden;
     if (hide === this.tabBarHiddenApplied) {
       return;
     }
@@ -445,7 +583,8 @@ struct MainTabs {
    * r364：首页标题行（标题栏 content.stackBuilder 托管；r366 起托管位置为
    * Home 目标页的标题栏，形态与桥接不变）——形态逐项照搬
    * r363 页内浮带的标题行：左标题 20 粗体 layoutWeight 占位；右侧多选 Chip
-   * + 搜索 / ··· 圆钮（40×40、圆角 20、字形 18、controlBorder 描边）；
+   * + ··· 圆钮（40×40、圆角 20、字形 18、controlBorder 描边；r430 起搜索
+   * 圆钮已删——搜索框改常驻标题栏 bottomBuilder，见 homeBarSearchRow）；
    * 多选时整行换「已选 N 个」+ 全选胶囊（与原带内分支同款）。与 r353 的
    * 差别：不用原生 menu 小项，整行都是原形态的真控件，点按经
    * bumpHomeSignal 回 HomeTab 执行原处理。
@@ -485,14 +624,6 @@ struct MainTabs {
           }
         })
         Button() {
-          SymbolGlyph($r('sys.symbol.magnifyingglass')).fontSize(18).fontColor([Theme.text()])
-        }.border({ width: 1, color: Theme.controlBorder() }).width(40).height(40).borderRadius(20)
-        .backgroundColor(Color.Transparent)
-        .systemMaterial(Theme.immersive(uiMaterial.ImmersiveStyle.THIN))
-        .onClick(() => {
-          this.bumpHomeSignal('homeSearchToggleSignal');
-        })
-        Button() {
           SymbolGlyph($r('sys.symbol.ellipsis_circle')).fontSize(18).fontColor([Theme.text()])
         }.border({ width: 1, color: Theme.controlBorder() }).width(40).height(40).borderRadius(20)
         .backgroundColor(Color.Transparent)
@@ -506,14 +637,31 @@ struct MainTabs {
 
   /** r405：标题行按页签分派（Home 目标页标题栏 stackBuilder 托管）：首页走
    * homeBarTitleRow、文件走 filesBarTitleRow。selectedTab 是 @State 且
-   * hideTitleBar 同读它，切页签时本构建器随之重渲染换行 */
+   * hideTitleBar 同读它，切页签时本构建器随之重渲染换行。
+   * r424：设置页签加入分派（settingsBarTitleRow） */
   @Builder
   private tabBarTitleRow() {
     if (this.selectedTab === 1) {
       this.filesBarTitleRow();
+    } else if (this.selectedTab === 3) {
+      this.settingsBarTitleRow();
     } else {
       this.homeBarTitleRow();
     }
+  }
+
+  /**
+   * r425：设置页签标题行——刻意空置（用户两步纠正后的定版）。r424 版
+   * 本行带居中标题（与 Settings 页内标题同屏重复，用户红圈要求删）+
+   * 子菜单返回箭头；本版标题、箭头一并撤掉：任何状态下本栏都不渲染
+   * 任何内容，只剩栏本身的材质与滚动渐变模糊。标题只留 Settings 页内
+   * 一份（Scroll 内「设置 / 下载 / …」一行）；退出子菜单统一走系统
+   * 返回手势——handleRootBack 在设置页签直读 AppStorage
+   * 'settingsSubMenu'、非空即写空消费（与本行无关、原样保留）。本行
+   * 只作 tabBarTitleRow 分派的空占位（页签 3 不落 homeBarTitleRow）。
+   */
+  @Builder
+  private settingsBarTitleRow() {
   }
 
   /**
@@ -588,6 +736,165 @@ struct MainTabs {
     }.padding({ left: 16, right: 16 }).width('100%').height('100%')
   }
 
+  /** r427：标题栏 bottomBuilder 按页签分派（与 tabBarTitleRow 同式）：
+   * 首页走 homeBarSegmentRow、文件走 filesBarBottom。高度在 titleBar 处
+   * 按页签取（首页 44 / 文件 FILES_BAR_BOTTOM_HEIGHT / 其余 0）
+   * r430：首页改为分段行 + 搜索行两行组（homeBarSegmentRow 高 44 的
+   * 包裹列 + homeBarSearchRow 高 56），高度改 HOME_BAR_BOTTOM_HEIGHT
+   * （100）；分段构建器自身带 height('100%')，故先落进 44 高的包裹列
+   * 再叠搜索行，与单独托管时几何一致 */
+  @Builder
+  private tabBarBottomRow() {
+    if (this.selectedTab === 1) {
+      this.filesBarBottom();
+    } else if (this.selectedTab === 0) {
+      Column() {
+        Column() {
+          this.homeBarSegmentRow();
+        }.width('100%').height(44)
+        this.homeBarSearchRow();
+      }.width('100%').height('100%')
+    } else {
+      this.homeBarSegmentRow();
+    }
+  }
+
+  /**
+   * r430：首页标题栏搜索行（bottomBuilder 两行组的第二行，高 56 = 上 8
+   * + 框 40 + 下 8，与 filesBarBottom 搜索区同度量）——用户定版：删
+   * 标题行 🔍 钮，搜索框固定在页面上、位置和文件页一样（住进标题栏
+   * 常驻，不再随列表滚走）。形态与桥接照 filesBarBottom 搜索行复刻：
+   * 点按激活制（r417）——未激活只渲染同几何占位行（药丸容器：r431
+   * 起只挂 systemMaterial 沉浸材质、无底色无描边 + 圆角 20，内含 magnifyingglass 字形与占位文
+   * 案，逐项照搬原 HomeTab 页内 searchRow 的内容与度量），点按写
+   * 'homeSearchArmed' 挂真框并约 50ms 后 requestFocus
+   * ('homeBarSearchInput'，与文件页 'filesBarSearchInput' 分开避免同
+   * id 含糊）；真框本体是药丸容器内的无边 TextInput（与原页内行同
+   * 式：字形在左、输入区透明无边），关键词写 'homeKeyword'、✕ 清空
+   * 同键（✕ 沿 filesBarBottom 式样置药丸外侧 36×36 玻璃钮）。状态本
+   * 体归 HomeTab（searchKeyword），本行只读渲染 + 写回 AppStorage 本
+   * 体（barHomeKeyword / barHomeSearchArmed 镜像字段）。
+   */
+  @Builder
+  private homeBarSearchRow() {
+    Row({ space: 8 }) {
+      if (this.barHomeSearchArmed) {
+        Row({ space: 8 }) {
+          SymbolGlyph($r('sys.symbol.magnifyingglass')).fontSize(16).fontColor([Theme.muted()])
+          TextInput({ placeholder: '搜索任务名', text: this.barHomeKeyword })
+            .id('homeBarSearchInput')
+            .layoutWeight(1).height(40).backgroundColor(Color.Transparent).border({ width: 0 })
+            .fontColor(Theme.text()).placeholderColor(Theme.muted())
+            .onChange((v: string) => {
+              AppStorage.setOrCreate<string>('homeKeyword', v);
+            })
+        }.padding({ left: 16, right: 16 }).layoutWeight(1)
+        .systemMaterial(Theme.material()).borderRadius(20)
+      } else {
+        // r417 点按激活占位行：与真框同几何（药丸容器 + 字形 + 文案），
+        // 不可聚焦；点按写激活标记挂真框、约 50ms 后显式 requestFocus。
+        // 有关键词时照样显示关键词（与 filesBarBottom 占位行同规则）
+        Row({ space: 8 }) {
+          SymbolGlyph($r('sys.symbol.magnifyingglass')).fontSize(16).fontColor([Theme.muted()])
+          Text(this.barHomeKeyword.length > 0 ? this.barHomeKeyword : '搜索任务名').fontSize(16)
+            .fontColor(this.barHomeKeyword.length > 0 ? Theme.text() : Theme.muted())
+            .layoutWeight(1)
+        }.height(40).padding({ left: 16, right: 16 }).layoutWeight(1)
+        .alignItems(VerticalAlign.Center)
+        .systemMaterial(Theme.material()).borderRadius(20)
+        .onClick(() => {
+          AppStorage.setOrCreate<boolean>('homeSearchArmed', true);
+          setTimeout(() => {
+            focusControl.requestFocus('homeBarSearchInput');
+          }, 50);
+          logInfo('首页搜索框已点按激活（标题栏）');
+        })
+      }
+      if (this.barHomeKeyword.length > 0) {
+        Button('✕').border({ width: 1, color: Theme.controlBorder() }).width(36).height(36).borderRadius(18).fontSize(14)
+          .systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
+          .onClick(() => {
+            AppStorage.setOrCreate<string>('homeKeyword', '');
+          })
+      }
+    }.padding({ left: 16, right: 16, top: 8, bottom: 8 }).width('100%')
+  }
+
+  /**
+   * r427：文件页标题栏底行组（Home 目标页标题栏 content.bottomBuilder
+   * 托管，高 FILES_BAR_BOTTOM_HEIGHT = 100）——搜索行 + 筛选分段行，
+   * 与首页分段行同托管位置、同系统材质（用户定版：文件页要与首页
+   * 一模一样的效果；r425/r426 的内容区自绘玻璃带是 ArkUI
+   * backgroundEffect、与系统材质观感不同，真机被否，本版整带删除、
+   * 两行搬进本栏）。两行的度量与 FileListView 页内版逐项一致（搜索区
+   * 56 = 上 8 + 框 40 + 下 8；分段区 44 = 轨道约 36 + 下 8）。
+   * 状态本体归 FileListView（页签形态），本行只读渲染 + 写回 AppStorage
+   * 本体（桥键见字段注）：搜索框 id 用 'filesBarSearchInput'（与详细
+   * 信息页页内框的 'filesSearchInput' 分开——两框同 id 时编译器报重复、
+   * focusControl 按 id 派发也会含糊；各自占位行点按时按各自 id
+   * requestFocus，落点确定）；点按激活制（r417）原样复刻——
+   * 未激活时只渲染同几何占位行，点按才写 'filesSearchArmed' 挂真框并
+   * requestFocus；关键词写 'filesKeyword'、✕ 清空同键；分段点按经
+   * onFilesBarSegmentClicked 落 'filesFilterKind'，选中态由
+   * onFilesBarFilterKindChanged 回发布对齐、计数文案由
+   * onFilesBarCountsChanged 原地改字。多选态下两行常驻（与首页分段
+   * 多选时常驻一致），不随多选隐藏。
+   */
+  @Builder
+  private filesBarBottom() {
+    Column() {
+      // 搜索行（文件名过滤，带清除 ✕）——与 FileListView 页内版逐项同源
+      Row({ space: 8 }) {
+        if (this.barFilesSearchArmed) {
+          TextInput({ placeholder: '搜索文件名', text: this.barFilesKeyword }).height(40).borderRadius(20)
+            .id('filesBarSearchInput')
+            .padding({ left: 16, right: 12 }).layoutWeight(1)
+            .systemMaterial(Theme.material())
+            .placeholderColor('#8E8E93').fontColor(Theme.text())
+            .onChange((value: string) => {
+              AppStorage.setOrCreate<string>('filesKeyword', value);
+            })
+        } else {
+          // r417 点按激活占位行：与真框同几何、同材质（r431 起真框与
+          // 占位行都只挂 systemMaterial 沉浸材质、无底色无描边），不可聚焦；点按
+          // 写激活标记挂真框、约 50ms 后显式 requestFocus（等真框挂载
+          // 落位，与页内版同时延同落点）。有关键词时照样显示关键词
+          Row() {
+            Text(this.barFilesKeyword.length > 0 ? this.barFilesKeyword : '搜索文件名').fontSize(16)
+              .fontColor(this.barFilesKeyword.length > 0 ? Theme.text() : '#8E8E93')
+          }.height(40).borderRadius(20).padding({ left: 16, right: 12 }).layoutWeight(1)
+          .alignItems(VerticalAlign.Center)
+          .systemMaterial(Theme.material())
+          .onClick(() => {
+            AppStorage.setOrCreate<boolean>('filesSearchArmed', true);
+            setTimeout(() => {
+              focusControl.requestFocus('filesBarSearchInput');
+            }, 50);
+            logInfo('文件页搜索框已点按激活（标题栏）');
+          })
+        }
+        if (this.barFilesKeyword.length > 0) {
+          Button('✕').border({ width: 1, color: Theme.controlBorder() }).width(36).height(36).borderRadius(18).fontSize(14)
+            .systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
+            .onClick(() => {
+              AppStorage.setOrCreate<string>('filesKeyword', '');
+            })
+        }
+      }.padding({ left: 16, right: 16, top: 8, bottom: 8 }).width('100%')
+      // 筛选分段行（计数走选项原地改字，选中黑底白字——见
+      // filesSegmentOptions 字段注）
+      Row() {
+        SegmentButton({
+          options: this.filesSegmentOptions,
+          selectedIndexes: $filesSegmentIndexes,
+          onItemClicked: (index: number) => {
+            this.onFilesBarSegmentClicked(index);
+          }
+        })
+      }.padding({ left: 16, right: 16, bottom: 8 }).width('100%')
+    }.width('100%').height('100%')
+  }
+
   /** 悬浮栏样式组装（原 homeTabsContent 里的内联字面量抽成方法；build 期
    * 调用，内部读的 bottomInsetVp 仍是渲染依赖，语义与内联时一致）。
    * 浮动样式 + 真材质：材质走 HDS 的 SystemMaterialParams（类型 IMMERSIVE、
@@ -600,8 +907,11 @@ struct MainTabs {
       barSideMargin: 24,
       // 栏离底部 = max(底部避让, 28) + 8vp，停在系统小横条上方，不重叠不掉出
       barBottomMargin: Math.max(this.bottomInsetVp, 28) + 8,
-      // 浮动栏的底部渐变遮罩：设成透明，避免蒙白栏下方页面内容（同 r279 的 maskColor 处理）
-      gradientMask: { maskColor: Color.Transparent },
+      // 浮动栏的底部渐变遮罩：r279 起设透明防蒙白栏下方页面内容；
+      // r433 按华为工单 D657224 demo 改回启用——maskColor 取页底色
+      // @40%（Theme.gradientMaskColor，浅 #66F2F3F5 / 深 #66121212，
+      // 随主题走）、maskHeight 92，栏下方内容渐隐羽化而非硬切
+      gradientMask: { maskColor: Theme.gradientMaskColor(), maskHeight: 92 },
       // 光效颜色（HdsTabsFloatingStyle.lightColor，“Sets light color”）：设选中蓝，
       // 点页签时蓝光沿栏流向被点页签，与奇妙下载录屏的光色一致（r281 新增，待真机验证）
       lightColor: '#007AFF',
@@ -632,7 +942,9 @@ struct MainTabs {
       }.tabBar(this.tabBarStyle($r('sys.symbol.discover_fill'), '浏览'))
 
       TabContent() {
-        Settings({ bottomPadding: 96 })
+        // r424：页签形态传 tabHosted（标题改由宿主标题栏承载、根 Scroll
+        // 绑 TabScrollers.settings）；压栈 'Settings' 目标页不传、保持原样
+        Settings({ bottomPadding: 96, tabHosted: true })
       }.tabBar(this.tabBarStyle($r('sys.symbol.gearshape_fill'), '设置'))
     }
     // 悬浮形态：盖在内容区之上（与 r279 几何一致，底部补偿不用收）
@@ -664,6 +976,9 @@ struct MainTabs {
         this.bumpHomeSignal('homeShownTick');
       }
       this.selectedTab = index;
+      // r451：切页签复位滚动隐藏——新页签的栏恒从显示态起步，隐藏只由
+      // 该页签自己的后续滚动产生
+      AppStorage.setOrCreate<boolean>('tabBarScrollHidden', false);
       // r404：切页签改变了判定输入（当前页签变了）→ 校准页签栏显隐
       // （r417 恢复隐藏版）。多选页签切走时各页随即经退出信号关多选、镜像 Watch
       // 还会再校准一次，守卫保证不重复调控制器
@@ -764,21 +1079,34 @@ struct MainTabs {
         content: {
           stackBuilder: () => { this.tabBarTitleRow(); },
           bottomBuilder: {
-            builder: () => { this.homeBarSegmentRow(); },
+            builder: () => { this.tabBarBottomRow(); },
             // r406：高度按页签取——首页 44（分段行），其余 0：r405 时固定 44、
             // 非首页分段渲染空，文件页标题行与搜索框之间压出一条 44vp 透明
             // 空白带（用户截图报障）。selectedTab 是 @State、与 hideTitleBar
             // 同款反应式读法，切换时高度随之重算
-            height: this.selectedTab === 0 ? 44 : 0,
+            // r427：文件页签改给 FILES_BAR_BOTTOM_HEIGHT（100）——文件页的
+            // 搜索行 + 筛选分段行自本版起住进本 bottomBuilder（filesBarBottom，
+            // 与首页分段同托管同材质，用户定版要与首页一模一样的效果），
+            // 文件页体顶部占位由 FilesTab 的 barTopInset 同步加这 100
+            // r430：首页改给 HOME_BAR_BOTTOM_HEIGHT（100）——分段行之下再
+            // 加常驻搜索行（homeBarSearchRow，用户定版搜索框固定、位置与
+            // 文件页一样），HomeTab 的 barSpacerH 同步加这 100
+            height: this.selectedTab === 0 ? HOME_BAR_BOTTOM_HEIGHT : (this.selectedTab === 1 ? FILES_BAR_BOTTOM_HEIGHT : 0),
             showType: BottomBuilderShowType.DIRECTLY_SHOW
           }
         }
       })
-      .hideTitleBar(this.selectedTab !== 0 && this.selectedTab !== 1)
+      // r424：设置页签也显示本栏；r425 定版：本栏在设置页签下不承载任何
+      // 内容（无标题无返回箭头，settingsBarTitleRow 空置，标题只留
+      // Settings 页内一份、退子菜单走返回手势），显示只为滚动渐变模糊
+      // 与栏面材质同其余页签一致；浏览仍隐藏
+      .hideTitleBar(this.selectedTab !== 0 && this.selectedTab !== 1 && this.selectedTab !== 3)
       .hideBackButton(true)
-      // r422：把首页 / 文件页两个 List 绑给本目标页——标题栏的系统滚动
-      // 效果（渐变模糊）按这对 Scroller 的偏移同步（见上方 r422 注）
-      .bindToScrollable([TabScrollers.home, TabScrollers.files])
+      // r422：把页签的滚动容器绑给本目标页——标题栏的系统滚动效果
+      // （渐变模糊）按 Scroller 的偏移同步（见上方 r422 注）。
+      // r424：改按当前页签动态取（homeBarScrollables）——destinationBuilder
+      // 随 selectedTab 重建、绑定随之切换，只绑当前页签的那一个
+      .bindToScrollable(this.homeBarScrollables())
       .backgroundColor(this.themeTick >= 0 ? Theme.background() : Theme.background())
       .onBackPressed(() => {
         if (this.handleRootBack()) {
@@ -816,6 +1144,8 @@ struct MainTabs {
         // 消费之后：HomeTab 的 shown 重同步（含分段请求补消费）在切页签
         // 发起之后跑。
         this.bumpHomeSignal('homeShownTick');
+        // r451：从压栈页返回 → 滚动隐藏复位为显示（页面重现恒从显示态起步）
+        AppStorage.setOrCreate<boolean>('tabBarScrollHidden', false);
         // r404：从压栈页返回 → 按当前页签与两页多选镜像校准页签栏显隐
         // （兜底点，理由见 syncTabBarVisibility 注）
         this.syncTabBarVisibility();
@@ -831,66 +1161,91 @@ struct MainTabs {
         About()
       }.titleBar({
         avoidLayoutSafeArea: true,
-        enableComponentSafeArea: true,
+        enableComponentSafeArea: false,
         style: {
           systemMaterialEffect: Theme.titleBarMaterialParams(),
-          scrollEffectOpts: { enableScrollEffect: true, scrollEffectType: ScrollEffectType.COMMON_BLUR }
+          scrollEffectOpts: { enableScrollEffect: true, scrollEffectType: ScrollEffectType.IMMERSIVE_GRADIENT_BLUR },
+          blurStrategy: BlurStrategy.ENABLE
         },
         content: { stackBuilder: () => { this.centeredBarTitle('关于'); } }
       })
       .hideBackButton(true)
+      // r423：与 Home（r422）同款——绑本页主滚动容器（PageScrollers），滚动时
+      // 标题栏渐变模糊联动；目标页底色同 Home 表达式（读 themeTick 即时跟色）
+      .bindToScrollable([PageScrollers.about])
+      .backgroundColor(this.themeTick >= 0 ? Theme.background() : Theme.background())
     } else if (name === 'Logs') {
       HdsNavDestination() {
         Logs()
       }.titleBar({
         avoidLayoutSafeArea: true,
-        enableComponentSafeArea: true,
+        enableComponentSafeArea: false,
         style: {
           systemMaterialEffect: Theme.titleBarMaterialParams(),
-          scrollEffectOpts: { enableScrollEffect: true, scrollEffectType: ScrollEffectType.COMMON_BLUR }
+          scrollEffectOpts: { enableScrollEffect: true, scrollEffectType: ScrollEffectType.IMMERSIVE_GRADIENT_BLUR },
+          blurStrategy: BlurStrategy.ENABLE
         },
         content: { stackBuilder: () => { this.centeredBarTitle('运行日志'); } }
       })
       .hideBackButton(true)
+      // r423：与 Home（r422）同款——绑本页主滚动容器（PageScrollers），滚动时
+      // 标题栏渐变模糊联动；目标页底色同 Home 表达式（读 themeTick 即时跟色）
+      .bindToScrollable([PageScrollers.logs])
+      .backgroundColor(this.themeTick >= 0 ? Theme.background() : Theme.background())
     } else if (name === 'Shortcuts') {
       HdsNavDestination() {
         Shortcuts()
       }.titleBar({
         avoidLayoutSafeArea: true,
-        enableComponentSafeArea: true,
+        enableComponentSafeArea: false,
         style: {
           systemMaterialEffect: Theme.titleBarMaterialParams(),
-          scrollEffectOpts: { enableScrollEffect: true, scrollEffectType: ScrollEffectType.COMMON_BLUR }
+          scrollEffectOpts: { enableScrollEffect: true, scrollEffectType: ScrollEffectType.IMMERSIVE_GRADIENT_BLUR },
+          blurStrategy: BlurStrategy.ENABLE
         },
         content: { stackBuilder: () => { this.centeredBarTitle('快捷方式'); } }
       })
       .hideBackButton(true)
+      // r423：与 Home（r422）同款——绑本页主滚动容器（PageScrollers），滚动时
+      // 标题栏渐变模糊联动；目标页底色同 Home 表达式（读 themeTick 即时跟色）
+      .bindToScrollable([PageScrollers.shortcuts])
+      .backgroundColor(this.themeTick >= 0 ? Theme.background() : Theme.background())
     } else if (name === 'ThemePreview') {
       HdsNavDestination() {
         ThemePreview({ navThemeUrl: (param as Record<string, string> | undefined)?.themeUrl ?? '' })
       }.titleBar({
         avoidLayoutSafeArea: true,
-        enableComponentSafeArea: true,
+        enableComponentSafeArea: false,
         style: {
           systemMaterialEffect: Theme.titleBarMaterialParams(),
-          scrollEffectOpts: { enableScrollEffect: true, scrollEffectType: ScrollEffectType.COMMON_BLUR }
+          scrollEffectOpts: { enableScrollEffect: true, scrollEffectType: ScrollEffectType.IMMERSIVE_GRADIENT_BLUR },
+          blurStrategy: BlurStrategy.ENABLE
         },
         content: { stackBuilder: () => { this.centeredBarTitle('主题预览'); } }
       })
       .hideBackButton(true)
+      // r423：与 Home（r422）同款——绑本页主滚动容器（PageScrollers），滚动时
+      // 标题栏渐变模糊联动；目标页底色同 Home 表达式（读 themeTick 即时跟色）
+      .bindToScrollable([PageScrollers.themePreview])
+      .backgroundColor(this.themeTick >= 0 ? Theme.background() : Theme.background())
     } else if (name === 'Aria2Settings') {
       HdsNavDestination() {
         Aria2Settings()
       }.titleBar({
         avoidLayoutSafeArea: true,
-        enableComponentSafeArea: true,
+        enableComponentSafeArea: false,
         style: {
           systemMaterialEffect: Theme.titleBarMaterialParams(),
-          scrollEffectOpts: { enableScrollEffect: true, scrollEffectType: ScrollEffectType.COMMON_BLUR }
+          scrollEffectOpts: { enableScrollEffect: true, scrollEffectType: ScrollEffectType.IMMERSIVE_GRADIENT_BLUR },
+          blurStrategy: BlurStrategy.ENABLE
         },
         content: { stackBuilder: () => { this.centeredBarTitle('Aria2 设置'); } }
       })
       .hideBackButton(true)
+      // r423：与 Home（r422）同款——绑本页主滚动容器（PageScrollers），滚动时
+      // 标题栏渐变模糊联动；目标页底色同 Home 表达式（读 themeTick 即时跟色）
+      .bindToScrollable([PageScrollers.aria2Settings])
+      .backgroundColor(this.themeTick >= 0 ? Theme.background() : Theme.background())
     } else if (name === 'TaskDetails') {
       // 页眉带状态操作按钮（暂停/打开/删除等），是复合形态：隐藏原生标题栏，页眉保持原样
       HdsNavDestination() {
@@ -939,14 +1294,19 @@ struct MainTabs {
         DriveBrowser()
       }.titleBar({
         avoidLayoutSafeArea: true,
-        enableComponentSafeArea: true,
+        enableComponentSafeArea: false,
         style: {
           systemMaterialEffect: Theme.titleBarMaterialParams(),
-          scrollEffectOpts: { enableScrollEffect: true, scrollEffectType: ScrollEffectType.COMMON_BLUR }
+          scrollEffectOpts: { enableScrollEffect: true, scrollEffectType: ScrollEffectType.IMMERSIVE_GRADIENT_BLUR },
+          blurStrategy: BlurStrategy.ENABLE
         },
         content: { stackBuilder: () => { this.centeredBarTitle('Google Drive'); } }
       })
       .hideBackButton(true)
+      // r423：与 Home（r422）同款——绑本页主滚动容器（PageScrollers），滚动时
+      // 标题栏渐变模糊联动；目标页底色同 Home 表达式（读 themeTick 即时跟色）
+      .bindToScrollable([PageScrollers.driveBrowser])
+      .backgroundColor(this.themeTick >= 0 ? Theme.background() : Theme.background())
     } else if (name === 'ManualFilters') {
       // 页眉带多选按钮（复合形态）：隐藏原生标题栏，页眉保持原样
       HdsNavDestination() {
@@ -957,53 +1317,73 @@ struct MainTabs {
         Passwords()
       }.titleBar({
         avoidLayoutSafeArea: true,
-        enableComponentSafeArea: true,
+        enableComponentSafeArea: false,
         style: {
           systemMaterialEffect: Theme.titleBarMaterialParams(),
-          scrollEffectOpts: { enableScrollEffect: true, scrollEffectType: ScrollEffectType.COMMON_BLUR }
+          scrollEffectOpts: { enableScrollEffect: true, scrollEffectType: ScrollEffectType.IMMERSIVE_GRADIENT_BLUR },
+          blurStrategy: BlurStrategy.ENABLE
         },
         content: { stackBuilder: () => { this.centeredBarTitle('密码管理'); } }
       })
       .hideBackButton(true)
+      // r423：与 Home（r422）同款——绑本页主滚动容器（PageScrollers），滚动时
+      // 标题栏渐变模糊联动；目标页底色同 Home 表达式（读 themeTick 即时跟色）
+      .bindToScrollable([PageScrollers.passwords])
+      .backgroundColor(this.themeTick >= 0 ? Theme.background() : Theme.background())
     } else if (name === 'SchedulerPage') {
       HdsNavDestination() {
         SchedulerPage()
       }.titleBar({
         avoidLayoutSafeArea: true,
-        enableComponentSafeArea: true,
+        enableComponentSafeArea: false,
         style: {
           systemMaterialEffect: Theme.titleBarMaterialParams(),
-          scrollEffectOpts: { enableScrollEffect: true, scrollEffectType: ScrollEffectType.COMMON_BLUR }
+          scrollEffectOpts: { enableScrollEffect: true, scrollEffectType: ScrollEffectType.IMMERSIVE_GRADIENT_BLUR },
+          blurStrategy: BlurStrategy.ENABLE
         },
         content: { stackBuilder: () => { this.centeredBarTitle('定时下载'); } }
       })
       .hideBackButton(true)
+      // r423：与 Home（r422）同款——绑本页主滚动容器（PageScrollers），滚动时
+      // 标题栏渐变模糊联动；目标页底色同 Home 表达式（读 themeTick 即时跟色）
+      .bindToScrollable([PageScrollers.scheduler])
+      .backgroundColor(this.themeTick >= 0 ? Theme.background() : Theme.background())
     } else if (name === 'SiteSettingsList') {
       HdsNavDestination() {
         SiteSettingsList()
       }.titleBar({
         avoidLayoutSafeArea: true,
-        enableComponentSafeArea: true,
+        enableComponentSafeArea: false,
         style: {
           systemMaterialEffect: Theme.titleBarMaterialParams(),
-          scrollEffectOpts: { enableScrollEffect: true, scrollEffectType: ScrollEffectType.COMMON_BLUR }
+          scrollEffectOpts: { enableScrollEffect: true, scrollEffectType: ScrollEffectType.IMMERSIVE_GRADIENT_BLUR },
+          blurStrategy: BlurStrategy.ENABLE
         },
         content: { stackBuilder: () => { this.centeredBarTitle('按站点设置'); } }
       })
       .hideBackButton(true)
+      // r423：与 Home（r422）同款——绑本页主滚动容器（PageScrollers），滚动时
+      // 标题栏渐变模糊联动；目标页底色同 Home 表达式（读 themeTick 即时跟色）
+      .bindToScrollable([PageScrollers.siteSettings])
+      .backgroundColor(this.themeTick >= 0 ? Theme.background() : Theme.background())
     } else if (name === 'UrlAppMapping') {
       HdsNavDestination() {
         UrlAppMappingPage()
       }.titleBar({
         avoidLayoutSafeArea: true,
-        enableComponentSafeArea: true,
+        enableComponentSafeArea: false,
         style: {
           systemMaterialEffect: Theme.titleBarMaterialParams(),
-          scrollEffectOpts: { enableScrollEffect: true, scrollEffectType: ScrollEffectType.COMMON_BLUR }
+          scrollEffectOpts: { enableScrollEffect: true, scrollEffectType: ScrollEffectType.IMMERSIVE_GRADIENT_BLUR },
+          blurStrategy: BlurStrategy.ENABLE
         },
         content: { stackBuilder: () => { this.centeredBarTitle('域名→App 映射'); } }
       })
       .hideBackButton(true)
+      // r423：与 Home（r422）同款——绑本页主滚动容器（PageScrollers），滚动时
+      // 标题栏渐变模糊联动；目标页底色同 Home 表达式（读 themeTick 即时跟色）
+      .bindToScrollable([PageScrollers.urlAppMapping])
+      .backgroundColor(this.themeTick >= 0 ? Theme.background() : Theme.background())
     } else if (name === 'TextViewer') {
       // 页眉是文件名+另存为（复合形态）：隐藏原生标题栏，页眉保持原样
       HdsNavDestination() {

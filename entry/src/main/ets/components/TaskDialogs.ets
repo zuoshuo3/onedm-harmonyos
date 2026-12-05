@@ -54,6 +54,7 @@
  * 日志；该通道不稳定（风控时 403），任何失败静默回退 DOM 水印地址、照旧交付。
  */
 import promptAction from '@ohos.promptAction';
+import pasteboard from '@ohos.pasteboard';
 import http from '@ohos.net.http';
 import webview from '@ohos.web.webview';
 import fs from '@ohos.file.fs';
@@ -837,6 +838,19 @@ function spExpandLiveCandidates(candidates: ShareCandidate[]): ShareCandidate[] 
  * r339：mode='ftp' 为 FTP 下载——多用户名/密码两栏，确认时用 buildFtpUri 把凭据
  * 嵌进地址再走普通任务通道（引擎内的 aria2 原生支持 ftp://；桥接层没有单独的
  * 凭据通道，只能嵌地址，任务详情等展示处用 maskUrlPassword 脱敏）。
+ * r434：呈现改底部页（调用方 Controller 改 alignment=Bottom + width 100%，
+ * 照 + 号底页 openAddSheet 的选项口径），「开始下载」从行内钮改住底页底部
+ * 的材质栏（MaterialBarHost，与多选条共用宿主；钮透明底透栏材质——原行内
+ * 钮只挂 systemMaterial + 平灰填充，在内容区材质不渲染、只剩灰）。栏在本
+ * Column 布局流的末尾（非自由浮层），键盘弹起时弹窗整体避让（Controller
+ * 的 keyboardAvoidMode 默认 DEFAULT），栏随底页底边一起上移、不被 IME 盖。
+ * r436：材质栏在弹窗里点按即崩（r435 真机：三张新建页点「开始下载」、
+ * 解析页点「解析」都 APP_CRASH；同形态宿主在页面里正常）——整套
+ * MaterialBarHost 从弹窗撤除，「开始下载」改回布局流末尾的普通钮，走内
+ * 容区玻璃配方（与结果弹窗行内钮同款）。底页呈现与不透明卡面底保留。
+ * r439：按用户决定退回居中弹窗——呈现由调用方 Controller 恢复 Center
+ * （见 HomeTab），本弹窗撤 r435 的根不透明卡面底（居中弹窗窗口自带卡
+ * 面）；玻璃钮、字段与提交逻辑不变。
  */
 @CustomDialog
 export struct NewDownloadDialog {
@@ -859,6 +873,21 @@ export struct NewDownloadDialog {
 
   aboutToDisappear(): void {
     this.onDismiss();
+  }
+
+  /** r434：「开始下载」的提交逻辑（原行内钮 onClick 原样搬入，FTP 拼址
+   * 校验与 onConfirm 回调不变） */
+  private confirmStart(): void {
+    if (this.mode === 'ftp') {
+      const uri: string = buildFtpUri(this.localUrl, this.localUser, this.localPass);
+      if (uri.length === 0) {
+        promptAction.showToast({ message: '请输入有效的 ftp:// 地址（需包含文件名）' });
+        return;
+      }
+      this.onConfirm(uri, this.localFileName);
+      return;
+    }
+    this.onConfirm(this.localUrl, this.localFileName);
   }
 
   build() {
@@ -903,32 +932,48 @@ export struct NewDownloadDialog {
         .onChange((v: string) => {
           this.localFileName = v;
         })
-      Row({ space: 8 }) {
-        Button('开始下载').border({ width: 1, color: Theme.controlBorder() }).systemMaterial(Theme.material()).padding({ left: 18, right: 18 }).height(40).borderRadius(20).fontSize(15)
-          .backgroundColor('rgba(128, 128, 128, 0.18)').fontColor($r('sys.color.font_primary')).borderRadius(20)
-          .onClick(() => {
-            if (this.mode === 'ftp') {
-              const uri: string = buildFtpUri(this.localUrl, this.localUser, this.localPass);
-              if (uri.length === 0) {
-                promptAction.showToast({ message: '请输入有效的 ftp:// 地址（需包含文件名）' });
-                return;
-              }
-              this.onConfirm(uri, this.localFileName);
-              return;
-            }
-            this.onConfirm(this.localUrl, this.localFileName);
-          })
-        // r290：「取消」按钮已按用户要求删除，取消走点弹窗外/侧滑（autoCancel 默认开）
-      }
+      // r436：「开始下载」改回布局流末尾的普通钮（撤 r434 的材质栏，
+      // 见结构体头注），走内容区玻璃配方（与结果弹窗行内钮同款：
+      // systemMaterial + glass + BlurStyle.Thin + 描边）；全宽、高 56、
+      // 圆角 28，提交走 confirmStart 原样。r439 起居中弹窗内原样保留。
+      // r290：「取消」按钮已按用户要求删除，取消走点弹窗外/侧滑（autoCancel 默认开）
+      Button('开始下载')
+        .border({ width: 1, color: Theme.controlBorder() })
+        .systemMaterial(Theme.material())
+        .width('100%').height(56).borderRadius(28)
+        .fontSize(15)
+        .backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin)
+        .fontColor($r('sys.color.font_primary'))
+        .onClick(() => {
+          this.confirmStart();
+        })
     }
     .padding(16)
     .width('100%')
+    // r439：撤 r435 的根不透明卡面底——那是为底页材质透入蓝污点铺的，
+    // 退回居中弹窗后窗口自带卡面，不再需要（解析弹窗同处理）。
   }
 }
 
 /**
  * r312：分享链接解析输入弹窗（抖音 / 小红书 / YouTube）。
  * 样式照 NewDownloadDialog：标题 + 圆角输入框 + 玻璃动作钮，无取消钮（点外侧/侧滑关）。
+ * r434：与 NewDownloadDialog 同步改底部页（调用方 Controller 改
+ * alignment=Bottom + width 100%），「解析」改住底页底部材质栏
+ * （MaterialBarHost 共用宿主，钮透明底透栏材质），输入框留在正文区。
+ * r436：同 NewDownloadDialog——材质栏在弹窗里点按即崩，整套撤除，
+ * 「解析」改回布局流内的普通钮（内容区玻璃配方）；r435 的页底锚定
+ * （根 Column height('100%') + 栏前 Blank）保留，钮仍落页底。追改：
+ * 表单组（标题 + 输入框）上下各加一个 Blank，在钮上方区域垂直居中，
+ * 不再贴顶（隐藏提取 Web 的位置/尺寸/层级不动）。
+ * r437：用户纠正——标题不居中、回顶部原位（标题前 Blank 撤除），只
+ * 输入框居中（标题下方与钮上方各一 Blank 夹输入框）。追改 2：弹窗出现时
+ * 读剪贴板，含 http(s) 链接的整段文案自动预填输入框（只预填不解析，
+ * 读法与 HomeTab.checkClipboard 同路，见 prefillFromClipboard）。
+ * r439：按用户决定退回居中弹窗的紧凑形态——撤 r435 起的整页式结构
+ * （根 height('100%')、钮前 Blank 页底锚定、r437 的输入框居中 Blank、
+ * 根不透明卡面底），标题 + 输入框 + 行内玻璃钮依次排回紧凑列；呈现由
+ * 调用方 Controller 恢复 Center。剪贴板预填与常驻隐藏 Web 不动。
  * onParse 返回 true 表示解析成功——弹窗自关，调用方在 onDismiss 里接棒打开结果弹窗；
  * 返回 false 表示失败（错误 toast 由调用方弹），弹窗保持打开、忙碌态复位，让用户改链接重试。
  * r313：抖音走隐藏 Web 提取——弹窗出现时把 extractDouyinViaWeb 通过 registerWebExtractor
@@ -1018,6 +1063,39 @@ export struct ShareParseDialog {
 
   aboutToAppear(): void {
     this.registerWebExtractor((url: string): Promise<ShareParseResult> => this.extractDouyinViaWeb(url));
+    this.prefillFromClipboard();
+  }
+
+  /** r436 追改 2：弹窗出现时读系统剪贴板——内容非空且含 http(s) 链接时，
+   * 把整段文案预填进输入框（解析器本就能从整段分享文案里抠链接，输入框
+   * 占位文案也明示可粘整段），只预填、不自动解析。读法与 HomeTab 的
+   * checkClipboard 同一路（@ohos.pasteboard：getSystemPasteboard()
+   * .getData() → getPrimaryText()）。输入已有内容（打开时与异步读回时各
+   * 查一次）、剪贴板空 / 无链接 / 读失败都静默跳过，不弹 toast。 */
+  private prefillFromClipboard(): void {
+    if (this.localText.length > 0) {
+      return;
+    }
+    try {
+      pasteboard.getSystemPasteboard().getData().then((data: pasteboard.PasteData) => {
+        if (this.localText.length > 0) {
+          return;
+        }
+        const text: string = data.getPrimaryText();
+        if (text.trim().length === 0) {
+          return;
+        }
+        if (text.indexOf('http://') < 0 && text.indexOf('https://') < 0) {
+          return;
+        }
+        this.localText = text;
+        logInfo('ShareParseDialog 已从剪贴板预填分享文案');
+      }).catch(() => {
+        // 读不到剪贴板就忽略
+      });
+    } catch (e) {
+      // 忽略
+    }
   }
 
   aboutToDisappear(): void {
@@ -1636,6 +1714,8 @@ export struct ShareParseDialog {
           }
         })
       Column({ space: 8 }) {
+        // r439：紧凑居中弹窗形态——标题在顶、输入框紧随其后、动作钮行内
+        // 收尾（撤 r435–r437 的整页式 Blank 锚定/居中，见结构体头注）。
         Text('解析分享链接').fontSize(18).fontWeight(FontWeight.Bold).fontColor(Theme.text())
         TextInput({ placeholder: '粘贴分享链接或整段分享文案', text: this.localText })
           .height(40)
@@ -1647,34 +1727,43 @@ export struct ShareParseDialog {
           .onChange((v: string) => {
             this.localText = v;
           })
-        Row({ space: 8 }) {
-          Button(this.parsing ? '解析中…' : '解析').border({ width: 1, color: Theme.controlBorder() })
-            .systemMaterial(Theme.material()).padding({ left: 18, right: 18 }).height(40).borderRadius(20).fontSize(15)
-            .backgroundColor('rgba(128, 128, 128, 0.18)').fontColor($r('sys.color.font_primary'))
-            .enabled(!this.parsing)
-            .onClick(async () => {
-              if (this.parsing) {
-                return;
-              }
-              const t: string = this.localText.trim();
-              if (t.length === 0) {
-                promptAction.showToast({ message: '请先粘贴分享链接' });
-                return;
-              }
-              this.parsing = true;
-              const ok: boolean = await this.onParse(t);
-              if (ok) {
-                this.controller?.close();
-              } else {
-                this.parsing = false;
-              }
-            })
-        }
+        // r436：「解析」改回布局流内的普通钮（撤 r434 的材质栏，见结构
+        // 体头注），走内容区玻璃配方（与结果弹窗行内钮同款）；点击逻辑
+        // 与原栏内钮逐项一致（忙碌态文案/禁用、空输入 toast、onParse
+        // 成功自关、失败复位忙碌态）。r439：钮回到输入框正下方的行内位
+        // （撤 r435 起的 Blank 页底锚定）。
+        Button(this.parsing ? '解析中…' : '解析')
+          .border({ width: 1, color: Theme.controlBorder() })
+          .systemMaterial(Theme.material())
+          .width('100%').height(56).borderRadius(28)
+          .fontSize(15)
+          .backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin)
+          .fontColor($r('sys.color.font_primary'))
+          .enabled(!this.parsing)
+          .onClick(async () => {
+            if (this.parsing) {
+              return;
+            }
+            const t: string = this.localText.trim();
+            if (t.length === 0) {
+              promptAction.showToast({ message: '请先粘贴分享链接' });
+              return;
+            }
+            this.parsing = true;
+            const ok: boolean = await this.onParse(t);
+            if (ok) {
+              this.controller?.close();
+            } else {
+              this.parsing = false;
+            }
+          })
       }
       .padding(16)
       .width('100%')
     }
     .width('100%')
+    // r439：撤根 height('100%') 与 r435 不透明卡面底——弹窗回到按表单
+    // Column 定尺的紧凑居中形态（r342 的 Web 绝对定位正为此定尺方式）。
   }
 }
 
@@ -1687,6 +1776,9 @@ export struct ShareParseDialog {
  * 真机上表现为弹窗等下载都跑完才关、「全部下载」建完一条才建下一条。回调改为同步
  * 派发：点击时只把建任务发起（后台跑），派发成功立刻关窗；建任务成败的 toast 仍由
  * 调用方在后台按原样弹。弹窗据派发结果标行，关闭时机不再被任何下载拖住。
+ * r434：行内钮（候选「下载」/「全部下载」/字幕「下载」）改内容区玻璃配方
+ * （Theme.glass() + BlurStyle.Thin），撤掉原来的平灰填充 rgba(128,128,128,0.18)
+ * ——行内钮不在任何材质栏里，按用户定版走玻璃配方对齐观感，尺寸/行为不变。
  */
 @CustomDialog
 export struct ShareResultDialog {
@@ -1751,7 +1843,7 @@ export struct ShareResultDialog {
         .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
       Button(this.added[i] ? '已添加' : '下载').border({ width: 1, color: Theme.controlBorder() })
         .systemMaterial(Theme.material()).padding({ left: 14, right: 14 }).height(34).borderRadius(17).fontSize(14)
-        .backgroundColor('rgba(128, 128, 128, 0.18)').fontColor($r('sys.color.font_primary'))
+        .backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin).fontColor($r('sys.color.font_primary'))
         .enabled(!this.added[i])
         .onClick(() => {
           const ok: boolean = this.onDownloadOne(i);
@@ -1825,7 +1917,7 @@ export struct ShareResultDialog {
         Row({ space: 8 }) {
           Button('全部下载').border({ width: 1, color: Theme.controlBorder() })
             .systemMaterial(Theme.material()).padding({ left: 18, right: 18 }).height(40).borderRadius(20).fontSize(15)
-            .backgroundColor('rgba(128, 128, 128, 0.18)').fontColor($r('sys.color.font_primary'))
+            .backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin).fontColor($r('sys.color.font_primary'))
             .onClick(() => {
               const oks: boolean[] = this.onDownloadAll();
               const next: boolean[] = this.added.slice();
@@ -1896,7 +1988,7 @@ export struct ShareResultDialog {
                   .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
                 Button('下载').border({ width: 1, color: Theme.controlBorder() })
                   .systemMaterial(Theme.material()).padding({ left: 14, right: 14 }).height(34).borderRadius(17).fontSize(14)
-                  .backgroundColor('rgba(128, 128, 128, 0.18)').fontColor($r('sys.color.font_primary'))
+                  .backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin).fontColor($r('sys.color.font_primary'))
                   .onClick(() => {
                     this.downloadSubtitle(i);
                   })
@@ -1918,7 +2010,9 @@ export struct ShareResultDialog {
  * r290：「取消」按钮曾按用户要求删除，取消走点弹窗外/侧滑（autoCancel 默认开）。
  * r333：用户定向修正——仅删除确认弹窗恢复「取消」按钮（中性玻璃，与「删除」
  * 同底同描边、主文字色），在左、「删除」在右；点「取消」只关弹窗、无副作用，
- * 点弹窗外关闭的行为保留。其他弹窗不放取消按钮的规则不变。 */
+ * 点弹窗外关闭的行为保留。其他弹窗不放取消按钮的规则不变。
+ * r434：「取消」/「删除」同改内容区玻璃配方（Theme.glass() +
+ * BlurStyle.Thin），撤平灰填充；「删除」红字不变。 */
 @CustomDialog
 export struct DeleteConfirmDialog {
   controller?: CustomDialogController;
@@ -1937,12 +2031,12 @@ export struct DeleteConfirmDialog {
         .fontSize(13).fontColor(Theme.muted())
       Row({ space: 8 }) {
         Button('取消').border({ width: 1, color: Theme.controlBorder() }).systemMaterial(Theme.material()).padding({ left: 18, right: 18 }).height(40).borderRadius(20).fontSize(15)
-          .backgroundColor('rgba(128, 128, 128, 0.18)').fontColor(Theme.text()).borderRadius(20)
+          .backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin).fontColor(Theme.text()).borderRadius(20)
           .onClick(() => {
             this.controller?.close();
           })
         Button('删除').border({ width: 1, color: Theme.controlBorder() }).systemMaterial(Theme.material()).padding({ left: 18, right: 18 }).height(40).borderRadius(20).fontSize(15)
-          .backgroundColor('rgba(128, 128, 128, 0.18)').fontColor(Color.Red).borderRadius(20)
+          .backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin).fontColor(Color.Red).borderRadius(20)
           .onClick(() => {
             this.onConfirm();
           })

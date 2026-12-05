@@ -133,6 +133,9 @@
         "name": "ohos.permission.VIBRATE"
       },
       {
+        "name": "ohos.permission.DETECT_GESTURE"
+      },
+      {
         "name": "ohos.permission.WRITE_IMAGEVIDEO",
         "reason": "$string:perm_gallery_reason",
         "usedScene": {

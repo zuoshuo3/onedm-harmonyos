@@ -14,4 +14,111 @@ export class TabScrollers {
   static home: Scroller = new Scroller();
   /** 文件页 List 的控制器 */
   static files: Scroller = new Scroller();
+  /** r424：设置页签根 Scroll 的控制器（设置页签改托管标题栏后绑定用，
+   * 与上两例同理：Settings 页签实例与 MainTabs 的 bindToScrollable 必须
+   * 引用同一实例，绑定才有效） */
+  static settings: Scroller = new Scroller();
 }
+
+/**
+ * r451：底部页签栏「下滑隐藏 / 上滑出现」的方向跟踪器（每页一个实例，
+ * 与 TabScrollers 同处一文件）。判定全在本类，页面只在列表滚动回调里
+ * 把当前 yOffset 喂进来：
+ * - 迟滞：未隐藏时锚点跟随期间最小 offset，下行累计 ≥ 10vp 才隐藏；
+ *   隐藏时锚点跟随期间最大 offset，上行累计 ≥ 5vp 才恢复——锚点取
+ *   反向极值，回头即清零累计，小幅抖动不触发、不闪烁；
+ * - offset ≤ 0（列表到顶，含弹簧越界的负值区）恒恢复显示；
+ * - reset 后首个回调只重对锚点不判定（避免以 0 为锚对深滚位置误判）。
+ * 结果写 AppStorage 'tabBarScrollHidden' 本体，MainTabs 以
+ * @StorageProp 镜像消费（与 homeMultiSelect 等既有栏桥同式），显隐
+ * 本体仍走 MainTabs 的 syncTabBarVisibility（控制器隐藏动画）。
+ * suppressed（多选）期间不判定且强制复位：多选的显隐由 MainTabs 的
+ * 多选判据独占，滚动隐藏状态不得进出多选。
+ */
+export class TabBarScrollHideTracker {
+  private anchorY: number = 0;
+  private anchorValid: boolean = false;
+  private hidden: boolean = false;
+
+  feed(yOffset: number, suppressed: boolean): void {
+    if (suppressed) {
+      this.reset();
+      return;
+    }
+    if (!this.anchorValid) {
+      this.anchorY = yOffset;
+      this.anchorValid = true;
+      if (yOffset <= 0) {
+        this.applyHidden(false);
+      }
+      return;
+    }
+    if (yOffset <= 0) {
+      this.anchorY = yOffset;
+      this.applyHidden(false);
+      return;
+    }
+    if (!this.hidden) {
+      if (yOffset < this.anchorY) {
+        this.anchorY = yOffset;
+      }
+      if (yOffset - this.anchorY >= 10) {
+        this.anchorY = yOffset;
+        this.applyHidden(true);
+      }
+    } else {
+      if (yOffset > this.anchorY) {
+        this.anchorY = yOffset;
+      }
+      if (this.anchorY - yOffset >= 5) {
+        this.anchorY = yOffset;
+        this.applyHidden(false);
+      }
+    }
+  }
+
+  /** 复位为显示并作废锚点（切页签 / 进出多选 / 页面重现时由消费侧调用；
+   * 本类自身也在 suppressed 喂入时自调） */
+  reset(): void {
+    this.anchorValid = false;
+    this.anchorY = 0;
+    this.applyHidden(false);
+  }
+
+  private applyHidden(value: boolean): void {
+    this.hidden = value;
+    // 仅在与存储本体分叉时写：MainTabs 在切页签 / 多选变化时也会复位
+    // 该键，分叉时以本类判定为准回写，下一次滚动回调即自愈
+    if ((AppStorage.get<boolean>('tabBarScrollHidden') ?? false) !== value) {
+      AppStorage.setOrCreate<boolean>('tabBarScrollHidden', value);
+    }
+  }
+}
+
+/**
+ * r427：文件页签托管标题栏 bottomBuilder 的总高（vp）——文件页的搜索行
+ * 与筛选分段行自 r427 起住进 Home 目标页标题栏的 bottomBuilder（与首页
+ * 分段行同托管位置、同系统材质，见 MainTabs 的 filesBarBottom），栏侧
+ * 声明高与内容侧占位必须同源一数，故放本文件供 MainTabs（声明 bottom
+ * 高度）与 FilesTab（算 FileListView 的 barTopInset）共读。
+ * 推导（与 FileListView 页内两行的现行度量逐项一致）：
+ * - 搜索行区 56 = 行上 padding 8 + 输入框高 40 + 行下 padding 8；
+ * - 分段行区 44 = SegmentButton 轨道约 36（fontSize 14 + buttonPadding
+ *   上下各 8，与首页分段同选项、r363 已定版轨道高）+ 行下 padding 8；
+ * 合计 100（与 r425 玻璃带 filesZoneH 的实测估值 56 + 44 互证）。
+ */
+export const FILES_BAR_BOTTOM_HEIGHT: number = 100;
+
+/**
+ * r430：首页页签托管标题栏 bottomBuilder 的总高（vp）——首页自分段行
+ * 之下再加一行搜索行（用户定版：删标题行 🔍 钮、搜索框固定在页面上，
+ * 位置与文件页一样住进标题栏）。栏侧声明高与 HomeTab 的 barSpacerH
+ * 占位必须同源一数，故与 FILES_BAR_BOTTOM_HEIGHT 同放本文件共读。
+ * 推导（与现行度量逐项一致）：
+ * - 分段行区 44 = SegmentButton 轨道约 36 + 行下距 8（r363 定版，
+ *   homeBarSegmentRow 原高）；
+ * - 搜索行区 56 = 行上 padding 8 + 输入框高 40 + 行下 padding 8
+ *   （与 filesBarBottom 搜索区同度量）；
+ * 合计 100。
+ */
+export const HOME_BAR_BOTTOM_HEIGHT: number = 100;

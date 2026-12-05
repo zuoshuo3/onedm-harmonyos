@@ -10,18 +10,103 @@
 
 #include <aria2/aria2.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
 
 // libraryInit 是进程级全局状态，串行化所有下载。
+// r462：回滚 r461 的并发闸门——真机证据（2026-11-30 19:19 用户日志）显示多
+// 会话并发在这套 libaria2 上必崩（6 分片并发启动后 1~2 秒内两次 APP_CRASH），
+// 恢复 r250 起的全局互斥串行；init 标记仍只在锁内读写。
 static std::mutex g_aria2Mutex;
 // r250：libraryInit 进程内只做一次（见 aria2_download 里的说明）。整个函数体都在
 // g_aria2Mutex 内，该标记的读写天然线程安全。
 static bool g_aria2Initialized = false;
+
+// ---------------------------------------------------------------------------
+// r456：按“取消键”中断在途下载（HLS 暂停此前只在批次边界看标志位，正在下的一批
+// 6 个分片要等整批结算完——慢 CDN 上 7~12 秒起——继续键只能等 worker 退出才生效）。
+//
+// 机制：登记表 键 → CancelSlot{原子取消标志, 引用计数}，由独立的 g_cancelMutex
+// 保护。aria2_download 进门先按 cancelKey 登记（在抢 g_aria2Mutex 之前，所以排队
+// 等锁的下载也已可取消），下载线程在自己的 RUN_ONCE 轮询里查原子标志，置位就由
+// 本线程调 removeDownload 摘除本会话的下载——所有 aria2 会话调用始终只在下载
+// 线程发生，不跨线程碰 Session。aria2_cancel_download 只在 g_cancelMutex 下置
+// 标志、立即返回，从不碰 g_aria2Mutex、从不碰会话，所以与阻塞中的下载零死锁。
+// 同键可被同一任务同一代次的多个并发调用共用（HLS 一批分片同键，一次全断）；
+// 键含运行代次，新代次换新键，旧代次的取消/残留登记不会误伤新代次。
+// g_cancelMutex 是叶子锁：只在登记/注销/置标志的微秒级临界区持有，持锁期间不
+// 抢任何其他锁、不调 aria2；注销（RAII 析构）在 g_aria2Mutex 释放之后执行
+// （声明顺序保证，见 aria2_download），全程无锁序环。
+namespace {
+
+struct CancelSlot {
+  std::atomic<bool> cancelled;
+  int users; // 只在 g_cancelMutex 下读写
+  CancelSlot() : cancelled(false), users(0) {}
+};
+
+std::mutex g_cancelMutex;
+std::map<std::string, std::shared_ptr<CancelSlot>> g_cancelSlots;
+
+std::shared_ptr<CancelSlot> RegisterCancelSlot(const std::string &key) {
+  if (key.empty()) {
+    return nullptr;
+  }
+  std::lock_guard<std::mutex> lock(g_cancelMutex);
+  auto it = g_cancelSlots.find(key);
+  if (it != g_cancelSlots.end()) {
+    it->second->users++;
+    return it->second;
+  }
+  auto slot = std::make_shared<CancelSlot>();
+  slot->users = 1;
+  g_cancelSlots[key] = slot;
+  return slot;
+}
+
+void UnregisterCancelSlot(const std::string &key,
+                          const std::shared_ptr<CancelSlot> &slot) {
+  if (!slot) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(g_cancelMutex);
+  auto it = g_cancelSlots.find(key);
+  if (it != g_cancelSlots.end() && it->second == slot) {
+    if (--(it->second->users) <= 0) {
+      g_cancelSlots.erase(it);
+    }
+  }
+}
+
+// 注销 RAII：aria2_download 里在 g_aria2Mutex 的 lock_guard 之前声明，
+// 按声明逆序析构——先释放下载锁、再注销登记（见文件头机制说明）。
+struct CancelSlotGuard {
+  std::string key;
+  std::shared_ptr<CancelSlot> slot;
+  CancelSlotGuard(const std::string &k, const std::shared_ptr<CancelSlot> &s)
+      : key(k), slot(s) {}
+  ~CancelSlotGuard() { UnregisterCancelSlot(key, slot); }
+};
+
+} // namespace
+
+void aria2_cancel_download(const char *cancelKey) {
+  if (!cancelKey || !cancelKey[0]) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(g_cancelMutex);
+  auto it = g_cancelSlots.find(cancelKey);
+  if (it != g_cancelSlots.end()) {
+    it->second->cancelled.store(true);
+  }
+}
 
 namespace {
 
@@ -233,10 +318,144 @@ void ParseOptions(const std::string &options,
   }
 }
 
+// ---------------------------------------------------------------------------
+// r463：单文件与批量共用的会话/选项组装（原来只写在 aria2_download 里，批量
+// 入口共用同一套，避免两处漂移）。以下函数都假设调用方已持 g_aria2Mutex。
+
+// 进程内只初始化一次（r250 的规矩，见 aria2_download 里的说明）。
+// 成功（含已初始化过）返回 true；失败把原因写入 errbuf 并返回 false。
+bool EnsureAria2Init(char *errbuf, size_t errbufSize) {
+  if (g_aria2Initialized) {
+    return true;
+  }
+  if (aria2::libraryInit() != 0) {
+    if (errbuf && errbufSize > 0) {
+      snprintf(errbuf, errbufSize, "Aria2 初始化失败");
+    }
+    return false;
+  }
+  g_aria2Initialized = true;
+  return true;
+}
+
+// 会话级选项：先放实测能下通的那套默认值，再用传进来的设置覆盖同名项；
+// check-certificate 硬编码 false、log/log-level 由这里定，不接受传入值。
+// maxConcurrentOverride > 0 时（批量入口）把 max-concurrent-downloads 强制
+// 设为该值（= 本批项数，让会话内全部下载项同时开跑）；<=0 时不干预。
+aria2::KeyVals BuildSessionOptions(const char *options, const std::string &logPath,
+                                   int maxConcurrentOverride) {
+  aria2::KeyVals sessionOptions;
+  sessionOptions.push_back(std::make_pair("user-agent", "Transmission/2.94"));
+  sessionOptions.push_back(std::make_pair("max-connection-per-server", "16"));
+  sessionOptions.push_back(std::make_pair("split", "16"));
+  sessionOptions.push_back(std::make_pair("min-split-size", "20M"));
+  sessionOptions.push_back(std::make_pair("connect-timeout", "60"));
+  sessionOptions.push_back(std::make_pair("timeout", "60"));
+  sessionOptions.push_back(std::make_pair("max-tries", "5"));
+  sessionOptions.push_back(std::make_pair("retry-wait", "0"));
+  sessionOptions.push_back(std::make_pair("file-allocation", "none"));
+  sessionOptions.push_back(std::make_pair("disk-cache", "16M"));
+  sessionOptions.push_back(std::make_pair("allow-overwrite", "true"));
+  sessionOptions.push_back(std::make_pair("auto-file-renaming", "false"));
+  sessionOptions.push_back(std::make_pair("continue", "true"));
+  sessionOptions.push_back(std::make_pair("max-concurrent-downloads", "5"));
+  sessionOptions.push_back(std::make_pair("max-overall-download-limit", "0"));
+  sessionOptions.push_back(std::make_pair("max-download-limit", "0"));
+  if (options && options[0]) {
+    std::vector<std::pair<std::string, std::string>> passed;
+    ParseOptions(options, passed);
+    for (size_t i = 0; i < passed.size(); i++) {
+      // log / check-certificate 不接受传入值（日志路径与证书校验由这里定）
+      if (passed[i].first == "check-certificate" || passed[i].first == "log" ||
+          passed[i].first == "log-level") {
+        continue;
+      }
+      bool replaced = false;
+      for (size_t j = 0; j < sessionOptions.size(); j++) {
+        if (sessionOptions[j].first == passed[i].first) {
+          sessionOptions[j].second = passed[i].second;
+          replaced = true;
+          break;
+        }
+      }
+      if (!replaced) {
+        sessionOptions.push_back(passed[i]);
+      }
+    }
+  }
+  if (maxConcurrentOverride > 0) {
+    const std::string v = std::to_string(maxConcurrentOverride);
+    bool replaced = false;
+    for (size_t j = 0; j < sessionOptions.size(); j++) {
+      if (sessionOptions[j].first == "max-concurrent-downloads") {
+        sessionOptions[j].second = v;
+        replaced = true;
+        break;
+      }
+    }
+    if (!replaced) {
+      sessionOptions.push_back(std::make_pair("max-concurrent-downloads", v));
+    }
+  }
+  // r251：证书校验关掉。静态编的 OpenSSL 3.0.16 默认 CA 路径是构建机上的
+  // openssldir（/home/hatch/workspace/openssl-build/openssl-ohos/ssl），鸿蒙手机
+  // 上不存在，验签必然失败（"unable to get local issuer certificate"），任何
+  // HTTPS 都死在 TLS 握手。视频下载器下的是公开 CDN 视频流，不走账号/支付等敏感
+  // 数据，关校验是最直接可靠的修法。更安全的做法：随包带一份 cacert.pem，用
+  // "ca-certificate" 选项指过去，再把这里改回 "true"。
+  sessionOptions.push_back(std::make_pair("check-certificate", "false"));
+  // r249：让 aria2 把自己的日志写进沙箱（log-level info）：失败时桥接层从里面抠
+  // 真实原因（HTTP 状态码等），否则 getErrorCode 只给通用错 1，看不出是 403 还是超时。
+  sessionOptions.push_back(std::make_pair("log", logPath));
+  sessionOptions.push_back(std::make_pair("log-level", "info"));
+  return sessionOptions;
+}
+
+// 单个下载项的选项：落点（dir/out）+ 请求头 + 可选 Range（转成 Range 请求头）。
+aria2::KeyVals BuildUriOptions(const std::string &dir, const std::string &base,
+                               const char *headers, const char *range) {
+  aria2::KeyVals uriOptions;
+  uriOptions.push_back(std::make_pair("dir", dir));
+  uriOptions.push_back(std::make_pair("out", base));
+  if (headers && headers[0]) {
+    std::vector<std::string> lines;
+    SplitHeaders(headers, lines);
+    for (size_t i = 0; i < lines.size(); i++) {
+      uriOptions.push_back(std::make_pair("header", lines[i]));
+    }
+  }
+  if (range && range[0]) {
+    std::string rangeHeader = std::string("Range: bytes=") + range;
+    uriOptions.push_back(std::make_pair("header", rangeHeader));
+  }
+  return uriOptions;
+}
+
+// 失败原因串（r249 的三档格式，单文件写进 errbuf、批量写进逐项结果，共用一份）：
+// 有 HTTP 状态码放最前面；其次是 aria2 日志里抠出的原因；都没有就如实写原因未知。
+std::string BuildFailureMessage(const std::string &logPath, const char *url,
+                                int status, int errCode) {
+  char reason[256] = {0};
+  bool haveReason = ExtractAria2FailureReason(logPath, reason, sizeof(reason));
+  int httpStatus = haveReason ? ParseHttpStatus(reason) : 0;
+  char buf[640];
+  if (httpStatus > 0) {
+    snprintf(buf, sizeof(buf), "Aria2 下载失败(HTTP %d, 状态=%d, 错误码=%d[%s]): %s",
+             httpStatus, status, errCode, Aria2ErrorText(errCode), url);
+  } else if (haveReason) {
+    snprintf(buf, sizeof(buf), "Aria2 下载失败(状态=%d, 错误码=%d[%s], 原因: %s): %s",
+             status, errCode, Aria2ErrorText(errCode), reason, url);
+  } else {
+    snprintf(buf, sizeof(buf), "Aria2 下载失败(状态=%d, 错误码=%d[%s], 原因未知): %s",
+             status, errCode, Aria2ErrorText(errCode), url);
+  }
+  return std::string(buf);
+}
+
 } // namespace
 
 int aria2_download(const char *url, const char *outPath, const char *headers,
-                   const char *range, const char *options,
+                   const char *range, const char *options, const char *cancelKey,
                    Aria2ProgressCallback progressCb, void *progressUserData,
                    char *errbuf, size_t errbuf_size) {
   if (!url || !url[0] || !outPath || !outPath[0]) {
@@ -245,6 +464,11 @@ int aria2_download(const char *url, const char *outPath, const char *headers,
     }
     return -1;
   }
+  // r456：先按取消键登记（抢下载锁之前——排队等锁期间也已可取消），再抢锁。
+  // guard 在 lock_guard 之前声明：退出时先释下载锁、再注销登记（逆序析构）。
+  const std::string cancelKeyStr = cancelKey ? cancelKey : "";
+  CancelSlotGuard cancelGuard(cancelKeyStr, RegisterCancelSlot(cancelKeyStr));
+  const std::shared_ptr<CancelSlot> &cancelSlot = cancelGuard.slot;
   std::lock_guard<std::mutex> lock(g_aria2Mutex);
 
   // r250：libraryInit/libraryDeinit 是进程级全局状态（Platform 单例 + OpenSSL
@@ -253,17 +477,29 @@ int aria2_download(const char *url, const char *outPath, const char *headers,
   // Aria2 拉清单后无任何结果行，15:15:42 重启并出现新的 APP_CRASH）。改成进程内只
   // 初始化一次：第一次成功才标记已初始化，失败照常返回“初始化失败”；进程不退出就
   // 不再调 libraryDeinit（libaria2 的常规用法）。sessionNew/sessionFinal 仍每轮各一次。
-  if (!g_aria2Initialized) {
-    if (aria2::libraryInit() != 0) {
+  // r463：初始化逻辑抽进 EnsureAria2Init 与批量入口共用。
+  {
+    char initErr[64] = {0};
+    if (!EnsureAria2Init(initErr, sizeof(initErr))) {
       if (errbuf && errbuf_size > 0) {
-        snprintf(errbuf, errbuf_size, "Aria2 初始化失败");
+        snprintf(errbuf, errbuf_size, "%s", initErr);
       }
       return -2;
     }
-    g_aria2Initialized = true;
+  }
+
+  // r456：排队等锁期间就被取消的，拿到锁也别开下——立刻按取消返回，
+  // 别让被暂停任务的分片白占一轮会话（其余任务的下载还在后面排队）。
+  if (cancelSlot && cancelSlot->cancelled.load()) {
+    if (errbuf && errbuf_size > 0) {
+      snprintf(errbuf, errbuf_size, "ARIA2_CANCELLED: 下载已被暂停取消");
+    }
+    return ARIA2_RC_CANCELLED;
   }
 
   // 落点拆目录 + 文件名（aria2 的 dir/out 选项用）；诊断日志放同一目录。
+  // r462：日志名随 r461 回滚恢复固定 aria2.log（串行下同目录同时只有一个下载，
+  // 共用一个日志文件无互串问题；r461 的 aria2-<base>.log 已撤销）。
   std::string dir;
   std::string base;
   SplitPath(outPath, dir, base);
@@ -276,58 +512,9 @@ int aria2_download(const char *url, const char *outPath, const char *headers,
   aria2::DownloadHandle *dh = nullptr;
   aria2::A2Gid gid = 0;
   do {
-    // 会话级选项：先放实测能下通的那套默认值，再用传进来的设置覆盖同名项；
-    // 没传或传空串时就是默认值（与设置页默认值一致）。
-    aria2::KeyVals sessionOptions;
-    sessionOptions.push_back(std::make_pair("user-agent", "Transmission/2.94"));
-    sessionOptions.push_back(std::make_pair("max-connection-per-server", "16"));
-    sessionOptions.push_back(std::make_pair("split", "16"));
-    sessionOptions.push_back(std::make_pair("min-split-size", "20M"));
-    sessionOptions.push_back(std::make_pair("connect-timeout", "60"));
-    sessionOptions.push_back(std::make_pair("timeout", "60"));
-    sessionOptions.push_back(std::make_pair("max-tries", "5"));
-    sessionOptions.push_back(std::make_pair("retry-wait", "0"));
-    sessionOptions.push_back(std::make_pair("file-allocation", "none"));
-    sessionOptions.push_back(std::make_pair("disk-cache", "16M"));
-    sessionOptions.push_back(std::make_pair("allow-overwrite", "true"));
-    sessionOptions.push_back(std::make_pair("auto-file-renaming", "false"));
-    sessionOptions.push_back(std::make_pair("continue", "true"));
-    sessionOptions.push_back(std::make_pair("max-concurrent-downloads", "5"));
-    sessionOptions.push_back(std::make_pair("max-overall-download-limit", "0"));
-    sessionOptions.push_back(std::make_pair("max-download-limit", "0"));
-    if (options && options[0]) {
-      std::vector<std::pair<std::string, std::string>> passed;
-      ParseOptions(options, passed);
-      for (size_t i = 0; i < passed.size(); i++) {
-        // log / check-certificate 不接受传入值（日志路径与证书校验由这里定）
-        if (passed[i].first == "check-certificate" || passed[i].first == "log" ||
-            passed[i].first == "log-level") {
-          continue;
-        }
-        bool replaced = false;
-        for (size_t j = 0; j < sessionOptions.size(); j++) {
-          if (sessionOptions[j].first == passed[i].first) {
-            sessionOptions[j].second = passed[i].second;
-            replaced = true;
-            break;
-          }
-        }
-        if (!replaced) {
-          sessionOptions.push_back(passed[i]);
-        }
-      }
-    }
-    // r251：证书校验关掉。静态编的 OpenSSL 3.0.16 默认 CA 路径是构建机上的
-    // openssldir（/home/hatch/workspace/openssl-build/openssl-ohos/ssl），鸿蒙手机
-    // 上不存在，验签必然失败（"unable to get local issuer certificate"），任何
-    // HTTPS 都死在 TLS 握手。视频下载器下的是公开 CDN 视频流，不走账号/支付等敏感
-    // 数据，关校验是最直接可靠的修法。更安全的做法：随包带一份 cacert.pem，用
-    // "ca-certificate" 选项指过去，再把这里改回 "true"。
-    sessionOptions.push_back(std::make_pair("check-certificate", "false"));
-    // r249：让 aria2 把自己的日志写进沙箱（log-level info）：失败时桥接层从里面抠
-    // 真实原因（HTTP 状态码等），否则 getErrorCode 只给通用错 1，看不出是 403 还是超时。
-    sessionOptions.push_back(std::make_pair("log", logPath));
-    sessionOptions.push_back(std::make_pair("log-level", "info"));
+    // 会话级选项：r463 起由 BuildSessionOptions 组装（默认值 + 传入覆盖 +
+    // check-certificate/log 硬编码），与批量入口共用同一套，不再在此内联。
+    aria2::KeyVals sessionOptions = BuildSessionOptions(options, logPath, 0);
 
     aria2::SessionConfig config;
     config.keepRunning = false;
@@ -344,20 +531,8 @@ int aria2_download(const char *url, const char *outPath, const char *headers,
     }
 
     // 单个下载的选项：落点 + 请求头（Referer/Cookie/Accept 等）+ 可选 Range。
-    aria2::KeyVals uriOptions;
-    uriOptions.push_back(std::make_pair("dir", dir));
-    uriOptions.push_back(std::make_pair("out", base));
-    if (headers && headers[0]) {
-      std::vector<std::string> lines;
-      SplitHeaders(headers, lines);
-      for (size_t i = 0; i < lines.size(); i++) {
-        uriOptions.push_back(std::make_pair("header", lines[i]));
-      }
-    }
-    if (range && range[0]) {
-      std::string rangeHeader = std::string("Range: bytes=") + range;
-      uriOptions.push_back(std::make_pair("header", rangeHeader));
-    }
+    // r463：组装抽进 BuildUriOptions 与批量入口共用。
+    aria2::KeyVals uriOptions = BuildUriOptions(dir, base, headers, range);
 
     std::vector<std::string> uris;
     uris.push_back(url);
@@ -386,6 +561,18 @@ int aria2_download(const char *url, const char *outPath, const char *headers,
         rc = -6;
         break;
       }
+      // r456：取消标志置位——由本线程（会话的唯一调用方）摘除本下载。
+      // RUN_ONCE 活跃时高频返回、空闲时最多约 1 秒一轮，所以从点暂停到
+      // 这里命中 ≲1 秒。removeDownload(force) 先停再摘；摘除后跳过下面
+      // 的句柄/状态收尾（gid 已不存在），直接走会话收尾。
+      if (cancelSlot && cancelSlot->cancelled.load()) {
+        aria2::removeDownload(session, gid, true);
+        if (errbuf && errbuf_size > 0) {
+          snprintf(errbuf, errbuf_size, "ARIA2_CANCELLED: 下载已被暂停取消");
+        }
+        rc = ARIA2_RC_CANCELLED;
+        break;
+      }
       if (progressCb) {
         auto now = std::chrono::steady_clock::now();
         if (std::chrono::duration_cast<std::chrono::milliseconds>(now - lastReport).count() >= 200) {
@@ -403,7 +590,7 @@ int aria2_download(const char *url, const char *outPath, const char *headers,
         break;
       }
     }
-    if (rc == -6) {
+    if (rc == -6 || rc == ARIA2_RC_CANCELLED) {
       break;
     }
 
@@ -421,24 +608,12 @@ int aria2_download(const char *url, const char *outPath, const char *headers,
     } else {
       // r249：光报“状态=4, 错误码=1”看不出是 403、超时还是连接问题（错误码 1 是通用错）。
       // 从 aria2 自身日志里抠真实原因：有 HTTP 状态码就放最前面，其次是异常原文，拿不到就如实写原因未知。
+      // r463：格式化抽进 BuildFailureMessage 与批量入口共用，文案逐字不变。
       int errCode = dh->getErrorCode();
-      char reason[256] = {0};
-      bool haveReason = ExtractAria2FailureReason(logPath, reason, sizeof(reason));
-      int httpStatus = haveReason ? ParseHttpStatus(reason) : 0;
       if (errbuf && errbuf_size > 0) {
-        if (httpStatus > 0) {
-          snprintf(errbuf, errbuf_size,
-                   "Aria2 下载失败(HTTP %d, 状态=%d, 错误码=%d[%s]): %s",
-                   httpStatus, static_cast<int>(status), errCode, Aria2ErrorText(errCode), url);
-        } else if (haveReason) {
-          snprintf(errbuf, errbuf_size,
-                   "Aria2 下载失败(状态=%d, 错误码=%d[%s], 原因: %s): %s",
-                   static_cast<int>(status), errCode, Aria2ErrorText(errCode), reason, url);
-        } else {
-          snprintf(errbuf, errbuf_size,
-                   "Aria2 下载失败(状态=%d, 错误码=%d[%s], 原因未知): %s",
-                   static_cast<int>(status), errCode, Aria2ErrorText(errCode), url);
-        }
+        const std::string msg = BuildFailureMessage(logPath, url,
+                                                    static_cast<int>(status), errCode);
+        snprintf(errbuf, errbuf_size, "%s", msg.c_str());
       }
       rc = -8;
     }
@@ -457,4 +632,237 @@ int aria2_download(const char *url, const char *outPath, const char *headers,
     std::remove(logPath.c_str());
   }
   return rc;
+}
+
+// ---------------------------------------------------------------------------
+// r463：单会话多分片批量下载（设计与纪律见 aria2_bridge.h 的函数说明）。
+// 与 aria2_download 的差异只有三处：① 一个会话里 addUri 多个下载项，
+// max-concurrent-downloads 强制 = 项数，aria2 引擎在会话内并发驱动；
+// ② 结果逐项收集进 results[]，单项失败只记该项；③ 进度按 gid→下标逐项回调。
+// 会话纪律与单文件完全一致：全程持 g_aria2Mutex（同一时刻只有一个会话）、
+// libraryInit 进程内一次、取消只走 g_cancelMutex 叶子锁 + 下载线程自摘。
+int aria2_download_batch(const Aria2BatchItem *items, int count, const char *options,
+                         const char *cancelKey, Aria2BatchProgressCallback progressCb,
+                         void *progressUserData, Aria2BatchResult *results) {
+  if (!items || count <= 0 || !results) {
+    return -1;
+  }
+  for (int i = 0; i < count; i++) {
+    results[i].rc = -8;
+    results[i].bytes = 0;
+    results[i].error[0] = '\0';
+  }
+  // 取消登记与单文件同口径：抢下载锁之前登记，排队期间也可取消；
+  // guard 在 lock_guard 之前声明，退出时先释下载锁、再注销登记。
+  const std::string cancelKeyStr = cancelKey ? cancelKey : "";
+  CancelSlotGuard cancelGuard(cancelKeyStr, RegisterCancelSlot(cancelKeyStr));
+  const std::shared_ptr<CancelSlot> &cancelSlot = cancelGuard.slot;
+  std::lock_guard<std::mutex> lock(g_aria2Mutex);
+
+  {
+    char initErr[64] = {0};
+    if (!EnsureAria2Init(initErr, sizeof(initErr))) {
+      for (int i = 0; i < count; i++) {
+        results[i].rc = -2;
+        snprintf(results[i].error, sizeof(results[i].error), "%s", initErr);
+      }
+      return 0;
+    }
+  }
+  // 排队等锁期间就被取消：整批按取消返回，一项都不开下（同单文件口径）。
+  if (cancelSlot && cancelSlot->cancelled.load()) {
+    for (int i = 0; i < count; i++) {
+      results[i].rc = ARIA2_RC_CANCELLED;
+      snprintf(results[i].error, sizeof(results[i].error),
+               "ARIA2_CANCELLED: 下载已被暂停取消");
+    }
+    return 0;
+  }
+
+  // 诊断日志与单文件同规矩：同目录固定名 aria2.log（本批各项的临时文件都在
+  // 同一任务目录里，取第一项的目录即可）；每批开始前清掉上批的。
+  std::string firstDir;
+  std::string firstBase;
+  SplitPath(items[0].outPath ? items[0].outPath : "", firstDir, firstBase);
+  const std::string logPath = firstDir + "/aria2.log";
+  std::remove(logPath.c_str());
+
+  aria2::KeyVals sessionOptions = BuildSessionOptions(options, logPath, count);
+  aria2::SessionConfig config;
+  config.keepRunning = false;
+  config.useSignalHandler = false;
+  config.downloadEventCallback = nullptr;
+  aria2::Session *session = aria2::sessionNew(sessionOptions, config);
+  if (!session) {
+    for (int i = 0; i < count; i++) {
+      results[i].rc = -4;
+      snprintf(results[i].error, sizeof(results[i].error), "Aria2 创建会话失败");
+    }
+    return 0;
+  }
+
+  // 逐项运行态：gid + 是否已被取消摘除（摘除时记下已下字节，收尾时句柄已不存在）。
+  struct ItemState {
+    aria2::A2Gid gid = 0;
+    bool added = false;
+    bool removedByCancel = false;
+    int64_t bytesAtCancel = 0;
+  };
+  std::vector<ItemState> states(static_cast<size_t>(count));
+
+  for (int i = 0; i < count; i++) {
+    const Aria2BatchItem &item = items[i];
+    if (!item.url || !item.url[0] || !item.outPath || !item.outPath[0]) {
+      results[i].rc = -1;
+      snprintf(results[i].error, sizeof(results[i].error), "Aria2 参数为空");
+      continue;
+    }
+    std::string dir;
+    std::string base;
+    SplitPath(item.outPath, dir, base);
+    aria2::KeyVals uriOptions = BuildUriOptions(dir, base, item.headers, item.range);
+    std::vector<std::string> uris;
+    uris.push_back(item.url);
+    aria2::A2Gid gid = 0;
+    int addRc = aria2::addUri(session, &gid, uris, uriOptions);
+    if (addRc != 0) {
+      // 单项加不进去只记该项，不拖垮整批
+      results[i].rc = -5;
+      snprintf(results[i].error, sizeof(results[i].error),
+               "Aria2 添加下载失败(%d): %s", addRc, item.url);
+      continue;
+    }
+    states[static_cast<size_t>(i)].gid = gid;
+    states[static_cast<size_t>(i)].added = true;
+  }
+
+  // RUN_ONCE 轮询（与单文件同款）：返回 1 = 还有下载在跑，0 = 全部到终态。
+  bool runFailed = false;
+  int runFailRc = 0;
+  std::vector<std::chrono::steady_clock::time_point> lastReports(
+      static_cast<size_t>(count),
+      std::chrono::steady_clock::now() - std::chrono::milliseconds(1000));
+  while (true) {
+    int runRc = aria2::run(session, aria2::RUN_ONCE);
+    if (runRc < 0) {
+      runFailed = true;
+      runFailRc = runRc;
+      break;
+    }
+    // 取消：由本线程（会话唯一调用方）摘除未到终态的项。先逐项读状态
+    // （句柄读完立即删，不跨 removeDownload 持有），已完成/已失败的保留
+    // 真实结果留给收尾判定；其余先记已下字节再 force 摘除。
+    if (cancelSlot && cancelSlot->cancelled.load()) {
+      for (int i = 0; i < count; i++) {
+        ItemState &st = states[static_cast<size_t>(i)];
+        if (!st.added || st.removedByCancel) {
+          continue;
+        }
+        bool terminal = false;
+        aria2::DownloadHandle *ph = aria2::getDownloadHandle(session, st.gid);
+        if (ph) {
+          aria2::DownloadStatus s = ph->getStatus();
+          st.bytesAtCancel = ph->getCompletedLength();
+          terminal = (s == aria2::DOWNLOAD_COMPLETE || s == aria2::DOWNLOAD_ERROR ||
+                      s == aria2::DOWNLOAD_REMOVED);
+          aria2::deleteDownloadHandle(ph);
+        }
+        if (!terminal) {
+          aria2::removeDownload(session, st.gid, true);
+          st.removedByCancel = true;
+        }
+      }
+      break;
+    }
+    if (progressCb) {
+      auto now = std::chrono::steady_clock::now();
+      for (int i = 0; i < count; i++) {
+        ItemState &st = states[static_cast<size_t>(i)];
+        if (!st.added || st.removedByCancel) {
+          continue;
+        }
+        if (std::chrono::duration_cast<std::chrono::milliseconds>(
+                now - lastReports[static_cast<size_t>(i)]).count() < 200) {
+          continue;
+        }
+        lastReports[static_cast<size_t>(i)] = now;
+        aria2::DownloadHandle *ph = aria2::getDownloadHandle(session, st.gid);
+        if (ph) {
+          int64_t completed = ph->getCompletedLength();
+          int64_t total = ph->getTotalLength();
+          aria2::deleteDownloadHandle(ph);
+          progressCb(i, completed, total, progressUserData);
+        }
+      }
+    }
+    if (runRc == 0) {
+      break;
+    }
+  }
+
+  // 收尾逐项定结果：此后不再调 run()，句柄有效。被取消摘除的项句柄已不存在，
+  // 用摘除前记下的字节 + 取消码；其余按句柄终态：完成 = 成功，失败按单文件
+  // 同格式从会话日志抠原因（批量共用一个日志，原因行是会话级最近一条，
+  // HTTP 状态码仍准；逐项精确原因 aria2 本就不按 gid 分日志）。
+  bool allOk = true;
+  for (int i = 0; i < count; i++) {
+    ItemState &st = states[static_cast<size_t>(i)];
+    if (!st.added) {
+      if (results[i].rc == -8 && results[i].error[0] == '\0') {
+        // 没进会话又没记原因（理论上到不了）：兜底一条，别留空结果
+        results[i].rc = -5;
+        snprintf(results[i].error, sizeof(results[i].error), "Aria2 添加下载失败: %s",
+                 items[i].url ? items[i].url : "");
+      }
+      if (results[i].rc != 0) {
+        allOk = false;
+      }
+      continue;
+    }
+    if (st.removedByCancel) {
+      results[i].rc = ARIA2_RC_CANCELLED;
+      results[i].bytes = st.bytesAtCancel;
+      snprintf(results[i].error, sizeof(results[i].error),
+               "ARIA2_CANCELLED: 下载已被暂停取消");
+      allOk = false;
+      continue;
+    }
+    aria2::DownloadHandle *dh = aria2::getDownloadHandle(session, st.gid);
+    if (!dh) {
+      results[i].rc = -7;
+      snprintf(results[i].error, sizeof(results[i].error),
+               "Aria2 取不到下载句柄: %s", items[i].url);
+      allOk = false;
+      continue;
+    }
+    aria2::DownloadStatus status = dh->getStatus();
+    int errCode = dh->getErrorCode();
+    int64_t completed = dh->getCompletedLength();
+    aria2::deleteDownloadHandle(dh);
+    if (status == aria2::DOWNLOAD_COMPLETE) {
+      results[i].rc = 0;
+      results[i].bytes = completed;
+    } else if (runFailed) {
+      results[i].rc = -6;
+      results[i].bytes = completed;
+      snprintf(results[i].error, sizeof(results[i].error),
+               "Aria2 运行失败(%d): %s", runFailRc, items[i].url);
+      allOk = false;
+    } else {
+      results[i].rc = -8;
+      results[i].bytes = completed;
+      const std::string msg = BuildFailureMessage(logPath, items[i].url,
+                                                  static_cast<int>(status), errCode);
+      snprintf(results[i].error, sizeof(results[i].error), "%s", msg.c_str());
+      allOk = false;
+    }
+  }
+
+  aria2::sessionFinal(session);
+  // 诊断日志同单文件口径：全批成功删掉；有失败/取消留着，ArkTS 侧读尾部
+  // 记进运行日志后再删。
+  if (allOk) {
+    std::remove(logPath.c_str());
+  }
+  return 0;
 }

@@ -30,13 +30,17 @@ import { MediaConverter } from './MediaConverter';
 import promptAction from '@ohos.promptAction';
 import { HttpClient, ERR_RANGE_UNSUPPORTED, ERR_SHORT_READ, ERR_REMOTE_CHANGED, ERR_WEBVIEW_UNAVAILABLE } from '../utils/HttpClient';
 import { WebViewFetcher } from './WebViewFetcher';
-import { guessFileName, sanitizeFileName, isM3u8ContentType, maskUrlPassword } from '../utils/UrlUtils';
+import { guessFileName, sanitizeFileName, isM3u8ContentType, maskUrlPassword, resolveUrl, isHashLikeName, isGenericMediaName, fallbackMediaName } from '../utils/UrlUtils';
 import { logInfo, logWarn } from '../utils/Logger';
 import { PublicDownloadDir } from './PublicDownloadDir';
 import common from '@ohos.app.ability.common';
 import util from '@ohos.util';
 
 const MAX_RETRY = 3;
+/** r432：直链任务探测到网页、且页面里一个媒体都没找到时的失败原因。
+ * 原文写进任务的 errorMessage（用户在列表里直接能看到）；startTask / retryTask
+ * 靠它（加内存集合）识别这类终局失败——不下载、不自动重试，重试也还是同一个网页。 */
+const ERR_PAGE_NO_MEDIA: string = '这是网页，未找到可下载的媒体';
 const SEGMENT_SIZE = 4 * 1024 * 1024;
 const MIN_SEGMENT_SIZE = 256 * 1024;
 const MAX_SEGMENTS = 16;
@@ -71,6 +75,8 @@ export class DownloadEngine {
   /** r392：暂停收尾（worker 未退出）期间用户点了继续——先记意图，worker 在
    * startTask 的 finally 真正退出后重新拉起；暂停/取消/删除都会清掉它 */
   private resumeRequested: Set<string> = new Set<string>();
+  /** r432：“网页无媒体”终局失败的任务 id（内存集合；落库的 errorMessage 是跨重启的同一标记） */
+  private pageNoMediaTasks: Set<string> = new Set<string>();
   private progressListeners: Array<(e: ProgressEvent) => void> = [];
   private statusListeners: Array<(task: DownloadTaskInfo) => void> = [];
   private removeListeners: Array<(taskId: string) => void> = [];
@@ -460,11 +466,33 @@ export class DownloadEngine {
       try {
         const probe = await HttpClient.probe(url,
           HttpClient.buildDownloadHeaders(task.referer, task.cookies, task.additionalHeaders, task.url));
-        task.totalSize = probe.totalSize;
-        task.etag = probe.etag;
-        task.lastModified = probe.lastModified;
-        if (probe.acceptRanges && probe.totalSize > DownloadEngine.segmentSize()) {
-          task.segments = DownloadEngine.splitSegments(probe.totalSize);
+        if ((probe.contentType ?? '').toLowerCase().includes('text/html')) {
+          // r432：探测确认是网页（按响应 Content-Type 判，不看地址后缀）——网页不是文件，
+          // 不能把 HTML 当文件下：先嗅探页面里的媒体换成下载目标；一个都没有就直接判
+          // 失败（原因见 ERR_PAGE_NO_MEDIA），不进下载、也不进自动重试。
+          const swapped: boolean = await this.resolveWebPageTask(task, url);
+          if (!swapped) {
+            task.status = TaskStatus.FAILED;
+            task.errorMessage = ERR_PAGE_NO_MEDIA;
+            this.pageNoMediaTasks.add(task.id);
+          } else if (!task.isM3u8) {
+            // 换成了普通媒体地址：按新地址再探测一次大小/Range/版本标识（口径与普通任务一致）
+            const mediaProbe = await HttpClient.probe(task.url,
+              HttpClient.buildDownloadHeaders(task.referer, task.cookies, task.additionalHeaders, task.url));
+            task.totalSize = mediaProbe.totalSize;
+            task.etag = mediaProbe.etag;
+            task.lastModified = mediaProbe.lastModified;
+            if (mediaProbe.acceptRanges && mediaProbe.totalSize > DownloadEngine.segmentSize()) {
+              task.segments = DownloadEngine.splitSegments(mediaProbe.totalSize);
+            }
+          }
+        } else {
+          task.totalSize = probe.totalSize;
+          task.etag = probe.etag;
+          task.lastModified = probe.lastModified;
+          if (probe.acceptRanges && probe.totalSize > DownloadEngine.segmentSize()) {
+            task.segments = DownloadEngine.splitSegments(probe.totalSize);
+          }
         }
       } catch (e) {
         logWarn(`探测失败，按单次拉取处理: ${(e as Error).message}`);
@@ -479,6 +507,173 @@ export class DownloadEngine {
     // 建完立即通知列表页，任务马上可见
     this.emitStatus(task);
     return task;
+  }
+
+  /**
+   * r432：直链任务探测到网页时，把任务改成下载页面里的媒体（通用规则，不针对任何站点）：
+   * 拉页面正文（带任务的身份头；被拦/正文过短时和 Grabber 一样改走浏览器上下文再拉一次），
+   * 在正文里找 .mp4 / .m3u8 地址（含 JS 字符串里嵌的、斜杠转义的），选第一个 .mp4、
+   * 没有就第一个 .m3u8。任务地址换成媒体地址、来源页作 Referer、文件名按 GrabbedLink
+   * 同款规则定（hash 名/通用名用“标题_清晰度_短码”兜底名）。找到返回 true 并已改好任务；
+   * 一个媒体都没有（或页面根本拉不到）返回 false，调用方把任务直接判失败。
+   */
+  private async resolveWebPageTask(task: DownloadTaskInfo, pageUrl: string): Promise<boolean> {
+    logInfo(`检测到网页，嗅探页面媒体: ${maskUrlPassword(pageUrl).substring(0, 120)}`);
+    let html: string = '';
+    try {
+      html = await HttpClient.fetchText(pageUrl,
+        HttpClient.buildDownloadHeaders(task.referer, task.cookies, task.additionalHeaders, pageUrl));
+    } catch (e) {
+      logWarn(`嗅探拉取网页失败: ${(e as Error).message}`);
+      html = '';
+    }
+    // 与 Grabber 同款判断：原生拉到的像被拦（挑战页/正文过短）就换浏览器上下文再拉一次
+    const looksBlocked: boolean = html.length < 400 ||
+      /just a moment|cf-mitigated|正在进行安全验证|enable javascript and cookies/i.test(html);
+    if (looksBlocked && WebViewFetcher.hasWebController()) {
+      try {
+        const viaBrowser: string = await WebViewFetcher.fetchText(pageUrl, { 'Referer': pageUrl });
+        if (viaBrowser.length > html.length) {
+          html = viaBrowser;
+          logInfo(`嗅探改走浏览器上下文: ${maskUrlPassword(pageUrl).substring(0, 120)}（${html.length} 字符）`);
+        }
+      } catch (e) {
+        logWarn(`嗅探拉取网页（浏览器）也失败: ${(e as Error).message}`);
+      }
+    }
+    if (html.length === 0) {
+      return false;
+    }
+    const candidates: string[] = DownloadEngine.extractPageMediaUrls(html, pageUrl);
+    if (candidates.length === 0) {
+      logWarn(`网页里未找到可下载的媒体（.mp4/.m3u8）: ${maskUrlPassword(pageUrl).substring(0, 120)}`);
+      return false;
+    }
+    let chosen: string = '';
+    let chosenIsHls: boolean = false;
+    for (const cand of candidates) {
+      if (!DownloadEngine.isHlsMediaUrl(cand)) {
+        chosen = cand;
+        chosenIsHls = false;
+        break;
+      }
+    }
+    if (chosen.length === 0) {
+      chosen = candidates[0];
+      chosenIsHls = true;
+    }
+    logInfo(`网页嗅探到媒体，替换下载目标: ${maskUrlPassword(pageUrl).substring(0, 100)} -> ${maskUrlPassword(chosen).substring(0, 100)}`);
+    task.url = chosen;
+    task.referer = pageUrl;
+    task.isM3u8 = chosenIsHls;
+    // 文件名与 GrabbedLink 同规则：先按地址猜，HLS 换 .ts；hash 名/通用名用标题兜底名
+    let mediaName: string = guessFileName(chosen);
+    if (chosenIsHls) {
+      mediaName = mediaName.replace(/\.m3u8$/i, '.ts');
+      // 无后缀的流地址：和 addTask 的 HLS 改名口径一致，补 .ts（不补播放器认不出类型）
+      const lowerMediaName: string = mediaName.toLowerCase();
+      if (!lowerMediaName.endsWith('.ts') && !lowerMediaName.endsWith('.mp4')) {
+        mediaName = `${mediaName}.ts`;
+      }
+    }
+    if (isHashLikeName(mediaName) || isGenericMediaName(mediaName)) {
+      mediaName = fallbackMediaName(chosen, chosenIsHls, DownloadEngine.pageTitleOf(html));
+    }
+    task.fileName = sanitizeFileName(mediaName);
+    task.filePath = this.uniquePathFor(task.fileName, task.id, task.url);
+    const slash: number = task.filePath.lastIndexOf('/');
+    if (slash >= 0) {
+      task.fileName = task.filePath.substring(slash + 1);
+    }
+    return true;
+  }
+
+  /**
+   * r432：从网页正文里提 .mp4 / .m3u8 地址：先全文扫绝对地址（属性值和 JS 字符串里的
+   * 都在内，\/ 转义先还原），再扫 href/src/data-url/data-src 属性里的相对地址并补全；
+   * 去重、保持出现顺序。
+   */
+  private static extractPageMediaUrls(html: string, pageUrl: string): string[] {
+    const out: string[] = [];
+    const seen: Set<string> = new Set<string>();
+    const push = (u: string): void => {
+      if (u.length > 0 && !seen.has(u)) {
+        seen.add(u);
+        out.push(u);
+      }
+    };
+    const unescaped: string = html.replace(/\\\//g, '/').replace(/&amp;/g, '&');
+    const absPattern: RegExp = /https?:\/\/[^\s"'<>\\]+/g;
+    let m: RegExpExecArray | null;
+    while ((m = absPattern.exec(unescaped)) !== null) {
+      const u: string = m[0].replace(/[),;]+$/, '');
+      if (DownloadEngine.isMediaFileUrl(u)) {
+        push(u);
+      }
+    }
+    const attrPattern: RegExp = /(?:href|src|data-url|data-src)\s*=\s*["']([^"']+)["']/gi;
+    while ((m = attrPattern.exec(html)) !== null) {
+      const raw: string = m[1];
+      if (!raw || raw.startsWith('javascript:') || raw.startsWith('mailto:') || raw.startsWith('#')) {
+        continue;
+      }
+      const abs: string = resolveUrl(pageUrl, raw.replace(/&amp;/g, '&'));
+      if ((abs.startsWith('http://') || abs.startsWith('https://')) &&
+        DownloadEngine.isMediaFileUrl(abs)) {
+        push(abs);
+      }
+    }
+    return out;
+  }
+
+  /** 地址路径以 .mp4 / .m3u8 结尾（不看查询串和锚点） */
+  private static isMediaFileUrl(url: string): boolean {
+    const path: string = url.split('?')[0].split('#')[0].toLowerCase();
+    return path.endsWith('.mp4') || path.endsWith('.m3u8');
+  }
+
+  /** 地址路径以 .m3u8 结尾（HLS 清单） */
+  private static isHlsMediaUrl(url: string): boolean {
+    return url.split('?')[0].split('#')[0].toLowerCase().endsWith('.m3u8');
+  }
+
+  /** 取网页 <title>（给兜底文件名用，顺手解掉常见 HTML 实体） */
+  private static pageTitleOf(html: string): string {
+    const m: RegExpExecArray | null = /<title[^>]*>([^<]*)<\/title>/i.exec(html);
+    if (!m) {
+      return '';
+    }
+    return m[1].replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+      .replace(/&quot;/g, '"').replace(/&#39;/g, "'").trim();
+  }
+
+  /**
+   * r432：下载完成但大小与声明不符时的“动态内容”判定（Aria2 / 分段 / 单次三条路线共用）：
+   * - 实际比声明大：服务器给的比声明多（动态/不稳定响应），文件已完整落盘 → 接受；
+   * - 实际比声明小：复探一次，复探声明的大小和原来不一样 → 内容本身大小不稳定 → 接受；
+   *   复探大小和原来一致（或复探拿不到大小）→ 是真截断 → 返回 false，保持原失败行为。
+   * 接受时调用方把 task.totalSize 改成实际大小再按完成收尾。稳定内容大小相等，
+   * 根本进不了这个判定，原行为一字不变。
+   */
+  private async acceptUnstableSize(task: DownloadTaskInfo, actual: number, route: string): Promise<boolean> {
+    const expected: number = task.totalSize;
+    if (actual > expected) {
+      logWarn(`${route}大小大于声明（应为 ${expected}，实际 ${actual}），内容大小不稳定，按已完成接受: ${task.fileName}`);
+      return true;
+    }
+    let fresh: number = -1;
+    try {
+      const probe = await HttpClient.probe(task.url,
+        HttpClient.buildDownloadHeaders(task.referer, task.cookies, task.additionalHeaders, task.url));
+      fresh = probe.totalSize;
+    } catch (e) {
+      fresh = -1;
+    }
+    if (fresh > 0 && fresh !== expected) {
+      logWarn(`${route}大小不符（应为 ${expected}，实际 ${actual}），复探声明大小已变为 ${fresh}，内容大小不稳定，按已完成接受: ${task.fileName}`);
+      return true;
+    }
+    return false;
   }
 
   // ---------------- 排队（任务级并发上限） ----------------
@@ -528,6 +723,18 @@ export class DownloadEngine {
   async startTask(taskId: string): Promise<void> {
     const task: DownloadTaskInfo | undefined = this.tasks.get(taskId);
     if (!task) {
+      return;
+    }
+    // r432：“网页无媒体”是终局失败——不启动下载（调用方建完任务照例调 startTask，
+    // 不能把这个失败又冲掉）；自动重试走 retryTask，那边也拦，这里是双保险。
+    if (this.pageNoMediaTasks.has(taskId) ||
+      (task.status === TaskStatus.FAILED && task.errorMessage === ERR_PAGE_NO_MEDIA)) {
+      if (task.status !== TaskStatus.FAILED || task.errorMessage !== ERR_PAGE_NO_MEDIA) {
+        task.status = TaskStatus.FAILED;
+        task.errorMessage = ERR_PAGE_NO_MEDIA;
+        await this.persistTask(task);
+        this.emitStatus(task);
+      }
       return;
     }
     if (this.running.has(taskId)) {
@@ -780,13 +987,19 @@ export class DownloadEngine {
       return false;
     }
     if (task.totalSize > 0 && size !== task.totalSize) {
-      logWarn(`Aria2 下载文件大小不符（应为 ${task.totalSize}，实际 ${size}），落回原有流程`);
-      try {
-        fs.unlinkSync(task.filePath);
-      } catch (e) {
-        // 忽略
+      // r432：大小不符先判是不是动态内容（同一地址每次返回大小都变）——是就接受
+      // 已下完的文件；不是（复探大小没变、真截断）才按原行为删文件、落回原有流程。
+      const acceptDynamic: boolean = await this.acceptUnstableSize(task, size, 'Aria2 下载');
+      if (!acceptDynamic) {
+        logWarn(`Aria2 下载文件大小不符（应为 ${task.totalSize}，实际 ${size}），落回原有流程`);
+        try {
+          fs.unlinkSync(task.filePath);
+        } catch (e) {
+          // 忽略
+        }
+        return false;
       }
-      return false;
+      task.totalSize = size;
     }
     // 成功：文件已完整，清掉分段记录（Aria2 内部已多线程分段下完），进度收尾。
     task.downloadedSize = size;
@@ -1002,6 +1215,11 @@ export class DownloadEngine {
   async retryTask(taskId: string, resetCount: boolean = true): Promise<void> {
     const task: DownloadTaskInfo | undefined = this.tasks.get(taskId);
     if (!task) {
+      return;
+    }
+    // r432：“网页无媒体”的任务重试也还是同一个网页，直接拦下（要在清 errorMessage 之前判）
+    if (this.pageNoMediaTasks.has(taskId) || task.errorMessage === ERR_PAGE_NO_MEDIA) {
+      logWarn(`网页无媒体的任务不重试: ${task.fileName}`);
       return;
     }
     if (resetCount) {
@@ -1619,7 +1837,14 @@ export class DownloadEngine {
           size = -1;
         }
         if (size !== task.totalSize) {
-          throw new Error(`文件大小不符（应为 ${task.totalSize} 字节，实际 ${size} 字节），已停止并标记失败`);
+          // r432：动态内容（大小不稳定）接受已下完的文件并把总大小改成实际值；
+          // 真截断（复探大小没变）保持原失败行为。stat 失败（size=-1）不进判定，照旧失败。
+          const acceptDynamic: boolean = size >= 0 &&
+            await this.acceptUnstableSize(task, size, '分段下载');
+          if (!acceptDynamic) {
+            throw new Error(`文件大小不符（应为 ${task.totalSize} 字节，实际 ${size} 字节），已停止并标记失败`);
+          }
+          task.totalSize = size;
         }
       }
     } finally {
@@ -1813,7 +2038,13 @@ export class DownloadEngine {
       task.totalSize = buffer.byteLength;
     }
     if (task.totalSize > 0 && buffer.byteLength !== task.totalSize) {
-      throw new Error(`文件大小不符（应为 ${task.totalSize} 字节，实际 ${buffer.byteLength} 字节）`);
+      // r432：动态内容（大小不稳定）接受已拉到的内容并把总大小改成实际值；
+      // 真截断（复探大小没变）保持原失败行为。
+      const acceptDynamic: boolean = await this.acceptUnstableSize(task, buffer.byteLength, '单次下载');
+      if (!acceptDynamic) {
+        throw new Error(`文件大小不符（应为 ${task.totalSize} 字节，实际 ${buffer.byteLength} 字节）`);
+      }
+      task.totalSize = buffer.byteLength;
     }
     await this.persistTask(task);
     this.emitProgress(task, true);

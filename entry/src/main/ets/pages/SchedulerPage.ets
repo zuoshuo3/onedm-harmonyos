@@ -9,6 +9,7 @@ import promptAction from '@ohos.promptAction';
 import { Scheduler, ScheduledTask } from '../services/Scheduler';
 import { Theme } from '../services/Theme';
 import { Immersive } from '../services/Immersive';
+import { PageScrollers } from '../services/PageScrollers';
 
 @Component
 export struct SchedulerPage {
@@ -17,6 +18,7 @@ export struct SchedulerPage {
   @State timeText: string = '';
   @State repeatDaily: boolean = false;
   @State tasks: ScheduledTask[] = [];
+  @StorageProp('topInsetVp') topInsetVp: number = 48;
 
   aboutToAppear(): void {
     this.refresh();
@@ -29,43 +31,67 @@ export struct SchedulerPage {
 
 
 
+  /** r424：新增表单卡本体（原 build 内联卡抽出，代码逐项不变）。
+   * inList=true 作 List 首部条目时去掉自有横向 margin（List padding
+   * 承担），余逐项不变 */
+  @Builder
+  private schedulerFormCard(inList: boolean) {
+    Column() {
+      TextInput({ placeholder: '下载链接（http/https 开头）', text: this.url })
+        .onChange((value: string) => {
+          this.url = value;
+        })
+      TextInput({ placeholder: '文件名（空 = 自动）', text: this.fileName })
+        .onChange((value: string) => {
+          this.fileName = value;
+        })
+      Row({ space: 8 }) {
+        TextInput({ placeholder: '时间，如 22:30', text: this.timeText })
+          .layoutWeight(1)
+          .height(40)
+          .onChange((value: string) => {
+            this.timeText = value;
+          })
+        Button(this.repeatDaily ? '每天重复' : '仅一次').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40).onClick(() => {
+          this.repeatDaily = !this.repeatDaily;
+        }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
+    Button('添加定时任务').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40).onClick(() => {
+          this.addTask();
+        }).systemMaterial(Theme.material())
+      }
+      Text('到点自动开始下载。应用在前台时每分钟检查一次；被杀掉后不会自动执行，打开应用后补执行。')
+        .fontSize(12)
+        .fontColor(Theme.muted())
+    }.padding(12).backgroundColor(Theme.surface()).borderRadius(8)
+    .margin({ left: inList ? 0 : 16, right: inList ? 0 : 16, bottom: 8 }).alignItems(HorizontalAlign.Start)
+  }
+
   build(): void {
     Stack() {
       Column() {
+        // r424：栏高占位改住进 List 首部（见 List 内注）；空态没有
+        // List，占位仍在根列渲染（不滚动、无穿栏需求）
+        if (this.tasks.length === 0) {
+          Column().width('100%').height(this.topInsetVp + 56)
+        }
 
-        Column() {
-          TextInput({ placeholder: '下载链接（http/https 开头）', text: this.url })
-            .onChange((value: string) => {
-              this.url = value;
-            })
-          TextInput({ placeholder: '文件名（空 = 自动）', text: this.fileName })
-            .onChange((value: string) => {
-              this.fileName = value;
-            })
-          Row({ space: 8 }) {
-            TextInput({ placeholder: '时间，如 22:30', text: this.timeText })
-              .layoutWeight(1)
-              .height(40)
-              .onChange((value: string) => {
-                this.timeText = value;
-              })
-            Button(this.repeatDaily ? '每天重复' : '仅一次').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40).onClick(() => {
-              this.repeatDaily = !this.repeatDaily;
-            }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
-        Button('添加定时任务').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40).onClick(() => {
-              this.addTask();
-            }).systemMaterial(Theme.material())
-          }
-          Text('到点自动开始下载。应用在前台时每分钟检查一次；被杀掉后不会自动执行，打开应用后补执行。')
-            .fontSize(12)
-            .fontColor(Theme.muted())
-        }.padding(12).backgroundColor(Theme.surface()).borderRadius(8)
-        .margin({ left: 16, right: 16, bottom: 8 }).alignItems(HorizontalAlign.Start)
+        if (this.tasks.length === 0) {
+          this.schedulerFormCard(false)
+        }
 
         if (this.tasks.length === 0) {
           Text('暂无定时任务').padding(16).fontColor(Theme.text()).layoutWeight(1)
         } else {
-          List({ space: 8 }) {
+          List({ space: 8, scroller: PageScrollers.scheduler }) {
+            // r424：栏高占位 + 表单卡作 List 首部条目（HomeTab r422
+            // 同式）——滚动时表单卡随列表滑走、任务卡钻到宿主标题栏下
+            // 成为渐变模糊的作用面（r423 根列形态实测无此效）
+            ListItem() {
+              Column().width('100%').height(this.topInsetVp + 56)
+            }
+            ListItem() {
+              this.schedulerFormCard(true)
+            }
             ForEach(this.tasks, (task: ScheduledTask) => {
               ListItem() {
                 Column() {

@@ -16,6 +16,7 @@ import { Theme } from '../services/Theme';
 import { logWarn } from '../utils/Logger';
 import { Immersive } from '../services/Immersive';
 import { NavStore } from '../services/NavStore';
+import { PageScrollers } from '../services/PageScrollers';
 
 interface ThemeInfo {
   name: string;
@@ -36,6 +37,7 @@ export struct ThemePreview {
   @State theme: ThemeInfo | null = null;
   @State loading: boolean = false;
   @State errorMsg: string = '';
+  @StorageProp('topInsetVp') topInsetVp: number = 48;
 
   aboutToAppear(): void {
     const url: string = this.navThemeUrl;
@@ -135,6 +137,6 @@ export struct ThemePreview {
         Text('粘贴一个主题 JSON 地址，点“预览”查看。原版的在线主题商店是 1DM 自己的服务器，本移植不自带商店。')
           .fontSize(14).fontColor(Theme.muted()).padding(16)
       }
-    }.padding({ bottom: Immersive.navBarHeightVp }).width('100%').height('100%').backgroundColor(Theme.background())
+    }.padding({ top: this.topInsetVp + 56, bottom: Immersive.navBarHeightVp }).width('100%').height('100%').backgroundColor(Theme.background())
   }
 }

@@ -9,6 +9,7 @@
  * 镜像，标题栏的两个计数信号（进多选 / 全选切换）经 @Watch 在此消费。
  */
 import { Theme } from '../services/Theme';
+import { FILES_BAR_BOTTOM_HEIGHT } from '../services/TabScrollers';
 import { FileListView } from '../components/FileListView';
 
 @Component
@@ -16,9 +17,11 @@ export struct FilesTab {
   /** r404：底部避让高度（与 MainTabs 同键同默认值）——多选操作条下移到页签栏
    * 原位时，传给 FileListView 的 bottomOffset 与页签栏 barBottomMargin 同式 */
   @StorageProp('bottomInsetVp') bottomInsetVp: number = 20;
-  /** r422：顶部安全区高度——算宿主标题栏总高（本值 + HDS 标题行 56；文件
-   * 页签 bottomBuilder 高 0）传给 FileListView 作 barTopInset（见 MainTabs
-   * r422 注：标题栏关组件安全区后，文件页体靠这段占位避开标题栏） */
+  /** r422：顶部安全区高度——算宿主标题栏总高传给 FileListView 作
+   * barTopInset（见 MainTabs r422 注：标题栏关组件安全区后，文件页体靠
+   * 这段占位避开标题栏）。r427：栏总高 = 本值 + HDS 标题行 56 + 文件
+   * bottomBuilder 高 FILES_BAR_BOTTOM_HEIGHT（搜索 + 筛选两行已搬进
+   * 标题栏 bottomBuilder，见 build 处传参注） */
   @StorageProp('topInsetVp') topInsetVp: number = 48;
   /** r291：变化时同步 AppStorage 'filesMultiSelect'，供 MainTabs.onBackPress 判断返回手势是否先退出多选 */
   @Watch('onMultiSelectChanged') @State multiSelect: boolean = false;
@@ -110,8 +113,10 @@ export struct FilesTab {
         // r404：104 → 页签栏同式 max(bottomInsetVp, 28) + 8——多选时页签栏隐藏
         // （MainTabs 控制器 hide/show 动画），操作条下移到页签栏原位置
         bottomOffset: Math.max(this.bottomInsetVp, 28) + 8,
-        // r422：宿主标题栏总高（状态栏避让 + 标题行 56，本页签无分段行）
-        barTopInset: this.topInsetVp + 56,
+        // r422：宿主标题栏总高（状态栏避让 + 标题行 56）
+        // r427：再加文件 bottomBuilder 高（搜索 + 筛选两行在栏内，
+        // FILES_BAR_BOTTOM_HEIGHT 与 MainTabs 声明高同源一数）
+        barTopInset: this.topInsetVp + 56 + FILES_BAR_BOTTOM_HEIGHT,
         tapMode: 'detailsPage'
       })
     }.width('100%').height('100%').backgroundColor(Theme.background())

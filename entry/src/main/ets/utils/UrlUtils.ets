@@ -508,6 +508,123 @@ export function fallbackMediaName(url: string, isHls: boolean, title?: string): 
   return `${site}${quality}_${stamp}${ext}`;
 }
 
+/**
+ * r464：HLS 清单文件名是不是“技术名”（hls、hls-1080p-8a92c 这类 CDN 拼出来的名字）：
+ * 切出来的每一段都只是 hls/清单词、格式、清晰度、码率、变体号、纯数字或短 hex 标签
+ * （8a92c、79cce、102eb——带数字的 4~8 位十六进制），整名就没有任何标题信息。
+ * 只给 HLS 命名用：这类名字和哈希名/通用名一样没法读，有页面标题时按标题命名。
+ * 非 HLS 的判定不走这里（isGenericMediaName / isHashLikeName 的口径一律不动）。
+ */
+export function isHlsTechName(name: string): boolean {
+  const dot: number = name.lastIndexOf('.');
+  const base: string = dot > 0 ? name.substring(0, dot) : name;
+  if (base.length === 0) {
+    return false;
+  }
+  const segs: string[] = base.split(/[_\-\s.]+/).filter((sg: string) => sg.length > 0);
+  if (segs.length === 0) {
+    return false;
+  }
+  for (const sg of segs) {
+    const lower: string = sg.toLowerCase();
+    if (['hls', 'master', 'index', 'playlist', 'chunk', 'chunks', 'seg', 'segment', 'segments',
+      'media', 'video', 'vid', 'movie', 'film', 'clip', 'play', 'stream', 'watch', 'player',
+      'live', 'main', 'file', 'mp4', 'm3u8', 'ts', 'webm', 'mkv', 'mov', 'avi', 'flv',
+      'fb'].includes(lower)) {
+      continue;
+    }
+    // 清晰度：720 / 720p / 1080p / 4k
+    if (/^\d{3,4}p?$/.test(lower) || lower === '4k') {
+      continue;
+    }
+    // 码率：360k / 1500k
+    if (/^\d+k$/.test(lower)) {
+      continue;
+    }
+    // 纯数字
+    if (/^\d+$/.test(sg)) {
+      continue;
+    }
+    // 变体号：v1 / a1
+    if (/^[va]\d+$/.test(lower)) {
+      continue;
+    }
+    // 短 hex 标签：8a92c / 79cce / 102eb（全是十六进制字符且带数字，真实单词如 cafe/dead 无数字不误伤）
+    if (/^[0-9a-f]{4,8}$/i.test(sg) && /\d/.test(sg)) {
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+/** 地址里的画质标（如 1080P），取不到返回空串 */
+export function urlQualityLabel(url: string): string {
+  const m: RegExpExecArray | null = /(\d{3,4})[pP]/.exec(url ?? '');
+  return m ? `${m[1]}P` : '';
+}
+
+/**
+ * r464：主清单正文里“实际会下到的档”的画质标：与 HlsDownloader.pickBestVariant 同规则
+ * （按 BANDWIDTH 选最高变体），画质取该变体的 RESOLUTION 高（如 1920x1080 → 1080P），
+ * 没有 RESOLUTION 就取变体地址里的 1080p 这类标记；都取不到返回空串。
+ */
+export function masterVariantQuality(playlistText: string): string {
+  if (!playlistText || !playlistText.includes('#EXT-X-STREAM-INF')) {
+    return '';
+  }
+  const lines: string[] = playlistText.split('\n').map((l: string) => l.trim());
+  let bestBandwidth = -1;
+  let bestQuality = '';
+  for (let i = 0; i < lines.length; i++) {
+    if (!lines[i].startsWith('#EXT-X-STREAM-INF')) {
+      continue;
+    }
+    const bwMatch: RegExpExecArray | null = /BANDWIDTH=(\d+)/.exec(lines[i]);
+    const bandwidth: number = bwMatch ? parseInt(bwMatch[1], 10) : 0;
+    let quality = '';
+    const resMatch: RegExpExecArray | null = /RESOLUTION=(\d+)x(\d+)/.exec(lines[i]);
+    if (resMatch) {
+      quality = `${resMatch[2]}P`;
+    } else {
+      for (let j = i + 1; j < lines.length; j++) {
+        const uriLine: string = lines[j];
+        if (uriLine.length > 0 && !uriLine.startsWith('#')) {
+          quality = urlQualityLabel(uriLine);
+          break;
+        }
+      }
+    }
+    if (bandwidth > bestBandwidth) {
+      bestBandwidth = bandwidth;
+      bestQuality = quality;
+    }
+  }
+  return bestQuality;
+}
+
+/**
+ * r464：HLS 按页面标题命名的文件名（标题来源与 MP4 候选的标题兜底同一套 titleAsPrefix）。
+ * 主视频（★）就用标题本身、不加后缀（主视频只有一个，不会重名）；
+ * 其余档在标题后加画质后缀（如 -1080P）防同页多档互撞：画质先取地址里的标记，
+ * 主清单地址里没有，就按主清单正文里实际会下到的档取。
+ * 标题不可用（空/占位/通用词）返回空串，调用方回退原有命名行为。
+ */
+export function hlsTitleFileName(url: string, title: string, playlistText: string, isPrimary: boolean): string {
+  const prefix: string = titleAsPrefix(title ?? '');
+  if (prefix.length === 0) {
+    return '';
+  }
+  if (isPrimary) {
+    return `${prefix}.ts`;
+  }
+  let quality: string = urlQualityLabel(url);
+  if (quality.length === 0) {
+    quality = masterVariantQuality(playlistText ?? '');
+  }
+  return quality.length > 0 ? `${prefix}-${quality}.ts` : `${prefix}.ts`;
+}
+
 /** 字节数转可读字符串，如 1.5 MB */
 export function formatSize(bytes: number): string {
   if (bytes < 0) {

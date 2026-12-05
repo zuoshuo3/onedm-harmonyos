@@ -13,6 +13,7 @@ import { Theme } from '../services/Theme';
 import { MediaHelper } from '../services/MediaHelper';
 import { PublicDownloadDir } from '../services/PublicDownloadDir';
 import { NavStore } from '../services/NavStore';
+import { PageScrollers } from '../services/PageScrollers';
 
 /** r288 A6：HdsNavigation 目标页（原生标题栏给标题，返回走导航栈），不再是 @Entry 路由页 */
 @Component
@@ -22,6 +23,7 @@ export struct Logs {
   /** 最近一次导出的文件路径（空 = 没导过） */
   @State exportPath: string = '';
   @State exporting: boolean = false;
+  @StorageProp('topInsetVp') topInsetVp: number = 48;
   private timerId: number = -1;
 
   aboutToAppear(): void {
@@ -155,58 +157,112 @@ export struct Logs {
     return n < 10 ? `0${n}` : `${n}`;
   }
 
+  /** r424：日志计数行（原 build 内联行抽出）。inList=true 作 List 首部
+   * 条目时去掉自有横向 padding（List padding 承担），余逐项不变 */
+  @Builder
+  private logsCountRow(inList: boolean) {
+    Row({ space: 8 }) {
+      Blank()
+      Text(`${this.logs.length} 条`).fontSize(12).fontColor(Theme.muted())
+    }.width('100%').padding({ left: inList ? 0 : 16, right: inList ? 0 : 16, top: 12, bottom: 8 })
+  }
+
+  /** r424：导出按钮行（抽出理由同 logsCountRow） */
+  @Builder
+  private logsExportRow(inList: boolean) {
+    Row({ space: 8 }) {
+      Button(this.exporting ? '导出中…' : '导出为文件').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40).fontSize(14).layoutWeight(1)
+        .enabled(!this.exporting)
+        .onClick(() => {
+          this.exportLogs();
+        }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
+      Button('打开导出文件').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40).borderRadius(20).fontSize(14).layoutWeight(1)
+        .enabled(this.exportPath.length > 0)
+        .onClick(() => {
+          if (this.exportPath.length > 0) {
+            NavStore.push('TextViewer', { filePath: this.exportPath });
+          }
+        }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
+      Button(this.autoRefresh ? '自动刷新：开' : '自动刷新：关').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40).fontSize(13).layoutWeight(1)
+        .onClick(() => {
+          this.autoRefresh = !this.autoRefresh;
+          this.refresh();
+        }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)}.padding({ left: inList ? 0 : 16, right: inList ? 0 : 16, bottom: 6 })
+  }
+
+  /** r424：复制/清空按钮行（抽出理由同 logsCountRow） */
+  @Builder
+  private logsCopyRow(inList: boolean) {
+    Row({ space: 8 }) {
+      Button('复制全部').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40).borderRadius(20).fontSize(14).onClick(() => {
+        this.copyAll();
+      }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
+      Button('清空').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40).borderRadius(20).fontSize(14).onClick(() => {
+        clearLogs();
+        // 崩溃记录文件也清掉，否则下次启动又会把旧的倒进来看起来没清干净
+        CrashRecorder.clearFile();
+        this.refresh();
+        promptAction.showToast({ message: '已清空' });
+      }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
+    }.padding({ left: inList ? 0 : 16, right: inList ? 0 : 16, bottom: 8 })
+  }
+
+  /** r424：导出路径行（抽出理由同 logsCountRow；显隐条件在调用点） */
+  @Builder
+  private logsExportPathRow(inList: boolean) {
+      Text(`导出路径：${this.exportPath}`)
+        .fontSize(11)
+        .fontColor(Theme.muted())
+        .copyOption(CopyOptions.LocalDevice)
+        .padding({ left: inList ? 0 : 16, right: inList ? 0 : 16, bottom: 6 })
+  }
+
   build(): void {
     Column() {
-      Row({ space: 8 }) {
-        Blank()
-        Text(`${this.logs.length} 条`).fontSize(12).fontColor(Theme.muted())
-      }.width('100%').padding({ left: 16, right: 16, top: 12, bottom: 8 })
-
-      Row({ space: 8 }) {
-        Button(this.exporting ? '导出中…' : '导出为文件').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40).fontSize(14).layoutWeight(1)
-          .enabled(!this.exporting)
-          .onClick(() => {
-            this.exportLogs();
-          }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
-        Button('打开导出文件').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40).borderRadius(20).fontSize(14).layoutWeight(1)
-          .enabled(this.exportPath.length > 0)
-          .onClick(() => {
-            if (this.exportPath.length > 0) {
-              NavStore.push('TextViewer', { filePath: this.exportPath });
-            }
-          }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
-        Button(this.autoRefresh ? '自动刷新：开' : '自动刷新：关').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40).fontSize(13).layoutWeight(1)
-          .onClick(() => {
-            this.autoRefresh = !this.autoRefresh;
-            this.refresh();
-          }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)}.padding({ left: 16, right: 16, bottom: 6 })
-
-      Row({ space: 8 }) {
-        Button('复制全部').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40).borderRadius(20).fontSize(14).onClick(() => {
-          this.copyAll();
-        }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
-        Button('清空').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40).borderRadius(20).fontSize(14).onClick(() => {
-          clearLogs();
-          // 崩溃记录文件也清掉，否则下次启动又会把旧的倒进来看起来没清干净
-          CrashRecorder.clearFile();
-          this.refresh();
-          promptAction.showToast({ message: '已清空' });
-        }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
-      }.padding({ left: 16, right: 16, bottom: 8 })
-
-      if (this.exportPath.length > 0) {
-        Text(`导出路径：${this.exportPath}`)
-          .fontSize(11)
-          .fontColor(Theme.muted())
-          .copyOption(CopyOptions.LocalDevice)
-          .padding({ left: 16, right: 16, bottom: 6 })
+      // r424：占位与三行头部（计数/导出/复制）改住进 List 首部（见 List
+      // 内注）；空态没有 List，三行仍在根列原样渲染（不滚动、无穿栏需求）
+      if (this.logs.length === 0) {
+        Column().width('100%').height(this.topInsetVp + 56)
+        this.logsCountRow(false)
+        this.logsExportRow(false)
+        this.logsCopyRow(false)
+        if (this.exportPath.length > 0) {
+          this.logsExportPathRow(false)
+        }
       }
+
+
+
+
+
+
+
 
       if (this.logs.length === 0) {
         Text('还没有日志。先去浏览一下网页/抓一次，再回来看。')
           .fontSize(13).fontColor(Theme.muted()).padding(16).layoutWeight(1)
       } else {
-        List({ space: 6 }) {
+        List({ space: 6, scroller: PageScrollers.logs }) {
+          // r424：栏高占位 + 计数行 + 两行按钮 + 导出路径行作 List 首部
+          // 条目（HomeTab r422 同式）——滚动时头部随列表滑走、日志行钻
+          // 到宿主标题栏下成为渐变模糊的作用面（r423 根列形态实测无此效）
+          ListItem() {
+            Column().width('100%').height(this.topInsetVp + 56)
+          }
+          ListItem() {
+            this.logsCountRow(true)
+          }
+          ListItem() {
+            this.logsExportRow(true)
+          }
+          ListItem() {
+            this.logsCopyRow(true)
+          }
+          if (this.exportPath.length > 0) {
+            ListItem() {
+              this.logsExportPathRow(true)
+            }
+          }
           ForEach(this.logs, (e: LogEntry) => {
             ListItem() {
               Text(`${e.time} ${e.level} ${e.msg}`)

@@ -76,7 +76,10 @@ export struct BrowseTab {
         Button() {
           SymbolGlyph($r('sys.symbol.ellipsis_circle')).fontSize(18).fontColor([Theme.text()])
         }.border({ width: 1, color: Theme.controlBorder() }).width(40).height(40).borderRadius(20)
-        .systemMaterial(Theme.material()).backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin)
+        // r454：本页是页签内容区、不在系统材质生效范围，且 systemMaterial 一挂会把
+        // backgroundColor / backgroundBlurStyle / border 一并压失效（r431 定案），
+        // 故内容区按钮只走玻璃配方（glass 底 + Thin 模糊 + 描边），不再挂 systemMaterial
+        .backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin)
         .onClick(() => {
           this.openMenu();
         })
@@ -111,17 +114,21 @@ export struct BrowseTab {
               this.goSearch();
             })
         }.padding({ left: 16, right: 8 }).margin({ left: 24, right: 24 })
-        .backgroundColor(Theme.isDark() ? '#262629' : '#F2F3F5').borderRadius(22)
+        // r454：外壳由平实底色改玻璃配方（与本页按钮同口径）；内「搜索」钮的蓝身份色不动
+        .backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin)
+        .border({ width: 1, color: Theme.controlBorder() }).borderRadius(22)
 
         // 历史记录 / 我的收藏
         Row({ space: 12 }) {
           Button('历史记录').border({ width: 1, color: Theme.controlBorder() }).layoutWeight(1).height(44).borderRadius(22).fontSize(15)
-            .systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
+            // r454：同 ⋮ 钮——撤 systemMaterial，只留玻璃配方（见上方 r454 注）
+            .backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
             .onClick(() => {
               NavStore.push('History');
             })
           Button('我的收藏').border({ width: 1, color: Theme.controlBorder() }).layoutWeight(1).height(44).borderRadius(22).fontSize(15)
-            .systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
+            // r454：同 ⋮ 钮——撤 systemMaterial，只留玻璃配方（见上方 r454 注）
+            .backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
             .onClick(() => {
               NavStore.push('Bookmarks');
             })

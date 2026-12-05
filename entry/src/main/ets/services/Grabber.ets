@@ -12,7 +12,7 @@ import { WebViewFetcher } from './WebViewFetcher';
 import { DownloadEngine } from './DownloadEngine';
 import { HttpClient } from '../utils/HttpClient';
 import { SettingsStore } from './SettingsStore';
-import { guessFileName, isDownloadableUrl, resolveUrl, isHashLikeName, isGenericMediaName, fallbackMediaName, isM3u8ContentType } from '../utils/UrlUtils';
+import { guessFileName, isDownloadableUrl, resolveUrl, isHashLikeName, isGenericMediaName, fallbackMediaName, isM3u8ContentType, isHlsTechName, hlsTitleFileName } from '../utils/UrlUtils';
 import { logInfo, logWarn } from '../utils/Logger';
 import common from '@ohos.app.ability.common';
 
@@ -46,9 +46,22 @@ export class GrabbedLink {
     this.fileName = this.isM3u8
       ? guessFileName(url).replace(/\.m3u8$/i, '.ts')
       : guessFileName(url);
+    // r464：HLS 的名字是技术名（hls、hls-1080p-8a92c）/哈希名/通用名时一样没法读，
+    // 有页面标题就按“标题-画质”命名（与 MP4 候选用的是同一套标题来源）。
+    // 这里还不知道谁是 ★ 主视频，先按非主档给（带画质后缀）；抓取定稿/派发时
+    // BrowserLite 会按主选规则把 ★ 那条改回纯标题。标题不可用就保持原行为。
+    let titledHls: boolean = false;
+    if (this.isM3u8 &&
+      (isHashLikeName(this.fileName) || isGenericMediaName(this.fileName) || isHlsTechName(this.fileName))) {
+      const titled: string = hlsTitleFileName(url, title ?? '', playlistText ?? '', false);
+      if (titled.length > 0) {
+        this.fileName = titled;
+        titledHls = true;
+      }
+    }
     // CDN 常把真实文件名换成 hash（纯十六进制/数字长串），这种名字没法读，
     // 用“站点_清晰度_时间”兜底（例：pornhub_720p_084432.ts）
-    if (isHashLikeName(this.fileName) || isGenericMediaName(this.fileName)) {
+    if (!titledHls && (isHashLikeName(this.fileName) || isGenericMediaName(this.fileName))) {
       this.fileName = fallbackMediaName(url, this.isM3u8, title);
     }
     this.headersJson = headersJson ?? '';
