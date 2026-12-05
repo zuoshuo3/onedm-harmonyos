@@ -23,7 +23,7 @@ import webview from '@ohos.web.webview';
 import fs from '@ohos.file.fs';
 import { WebViewFetcher } from './WebViewFetcher';
 import { logInfo, logWarn } from '../utils/Logger';
-import { ERR_WEBVIEW_UNAVAILABLE, isWebViewUnavailableError } from '../utils/HttpClient';
+import { isWebViewUnavailableError, ERR_WEBVIEW_UNAVAILABLE } from '../utils/HttpClient';
 
 interface PendingDownload {
   url: string;

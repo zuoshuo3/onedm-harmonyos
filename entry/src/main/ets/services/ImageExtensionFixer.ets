@@ -38,6 +38,19 @@
  * r397 追加：动图 WebP（帧数 > 1）不转码——转 JPEG 只剩第一帧、动画就没了。
  * afterFix 在分流前先数帧数（ImageSource.getFrameCount），动图直接按原格式
  * 登记 .webp；静态图与帧数读不到（未知）时才走 r332 的转 JPEG 流程。
+ * r499 追加：启动补扫（sweepCompletedTasks）。背景：用户报小红书图文在
+ * 「已完成列表」里仍显示 .webp——核查结论是改指本身没问题（repointTaskFile
+ * 从目标路径派生 fileName、与 filePath 同步赋值再落库，name/path 不会分家），
+ * 真正的缺口是转换是异步的：任务完成到转完 JPEG 之间应用被杀/被系统回收，
+ * 这条任务就永远停在 .webp 记录上——状态监听只在状态变化时触发，引擎 init
+ * 加载已完成任务不发状态，之后再没有任何入口重跑纠正。补扫在 register 时
+ * 对全部已完成任务做一次性体检，只对「文件确实还欠处理」的任务重走
+ * fix + afterFix：真 WebP 且静态（待转）、或名实不符（待改名）；名实相符的
+ * 健康文件一律不碰——afterFix 会登记相册，健康文件重走等于每次启动往相册
+ * 里重复塞图（galleryDone 只是进程内幂等）。动图 WebP 保持 .webp 是正确
+ * 终态且完成时已登记过，同样跳过。源 .webp 残留另已核实不存在：
+ * convertWebpToJpeg 成功后 unlinkSync 删源文件，repointTaskFile 对沙箱
+ * 原件也有同名清理，两处都不用改。
  */
 import fs from '@ohos.file.fs';
 import common from '@ohos.app.ability.common';
@@ -55,6 +68,8 @@ interface FinalImageFile {
 
 export class ImageExtensionFixer {
   private static registered: boolean = false;
+  /** r499：启动补扫是否已跑过（一进程一次） */
+  private static swept: boolean = false;
   /** register 时存下的 Ability 上下文（相册登记要用；引擎的上下文是私有的拿不到） */
   private static abilityContext: common.UIAbilityContext | null = null;
   /** 正在纠正的任务（防重入；纠正本身是同步的，这里只是双保险） */
@@ -87,6 +102,82 @@ export class ImageExtensionFixer {
         }
       }
     });
+    // r499：启动补扫——捞回上次会话里没跑完图片后处理的已完成任务
+    // （register 在引擎 init 之后调用，此时任务表已全量加载）
+    if (!ImageExtensionFixer.swept) {
+      ImageExtensionFixer.swept = true;
+      ImageExtensionFixer.sweepCompletedTasks().catch((e: Error) => {
+        logWarn(`ImageSweep 启动补扫异常: ${e.message}`);
+      });
+    }
+  }
+
+  /**
+   * r499：启动补扫。对引擎里全部已完成任务做一次性体检，只把「文件确实
+   * 还欠处理」的任务重新送进 fix + afterFix（与完成时的监听路径同一套）：
+   * - 内容是真 WebP 且静态（帧数 <= 1 或读不到）：转换没跑完，补转；
+   *   动图（帧数 > 1）保持 .webp 是正确终态、完成时已登记过，跳过。
+   * - 名实不符（魔数格式 != 当前扩展名）：改名没跑完，补改名 + 登记。
+   * - 名实相符的其余图片：完成链已跑全，一律不碰——重走 afterFix 会
+   *   重复登记相册（galleryDone 只是进程内幂等，跨启动不记得）。
+   * getAllTasks 返回的是克隆，fix 只读它的 id/路径/名、改指按 id 落到
+   * 引擎里的活对象上，安全。逐个串行跑（多是几次 12 字节读头，只有真
+   * 欠处理的才走帧数统计与转换），不阻塞 register 返回。
+   */
+  private static async sweepCompletedTasks(): Promise<void> {
+    const tasks: DownloadTaskInfo[] = DownloadEngine.getInstance().getAllTasks();
+    let acted: number = 0;
+    for (const task of tasks) {
+      if (task.status !== TaskStatus.COMPLETED) {
+        continue;
+      }
+      const name: string = task.fileName;
+      const path: string = task.filePath;
+      if (!name || !path) {
+        continue;
+      }
+      const dot: number = name.lastIndexOf('.');
+      if (dot <= 0) {
+        continue;
+      }
+      const curExt: string = name.substring(dot + 1).toLowerCase();
+      if (!ImageExtensionFixer.IMAGE_EXTS.includes(curExt)) {
+        continue;
+      }
+      let exists: boolean = false;
+      try {
+        exists = fs.accessSync(path);
+      } catch (e) {
+        exists = false;
+      }
+      if (!exists) {
+        continue;
+      }
+      const trueExt: string = ImageExtensionFixer.sniffImageExt(path);
+      if (trueExt.length === 0) {
+        continue;
+      }
+      if (trueExt === 'webp') {
+        const frames: number = await ImageExtensionFixer.countWebpFrames(path);
+        if (frames > 1) {
+          continue;
+        }
+      } else {
+        const normalizedCur: string = curExt === 'jpeg' ? 'jpg' : curExt;
+        if (trueExt === normalizedCur) {
+          continue;
+        }
+      }
+      const finalFile: FinalImageFile | null = ImageExtensionFixer.fix(task);
+      if (finalFile !== null) {
+        acted++;
+        logInfo(`ImageSweep 启动补处理: ${name}`);
+        ImageExtensionFixer.afterFix(task.id, finalFile);
+      }
+    }
+    if (acted > 0) {
+      logInfo(`ImageSweep 启动补扫完成 acted=${acted}`);
+    }
   }
 
   /**

@@ -13,6 +13,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -471,6 +472,11 @@ int aria2_download(const char *url, const char *outPath, const char *headers,
   const std::shared_ptr<CancelSlot> &cancelSlot = cancelGuard.slot;
   std::lock_guard<std::mutex> lock(g_aria2Mutex);
 
+  // 落点先拆目录 + 文件名（纯字符串操作），诊断日志放同一目录用。
+  std::string dir;
+  std::string base;
+  SplitPath(outPath, dir, base);
+
   // r250：libraryInit/libraryDeinit 是进程级全局状态（Platform 单例 + OpenSSL
   // provider 加载/卸载）。r247–r249 每轮下载都调一次 libraryInit、结束时调一次
   // libraryDeinit，第二次调用时进程直接死在 native 层（r249 日志：15:15:39 第二次
@@ -497,12 +503,9 @@ int aria2_download(const char *url, const char *outPath, const char *headers,
     return ARIA2_RC_CANCELLED;
   }
 
-  // 落点拆目录 + 文件名（aria2 的 dir/out 选项用）；诊断日志放同一目录。
+  // 诊断日志放同一目录（dir/base 已在初始化之前拆好，见上）。
   // r462：日志名随 r461 回滚恢复固定 aria2.log（串行下同目录同时只有一个下载，
   // 共用一个日志文件无互串问题；r461 的 aria2-<base>.log 已撤销）。
-  std::string dir;
-  std::string base;
-  SplitPath(outPath, dir, base);
   const std::string logPath = dir + "/aria2.log";
   // 每轮下载前清掉上次的 aria2 日志，保证失败原因只属于这一次。
   std::remove(logPath.c_str());
@@ -659,6 +662,11 @@ int aria2_download_batch(const Aria2BatchItem *items, int count, const char *opt
   const std::shared_ptr<CancelSlot> &cancelSlot = cancelGuard.slot;
   std::lock_guard<std::mutex> lock(g_aria2Mutex);
 
+  // 诊断日志路径从第一项的 outPath 拆目录（纯字符串操作）。
+  std::string firstDir;
+  std::string firstBase;
+  SplitPath(items[0].outPath ? items[0].outPath : "", firstDir, firstBase);
+
   {
     char initErr[64] = {0};
     if (!EnsureAria2Init(initErr, sizeof(initErr))) {
@@ -680,10 +688,7 @@ int aria2_download_batch(const Aria2BatchItem *items, int count, const char *opt
   }
 
   // 诊断日志与单文件同规矩：同目录固定名 aria2.log（本批各项的临时文件都在
-  // 同一任务目录里，取第一项的目录即可）；每批开始前清掉上批的。
-  std::string firstDir;
-  std::string firstBase;
-  SplitPath(items[0].outPath ? items[0].outPath : "", firstDir, firstBase);
+  // 同一任务目录里，取第一项的目录即可；firstDir 已在初始化之前拆好）；每批开始前清掉上批的。
   const std::string logPath = firstDir + "/aria2.log";
   std::remove(logPath.c_str());
 

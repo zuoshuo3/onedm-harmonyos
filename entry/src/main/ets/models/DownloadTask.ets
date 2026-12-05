@@ -139,6 +139,24 @@ export class DownloadTaskInfo {
    * 回到前台时由 EntryAbility.onForeground 自动续传；用户手动暂停的任务绝不会带这个标记。
    */
   pausedByWebView: boolean = false;
+  /**
+   * r473：等 aria2 会话中（运行时字段，不落库）：底层单会话串行，本任务的
+   * aria2 调用还在等锁期间为 true，卡面据此显示「等待中」而非 0 速度；
+   * 开始出数据、或本轮收尾（暂停/完成/失败/取消）即清。
+   */
+  sessionWaiting: boolean = false;
+  /**
+   * r491：单任务限速（KB/s，落库）；0 = 未设置（跟随全局/站点限速）。
+   * 启动任务时经 Aria2Bridge 以 max-download-limit 下发（aria2 路径），
+   * 非 aria2 路径由 SpeedLimiter 的单任务桶兜底（优先级 单任务 > 站点 > 全局）。
+   */
+  speedLimitKBps: number = 0;
+  /**
+   * r491：定时开始时间（毫秒时间戳，落库）；0 = 未设置。
+   * 任务保持 PAUSED 态等到点：引擎运行时每 30 秒检查、启动时补跑所有已到期
+   * 任务（补跑前先清本字段，防重复触发）；用户手动开始任务时也清。
+   */
+  scheduledAt: number = 0;
 
   /** 浅拷贝（分段数组复制一份，段对象共用），供列表页刷新 UI 用 */
   clone(): DownloadTaskInfo {
@@ -166,6 +184,9 @@ export class DownloadTaskInfo {
     c.playlistLoaded = this.playlistLoaded;
     c.interruptedByRestart = this.interruptedByRestart;
     c.pausedByWebView = this.pausedByWebView;
+    c.sessionWaiting = this.sessionWaiting;
+    c.speedLimitKBps = this.speedLimitKBps;
+    c.scheduledAt = this.scheduledAt;
     c.etag = this.etag;
     c.lastModified = this.lastModified;
     c.hlsDoneSegments = this.hlsDoneSegments;

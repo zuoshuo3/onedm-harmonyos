@@ -1,6 +1,6 @@
-# OneDM Lite 3.1.399（HarmonyOS / API 26）
+# OneDM Lite 3.1.405（HarmonyOS / API 26）
 
-下载器优先的鸿蒙版 1DM Lite。当前版本 3.1.399（r399）；自 3.1.398（r398）以来的更新见 `CHANGELOG-3.1.399.md`，3.1.398 的更新见 `CHANGELOG-3.1.398.md`。
+OneDM Lite 是 1DM+ 在 HarmonyOS（API 26）上的原生实现，一个下载器优先的下载管理器：多线程分段下载与 HLS 下载、FTP 下载、内置浏览器与媒体嗅探、抖音 / 小红书 / YouTube / 推特等平台解析。当前版本 **3.1.405**；各版本的更新内容见仓库内的更新日志——最新的是 `CHANGELOG-3.1.405.md`，往前依次是 `CHANGELOG-3.1.404.md`、`CHANGELOG-3.1.403.md`、`CHANGELOG-3.1.402.md`、`CHANGELOG-3.1.401.md`，3.1.400 及更早版本见 `CHANGELOG-3.1.400.md` 等文件。
 3.1.80 基于 3.1.79 源码做了**可靠性修复**（详见 `CHANGELOG-3.1.80.md`），
 并把 README、`ARCHITECTURE.md` 与代码对齐（3.1.79 的 README 与实际代码差异很大）。
 

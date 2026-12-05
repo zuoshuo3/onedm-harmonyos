@@ -78,6 +78,7 @@ import { BrowseTab } from '../components/BrowseTab';
 import { Settings } from '../pages/Settings';
 import { About } from '../pages/About';
 import { Logs } from '../pages/Logs';
+import { Licenses } from '../pages/Licenses';
 import { Shortcuts } from '../pages/Shortcuts';
 import { ThemePreview } from '../pages/ThemePreview';
 import { Aria2Settings } from '../pages/Aria2Settings';
@@ -161,6 +162,11 @@ struct MainTabs {
   /** r425：设置页签子菜单的 @StorageProp 镜像已整套删除——本栏标题与
    * 返回箭头都撤掉后（见 settingsBarTitleRow 注）再无渲染侧消费者；子
    * 菜单的返回消费在 handleRootBack 里直读 AppStorage 本体，不经镜像 */
+  /** r486：设置页签标题行恢复渲染侧消费者——只读订阅 'settingsSubMenu'
+   *（状态本体归 Settings 的 @StorageLink），供 settingsBarTitleRow 区分
+   * 根层（显「设置」）与页内子菜单（空置、保持 r425 定版）；返回消费仍
+   * 走 handleRootBack 直读本体，不经本镜像 */
+  @StorageProp('settingsSubMenu') barSettingsSubMenu: string = '';
   @StorageProp('homeDlCount') @Watch('onHomeBarCountsChanged') barDlCount: number = 0;
   @StorageProp('homeCompCount') @Watch('onHomeBarCountsChanged') barCompCount: number = 0;
   @StorageProp('homeBarSegmentIndex') @Watch('onHomeBarSegmentIndexChanged') barSegmentIndex: number = 0;
@@ -171,6 +177,13 @@ struct MainTabs {
    * 目标页 onShown 里直读 AppStorage 消费（见 destinationBuilder 的 Home
    * 分支），本字段只留水位守卫，同值不重复执行 */
   private lastGoHomeSignal: number = 0;
+  /** r468：'goHomeDownloadsSignal' 的 @StorageProp 镜像——补栈底场景的
+   * 消费：浏览页签本体点 ↓ 回首页时 Home 目标页不会重新 onShown，
+   * onShown 直读走不到；栈底未被盖住时 @Watch 可靠，触发后与 onShown
+   * 共用 consumeGoHomeSignal、按 lastGoHomeSignal 水位去重，只消费
+   * 一次。压栈场景仍以 onShown 直读为准（@Watch 被盖住时可能被吸收，
+   * 两路互补） */
+  @StorageProp('goHomeDownloadsSignal') @Watch('onGoHomeSignalChanged') goHomeSignalMirror: number = 0;
   /** r396：页签控制器——程序切页签（跳首页 / 回浏览器）除落 selectedTab
    * 外再调 changeIndex 双保险（宿主原设计只有点按一条切换来源、HdsTabs
    * 只给单向 index；r395 真机上 selectedTab 已落 0 而页签没切过去） */
@@ -304,6 +317,42 @@ struct MainTabs {
     return true;
   }
 
+  /** r468：@Watch 消费入口——栈底（未被压栈页盖住）时信号变化走这里，
+   * 与 Home 目标页 onShown 共用同一消费函数（见 consumeGoHomeSignal） */
+  private onGoHomeSignalChanged(): void {
+    this.consumeGoHomeSignal();
+  }
+
+  /** r469：作废“回浏览器”武装的统一出口——连 ↓ 交接的页面/滚动位置
+   * 一并清掉，防下一次武装（未必带交接）时误用陈值。各作废点（手动切
+   * 页签 / Home 被压栈页盖住 / 首页进多选）都走这里，不再直接写字段 */
+  private disarmReturnToBrowser(): void {
+    this.returnToBrowserArmed = false;
+    AppStorage.setOrCreate<string>('returnBrowserUrl', '');
+    AppStorage.setOrCreate<number>('returnBrowserScrollY', 0);
+    // r471：↓ 交接的网页内历史链一并清（防下一次未带链的武装误用陈链）
+    AppStorage.setOrCreate<string>('returnBrowserChain', '');
+  }
+
+  /** 跳首页信号的消费（r396 的 Home 目标页 onShown 直读与 r468 的 @Watch
+   * 共用）：水位未变整段跳过；变了则武装一次性“返回回浏览器”、自增
+   * 'multiSelectExitSignal'（切页签退出多选，r343）、记程序切换目标、
+   * 落 selectedTab 并经控制器 changeIndex(0) 双路切页签。随后 onChange
+   * 的同值回调据目标判为程序切换，不作废武装、不重复发信号 */
+  private consumeGoHomeSignal(): void {
+    const sig: number = AppStorage.get<number>('goHomeDownloadsSignal') ?? 0;
+    if (sig !== this.lastGoHomeSignal) {
+      this.lastGoHomeSignal = sig;
+      this.returnToBrowserArmed = true;
+      const n: number = AppStorage.get<number>('multiSelectExitSignal') ?? 0;
+      AppStorage.setOrCreate<number>('multiSelectExitSignal', n + 1);
+      this.lastSignalTabTarget = 0;
+      this.selectedTab = 0;
+      this.tabsController.changeIndex(0);
+      logInfo(`GoHome onShown consume sig=${sig}`);
+    }
+  }
+
   /** 页签层返回消费（r291 规则）：多选开着先退多选、设置子菜单开着先回主菜单 */
   private handleRootBack(): boolean {
     // r291：首页/文件页签多选开着时，返回手势先退出多选（操作条 ✕ 已删），
@@ -318,20 +367,49 @@ struct MainTabs {
       // r394（追加）：一次性“返回回浏览器”——跳首页后用户在首页按返回，
       // 回浏览页签而不是退出应用（武装/作废见 returnToBrowserArmed 字段
       // 注）。栈深显式查 <=1：本方法也被页级 onBackPress 在事件冒泡时
-      // 调用，那时可能有压栈页在顶，不该隔着它切页签。切法与点按页签
-      // 同款：先自增 multiSelectExitSignal（onChange 对任何切页签都发
-      // 的既有信号），再记程序切换目标、落 selectedTab 驱动 HdsTabs 切
-      // 过去；随后 onChange 的同值回调据目标判为程序切换、守卫跳过其余
-      // 信号，不重复发
+      // 调用，那时可能有压栈页在顶，不该隔着它切页签。本分支在
+      // selectedTab===0 的守卫内，且武装的唯一入口 consumeGoHomeSignal
+      // 落定动作就是切到首页页签——消费时当前页签必为首页，无例外路径。
+      // r470：有 ↓ 交接页面时不再切页签。r469 改压栈恢复后，r394 的先
+      // 切浏览页签成了恢复页的垫底：pop 掉恢复页露出的不是首页、而是
+      // 浏览起始页（用户实测）。改为保持首页页签、直接把恢复页压在
+      // Home 目标页之上，再按返回 pop 即回首页，与 ↓ 构成一对往返。
+      // 切页签配套的记账随之撤除：lastSignalTabTarget 只供 onChange
+      // 判别程序/手动切换，不切就没有待判的切换（留着会把下一次手动
+      // 点浏览页签误判为程序切换）；multiSelectExitSignal 是 r343 的
+      // 切页签退出多选信号，不切页签无从谈起（首页多选在本分支上方
+      // 已先行处理，文件多选在切到首页那一刻已由 onChange 退掉）。
+      // 无交接（无痕/空白页 ↓ 不写交接）时没有页面可压栈，维持 r468
+      // 的切浏览页签兜底及其全套记账，逐字不变。
       if (this.returnToBrowserArmed && NavStore.stack.size() <= 1) {
         this.returnToBrowserArmed = false;
+        // r469：↓ 交接的页面还在就按它重开浏览器——直接回到离开时那一页
+        // （带滚动位置）。读后即清、只生效一次
+        const backUrl: string = AppStorage.get<string>('returnBrowserUrl') ?? '';
+        const backScrollY: number = AppStorage.get<number>('returnBrowserScrollY') ?? 0;
+        // r471：网页内历史链一并读走（恢复实例靠它逐级回退），同样读后即清
+        const backChain: string = AppStorage.get<string>('returnBrowserChain') ?? '';
+        AppStorage.setOrCreate<string>('returnBrowserUrl', '');
+        AppStorage.setOrCreate<number>('returnBrowserScrollY', 0);
+        AppStorage.setOrCreate<string>('returnBrowserChain', '');
+        logInfo('GoHome return-to-browser consume');
+        if (backUrl.length > 0) {
+          // r470：不切页签，恢复页直接压在首页之上（见上方注）。压栈后
+          // Home 目标页 onHidden 的作废段面对的已是消费完的状态，无副作用
+          NavStore.push('BrowserLite', { url: backUrl, scrollY: `${backScrollY}`, chain: backChain });
+          logInfo(`GoHome return page restore: ${backUrl} @${backScrollY}`);
+          return true;
+        }
+        // 无交接兜底（r468 口径）：切浏览页签。切法与点按页签同款：先自增
+        // multiSelectExitSignal（onChange 对任何切页签都发的既有信号），
+        // 再记程序切换目标、落 selectedTab 驱动 HdsTabs 切过去；随后
+        // onChange 的同值回调据目标判为程序切换、守卫跳过其余信号，
+        // 不重复发；再经控制器 changeIndex 双保险（r396）
         const n: number = AppStorage.get<number>('multiSelectExitSignal') ?? 0;
         AppStorage.setOrCreate<number>('multiSelectExitSignal', n + 1);
         this.lastSignalTabTarget = 2;
         this.selectedTab = 2;
-        // r396：与跳首页同款双保险——落 selectedTab 之外再经控制器切一次
         this.tabsController.changeIndex(2);
-        logInfo('GoHome return-to-browser consume');
         return true;
       }
     }
@@ -506,7 +584,8 @@ struct MainTabs {
    * 退出应用 */
   private onHomeMultiSelectChanged(): void {
     if (this.barMultiSelect) {
-      this.returnToBrowserArmed = false;
+      // r469：作废走统一出口（连 ↓ 交接一并清，见 disarmReturnToBrowser）
+      this.disarmReturnToBrowser();
     }
     // r451：进出多选都复位滚动隐藏——多选期间显隐由多选判据独占，
     // 滚动隐藏状态不得进出多选（页面侧跟踪器在多选期间亦自复位）
@@ -529,8 +608,9 @@ struct MainTabs {
 
   /** r424：Home 目标页标题栏的滚动绑定按当前页签取——destinationBuilder
    * 读 selectedTab（@State）重建时本方法随之重算：首页绑首页 List、文件
-   * 绑文件 List、设置绑设置 Scroll；浏览页签无 ArkUI Scroller（Web 原生
-   * 面），回退绑首页实例（栏在该页签隐藏，绑定无实际作用、仅占位） */
+   * 绑文件 List、设置绑设置 Scroll；浏览页签无 ArkUI Scroller（起始页
+   * 是不滚动的 Column），回退绑首页实例（r486 起栏在该页签也显示，
+   * 绑定仍无实际作用、仅占位：起始页不滚动，栏的渐变模糊不触发） */
   private homeBarScrollables(): Scroller[] {
     if (this.selectedTab === 1) {
       return [TabScrollers.files];
@@ -638,16 +718,36 @@ struct MainTabs {
   /** r405：标题行按页签分派（Home 目标页标题栏 stackBuilder 托管）：首页走
    * homeBarTitleRow、文件走 filesBarTitleRow。selectedTab 是 @State 且
    * hideTitleBar 同读它，切页签时本构建器随之重渲染换行。
-   * r424：设置页签加入分派（settingsBarTitleRow） */
+   * r424：设置页签加入分派（settingsBarTitleRow）
+   * r486：浏览页签加入分派（browseBarTitleRow，四页签标题齐全） */
   @Builder
   private tabBarTitleRow() {
     if (this.selectedTab === 1) {
       this.filesBarTitleRow();
+    } else if (this.selectedTab === 2) {
+      this.browseBarTitleRow();
     } else if (this.selectedTab === 3) {
       this.settingsBarTitleRow();
     } else {
       this.homeBarTitleRow();
     }
+  }
+
+  /**
+   * r486：浏览页签标题行（用户定版：四页签大字标题同款补齐）——形态与
+   * homeBarTitleRow / filesBarTitleRow 的标题部分逐项一致（左标题 20
+   * 粗体、Theme.text()、行 padding 左右 16、整行高占满栏）。本行只有
+   * 标题、没有右侧钮：起始页的 ⋯ 钮在 BrowseTab 内容层里（r476 起的
+   * Toggle 真材质宿主，不搬家），其位置（顶距 = 状态栏 + 12）正落在
+   * 本栏标题带内、与标题左右相对不重叠；整行挂 HitTestMode.None
+   * （centeredBarTitle 同款穿透式），不拦 ⋯ 的点按。
+   */
+  @Builder
+  private browseBarTitleRow() {
+    Row({ space: 8 }) {
+      Text('浏览').fontSize(20).fontWeight(FontWeight.Bold).fontColor(Theme.text()).layoutWeight(1)
+    }.padding({ left: 16, right: 16 }).width('100%').height('100%').alignItems(VerticalAlign.Center)
+    .hitTestBehavior(HitTestMode.None)
   }
 
   /**
@@ -659,9 +759,23 @@ struct MainTabs {
    * 返回手势——handleRootBack 在设置页签直读 AppStorage
    * 'settingsSubMenu'、非空即写空消费（与本行无关、原样保留）。本行
    * 只作 tabBarTitleRow 分派的空占位（页签 3 不落 homeBarTitleRow）。
+   * r486：用户改版——四页签大字标题同款补齐，本行在**根层**（页内子
+   * 菜单为空）渲染「设置」标题（形态与 home/files 标题部分逐项一致：
+   * 左标题 20 粗体、Theme.text()、行 padding 左右 16）；r425 的空置
+   * 只保留到页内子菜单一层：barSettingsSubMenu 非空时本行仍空置，
+   * 子菜单的页内节标题（「下载」等）与侧滑退出一字不变。r424/r425
+   * 当年删标题的前提（压栈形态页内有一份居中大标题同屏重复）在页签
+   * 形态下并不存在——tabHosted 根层页内只有栏高占位、无标题行，
+   * 本标题不构成重复；压栈目标页（Settings 独立页等）的栏不经本行，
+   * 仍旧空栏，一字未动。
    */
   @Builder
   private settingsBarTitleRow() {
+    if (this.barSettingsSubMenu === '') {
+      Row({ space: 8 }) {
+        Text('设置').fontSize(20).fontWeight(FontWeight.Bold).fontColor(Theme.text()).layoutWeight(1)
+      }.padding({ left: 16, right: 16 }).width('100%').height('100%').alignItems(VerticalAlign.Center)
+    }
   }
 
   /**
@@ -914,7 +1028,9 @@ struct MainTabs {
       gradientMask: { maskColor: Theme.gradientMaskColor(), maskHeight: 92 },
       // 光效颜色（HdsTabsFloatingStyle.lightColor，“Sets light color”）：设选中蓝，
       // 点页签时蓝光沿栏流向被点页签，与奇妙下载录屏的光色一致（r281 新增，待真机验证）
-      lightColor: '#007AFF',
+      // r485：改走 Theme.lightEffectColor() 主题分色（浅蓝深白，与全应用同
+      // 口径）——深色下写死蓝光与「深色统一白」冲突（用户截图实证）
+      lightColor: Theme.lightEffectColor(),
       systemMaterialEffect: Theme.hdsBarMaterialParams()
     };
   }
@@ -950,7 +1066,9 @@ struct MainTabs {
     // 悬浮形态：盖在内容区之上（与 r279 几何一致，底部补偿不用收）
     .barOverlap(true)
     // 浮动样式 + 真材质（组装见 tabsFloatingStyle）
-    .barFloatingStyle(this.tabsFloatingStyle())
+    // r485：表达式显式读 themeTick（与本页底色表达式同款）——lightColor 自
+    // 本版起随主题分色，themeTick 变化时本表达式必重算、栏光色即时跟变
+    .barFloatingStyle(this.themeTick >= 0 ? this.tabsFloatingStyle() : this.tabsFloatingStyle())
     // 只点按切页签：关掉内容区滑动切页。切换动画时长 300ms（r281：原为 0，
     // 会把选中光效的流动动画一并压掉；300 与奇妙下载录屏里光效时长一致）
     .scrollable(false)
@@ -961,7 +1079,8 @@ struct MainTabs {
       if (index === this.lastSignalTabTarget) {
         this.lastSignalTabTarget = -1;
       } else {
-        this.returnToBrowserArmed = false;
+        // r469：作废走统一出口（连 ↓ 交接一并清，见 disarmReturnToBrowser）
+        this.disarmReturnToBrowser();
       }
       // r343：真正切了页签（index 与当前不同）时发全局退出多选信号——首页/文件页
       // 在多选里切走再回来应已退出多选（用户口述定版）。index 未变的回调（初始
@@ -1100,7 +1219,14 @@ struct MainTabs {
       // 内容（无标题无返回箭头，settingsBarTitleRow 空置，标题只留
       // Settings 页内一份、退子菜单走返回手势），显示只为滚动渐变模糊
       // 与栏面材质同其余页签一致；浏览仍隐藏
-      .hideTitleBar(this.selectedTab !== 0 && this.selectedTab !== 1 && this.selectedTab !== 3)
+      // r486：浏览页签也显示本栏（四页签标题同款补齐，标题行走
+      // browseBarTitleRow）——至此四页签下本栏恒显，hideTitleBar 恒
+      // false。浏览内容是不滚动的 Column、无自有 Scroller，
+      // homeBarScrollables 对页签 2 的回退绑定仍只是占位（栏的滚动
+      // 渐变模糊在该页签不由内容触发，与隐藏时代无差）；起始页内容
+      // 几何不动：⋯ 钮本就按 topInsetVp 避让落在标题带内，与新标题
+      // 左右相对，详见 browseBarTitleRow 注
+      .hideTitleBar(false)
       .hideBackButton(true)
       // r422：把页签的滚动容器绑给本目标页——标题栏的系统滚动效果
       // （渐变模糊）按 Scroller 的偏移同步（见上方 r422 注）。
@@ -1119,24 +1245,11 @@ struct MainTabs {
       .onShown(() => {
         // r396：先消费待处理的跳首页信号——直读 AppStorage 而非 @Watch
         // （信号在 Home 被浏览器压栈页盖住时写入，@Watch 消费不可靠、
-        // r395 真机未切页签，见 lastGoHomeSignal 字段注）。消费动作与
-        // r394 的 @Watch 处理同款：武装一次性“返回回浏览器”、自增
-        // 'multiSelectExitSignal'（切页签退出多选，r343）、记程序切换
-        // 目标、落 selectedTab 并经控制器 changeIndex(0) 双路切页签；
-        // 随后 onChange 的同值回调据目标判为程序切换，不作废武装、
-        // 不重复发信号。无待处理信号时（平常从日志页等目标页返回）
-        // 本段整段跳过，不触发任何跳页签。
-        const sig: number = AppStorage.get<number>('goHomeDownloadsSignal') ?? 0;
-        if (sig !== this.lastGoHomeSignal) {
-          this.lastGoHomeSignal = sig;
-          this.returnToBrowserArmed = true;
-          const n: number = AppStorage.get<number>('multiSelectExitSignal') ?? 0;
-          AppStorage.setOrCreate<number>('multiSelectExitSignal', n + 1);
-          this.lastSignalTabTarget = 0;
-          this.selectedTab = 0;
-          this.tabsController.changeIndex(0);
-          logInfo(`GoHome onShown consume sig=${sig}`);
-        }
+        // r395 真机未切页签，见 lastGoHomeSignal 字段注）。r468 起消费
+        // 本体抽到 consumeGoHomeSignal，与栈底场景的 @Watch 消费共用、
+        // 按水位去重；本处调用点与时机（Home 目标页每次 onShown 最先）
+        // 不变。无待处理信号时整段跳过，不触发任何跳页签。
+        this.consumeGoHomeSignal();
         // r379：Home 目标页重新可见（压栈页弹出回到栈底，如从日志页返回）→
         // 自增 'homeShownTick'，HomeTab 收到后重挂引擎监听并全量对齐。
         // 与 BrowserDestination 的 onShown → shownTick 同款桥；HomeTab 与本页
@@ -1154,7 +1267,8 @@ struct MainTabs {
         // r394（追加）：Home 被压栈页盖住（跳首页落定后用户又点进了某个
         // 目标页）→ “回浏览器”武装作废：之后返回先回首页，再按返回应
         // 按平常退出应用，不再跳浏览页签
-        this.returnToBrowserArmed = false;
+        // r469：作废走统一出口（连 ↓ 交接一并清，见 disarmReturnToBrowser）
+        this.disarmReturnToBrowser();
       })
     } else if (name === 'About') {
       HdsNavDestination() {
@@ -1173,6 +1287,23 @@ struct MainTabs {
       // r423：与 Home（r422）同款——绑本页主滚动容器（PageScrollers），滚动时
       // 标题栏渐变模糊联动；目标页底色同 Home 表达式（读 themeTick 即时跟色）
       .bindToScrollable([PageScrollers.about])
+      .backgroundColor(this.themeTick >= 0 ? Theme.background() : Theme.background())
+    } else if (name === 'Licenses') {
+      HdsNavDestination() {
+        Licenses()
+      }.titleBar({
+        avoidLayoutSafeArea: true,
+        enableComponentSafeArea: false,
+        style: {
+          systemMaterialEffect: Theme.titleBarMaterialParams(),
+          scrollEffectOpts: { enableScrollEffect: true, scrollEffectType: ScrollEffectType.IMMERSIVE_GRADIENT_BLUR },
+          blurStrategy: BlurStrategy.ENABLE
+        },
+        content: { stackBuilder: () => { this.centeredBarTitle('开源许可'); } }
+      })
+      .hideBackButton(true)
+      // r465：与 About 同款——绑本页主滚动容器，标题栏渐变模糊随滚动联动
+      .bindToScrollable([PageScrollers.licenses])
       .backgroundColor(this.themeTick >= 0 ? Theme.background() : Theme.background())
     } else if (name === 'Logs') {
       HdsNavDestination() {
@@ -1277,7 +1408,9 @@ struct MainTabs {
       BrowserDestination({
         navUrl: (param as Record<string, string> | undefined)?.url ?? '',
         navIncognito: (param as Record<string, string> | undefined)?.incognito ?? '',
-        navBookmarklet: (param as Record<string, string> | undefined)?.bookmarklet ?? ''
+        navBookmarklet: (param as Record<string, string> | undefined)?.bookmarklet ?? '',
+        navScrollY: (param as Record<string, string> | undefined)?.scrollY ?? '',
+        navChain: (param as Record<string, string> | undefined)?.chain ?? ''
       })
     } else if (name === 'Bookmarks') {
       // 页眉带导出/导入按钮（复合形态）：隐藏原生标题栏，页眉保持原样
@@ -1469,6 +1602,10 @@ struct BrowserDestination {
   @Prop navUrl: string = '';
   @Prop navIncognito: string = '';
   @Prop navBookmarklet: string = '';
+  /** r469：↓ 回程重开时要恢复的滚动位置（vp），透传给 BrowserLite */
+  @Prop navScrollY: string = '';
+  /** r471：↓ 回程重开时要带回的网页内历史链（JSON 串），透传给 BrowserLite */
+  @Prop navChain: string = '';
   @State shownTick: number = 0;
   private backHandler: (() => boolean) | null = null;
 
@@ -1478,6 +1615,8 @@ struct BrowserDestination {
         navUrl: this.navUrl,
         navIncognito: this.navIncognito,
         navBookmarklet: this.navBookmarklet,
+        navScrollY: this.navScrollY,
+        navChain: this.navChain,
         shownTick: this.shownTick,
         backHandlerSink: (handler: () => boolean) => {
           this.backHandler = handler;

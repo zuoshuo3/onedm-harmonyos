@@ -1,7 +1,7 @@
 /**
  * Aria2 设置页（r253）
  * 分组与默认值照搬奇妙下载实测能下通的那套参数。改完即保存，下一次 Aria2 下载就用新值。
- * BT/磁力不做（本应用不下载 BT）；check-certificate 不放出来（C++ 里硬编码 false）。
+ * check-certificate 不放出来（C++ 里硬编码 false）。
  */
 import { SettingsStore } from '../services/SettingsStore';
 import { Theme } from '../services/Theme';

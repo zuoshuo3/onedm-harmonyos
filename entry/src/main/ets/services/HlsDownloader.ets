@@ -28,7 +28,7 @@ import util from '@ohos.util';
 import cryptoFramework from '@ohos.security.cryptoFramework';
 import { DownloadTaskInfo } from '../models/DownloadTask';
 import { DownloadStore } from './DownloadStore';
-import { SettingsStore } from './SettingsStore';
+import { SettingsStore, DEFAULT_USER_AGENT } from './SettingsStore';
 import { SpeedLimiter } from './SpeedLimiter';
 import webview from '@ohos.web.webview';
 import { HttpClient } from '../utils/HttpClient';
@@ -153,10 +153,20 @@ interface RefreshedPlaylist {
 interface HlsHooks {
   /** 分片进度（已下载/总数） */
   onProgress: (task: DownloadTaskInfo, done: number, total: number) => void;
+  /** r473：等 aria2 会话状态（已按轮聚合：本轮只报一次 true、首次出数据报 false） */
+  onSessionWait?: (task: DownloadTaskInfo, waiting: boolean) => void;
   /** 全部完成 */
   onComplete: (task: DownloadTaskInfo) => void;
   /** 失败（带原因） */
   onFailed: (task: DownloadTaskInfo, err: string) => void;
+}
+
+/** r473：会话等待按轮聚合状态（HlsDownloader.start 内用，见 sessionWaitCb） */
+interface SessionWaitAgg {
+  /** 本轮已上报过等待中 */
+  shown: boolean;
+  /** 已出数据封口，后续批的等待不再上报 */
+  sealed: boolean;
 }
 
 const MAX_RETRY = 3;
@@ -507,6 +517,26 @@ export class HlsDownloader {
       }
       const slow: boolean = this.slowTasks.has(task.id);
       const batchSize: number = slow ? 1 : HlsDownloader.concurrency();
+      // r473：会话等待按轮聚合——桥的 downloadBatch 每批各报一次等待/进度，
+      // 直接透传会让卡面在「下载中/等待中」之间逐批闪烁。本轮第一次出现
+      // 等待才上报 true、第一次出数据（桥报 false 或任何字节进度）即上报
+      // false 并封口，后续批的等待不再上报。
+      const sessionWaitAgg: SessionWaitAgg = { shown: false, sealed: false };
+      const sessionWaitCb = (waiting: boolean): void => {
+        if (waiting) {
+          if (!sessionWaitAgg.shown && !sessionWaitAgg.sealed) {
+            sessionWaitAgg.shown = true;
+            if (hooks.onSessionWait) {
+              hooks.onSessionWait(task, true);
+            }
+          }
+        } else if (sessionWaitAgg.shown && !sessionWaitAgg.sealed) {
+          sessionWaitAgg.sealed = true;
+          if (hooks.onSessionWait) {
+            hooks.onSessionWait(task, false);
+          }
+        }
+      };
       // r154：每轮最多刷新 2 次清单，避免 CDN 一直 403 时无限重拉
       let refreshCount: number = 0;
       try {
@@ -542,7 +572,7 @@ export class HlsDownloader {
             // 结算），结算口径与此前逐片 Promise.all 调 fetchSegment 完全一致：
             // 成功前缀、第一处失败、暂停/取消的“停止”判定都在下面原样走。
             await this.fetchBatchSettled(task, batch, settledBufs, settledErrs,
-              () => hooks.onProgress(task, done, segments.length));
+              () => hooks.onProgress(task, done, segments.length), sessionWaitCb);
             let failIdx: number = -1;
             for (let k = 0; k < batch.length; k++) {
               if (settledErrs[k]) {
@@ -1337,7 +1367,20 @@ export class HlsDownloader {
    */
   private async fetchBatchSettled(task: DownloadTaskInfo, batch: HlsSegment[],
     settledBufs: (ArrayBuffer | null)[], settledErrs: (Error | null)[],
-    onBytes?: (task: DownloadTaskInfo) => void): Promise<void> {
+    onBytes?: (task: DownloadTaskInfo) => void,
+    onSessionWait?: (waiting: boolean) => void): Promise<void> {
+    // r473：本函数内一切字节进度（批量进度/成功补齐/兜底分片）都意味着
+    // 本任务已在出数据——先把会话等待封口（兜底路径不经桥的等待回调，
+    // 靠这里补清），再透传原回调。聚合口径在 start 的 sessionWaitCb。
+    const onBytesOrig: ((task: DownloadTaskInfo) => void) | undefined = onBytes;
+    onBytes = (t: DownloadTaskInfo): void => {
+      if (onSessionWait) {
+        onSessionWait(false);
+      }
+      if (onBytesOrig) {
+        onBytesOrig(t);
+      }
+    };
     const bridge: typeof import('./Aria2Bridge') | null = await HlsDownloader.getAria2();
     if (!bridge || typeof bridge.downloadBatch !== 'function') {
       await Promise.all(batch.map(async (seg: HlsSegment, idx: number): Promise<void> => {
@@ -1399,7 +1442,7 @@ export class HlsDownloader {
             if (onBytes) {
               onBytes(task);
             }
-          }, this.runKeys.get(task.id) ?? '');
+          }, this.runKeys.get(task.id) ?? '', onSessionWait);
       } catch (e) {
         // 整批没跑起来（native 缺失/参数非法）：不是取消就全片走兜底，
         // 是取消就全片记取消（与单片路径 fetchSegment 的取消上抛同语义）。

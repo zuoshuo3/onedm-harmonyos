@@ -10,6 +10,7 @@ import { PublicDownloadDir } from '../services/PublicDownloadDir';
 import { MediaHelper } from '../services/MediaHelper';
 import { DownloadEngine } from '../services/DownloadEngine';
 import { DownloadTaskInfo } from '../models/DownloadTask';
+import { FILE_CATEGORIES } from '../services/FilePostProcess';
 import { logInfo, logWarn } from './Logger';
 
 /** 文件类型 */
@@ -31,6 +32,9 @@ export class ListedFile {
   ext: string = '';
   /** 修改时间（毫秒时间戳，列出失败时为 0） */
   mtime: number = 0;
+  /** r491：所在子文件夹（相对扫描根目录，如「视频」或「a/b」）；就在根目录
+   * 下时为空。文件页在大小后以小字标注，让分类后的文件能认出归属 */
+  folderLabel: string = '';
 
   constructor(name: string, path: string, size: number, mtime: number) {
     this.name = name;
@@ -127,7 +131,7 @@ export class FileLister {
     logInfo(`FileLister: 待扫描目录 ${JSON.stringify(dirs)}`);
     for (const dir of dirs) {
       const before: number = out.length;
-      await FileLister.collectDir(dir, out, seen, 0);
+      await FileLister.collectDir(dir, dir, out, seen, 0);
       logInfo(`FileLister: 目录 ${dir} 扫到 ${out.length - before} 个文件`);
     }
     const scanned: number = out.length;
@@ -187,14 +191,22 @@ export class FileLister {
       }
       seen.add(lower);
       paths.add(t.filePath);
-      out.push(new ListedFile(name, t.filePath, st.size, st.mtime * 1000));
+      const listed: ListedFile = new ListedFile(name, t.filePath, st.size, st.mtime * 1000);
+      // r491：任务兜底补入的文件若正处在分类子文件夹里，同样标出归属
+      const parentName: string = t.filePath.substring(0, t.filePath.lastIndexOf('/'));
+      const folderName: string = parentName.substring(parentName.lastIndexOf('/') + 1);
+      if (FILE_CATEGORIES.includes(folderName)) {
+        listed.folderLabel = folderName;
+      }
+      out.push(listed);
       added++;
     }
     return added;
   }
 
-  /** 递归列一个目录：文件进列表，子目录递归（跳过隐藏目录）；单个失败只跳过该项 */
-  private static async collectDir(dir: string, out: ListedFile[], seen: Set<string>, depth: number): Promise<void> {
+  /** 递归列一个目录：文件进列表，子目录递归（跳过隐藏目录）；单个失败只跳过该项。
+   * r491：root 为本次扫描的根目录，子文件夹里的文件据此算 folderLabel */
+  private static async collectDir(dir: string, root: string, out: ListedFile[], seen: Set<string>, depth: number): Promise<void> {
     // 递归深度上限，防止符号链接循环
     if (depth > 8) {
       return;
@@ -222,7 +234,7 @@ export class FileLister {
         continue;
       }
       if (st.isDirectory()) {
-        await FileLister.collectDir(path, out, seen, depth + 1);
+        await FileLister.collectDir(path, root, out, seen, depth + 1);
         continue;
       }
       if (!st.isFile()) {
@@ -237,7 +249,12 @@ export class FileLister {
         continue;
       }
       seen.add(lower);
-      out.push(new ListedFile(name, path, st.size, st.mtime * 1000));
+      const listed: ListedFile = new ListedFile(name, path, st.size, st.mtime * 1000);
+      // r491：不在根目录直下时标出相对子文件夹（如「视频」），文件页小字展示
+      if (dir !== root && dir.startsWith(root + '/')) {
+        listed.folderLabel = dir.substring(root.length + 1);
+      }
+      out.push(listed);
     }
   }
 

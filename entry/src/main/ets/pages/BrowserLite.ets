@@ -559,6 +559,9 @@ interface PendingMedia {
   contentType: string;
   /** r253：来自 DOM 的 <video> 源地址（播放器正在用的主视频） */
   domVideo: boolean;
+  /** r469：入队时的嗅探页面代次（见 BrowserLite.sniffGeneration）；冲刷时
+   * 代次已变的整条丢弃，防止上一页迟到的上报串进新页列表 */
+  gen: number;
 }
 
 /** JS 桥：页面 JS 通过 JSInterface 回调到 ArkTS */
@@ -1691,6 +1694,13 @@ export struct BrowserLite {
   @Prop navIncognito: string = '';
   /** 宿主传入：书签小脚本（从书签页点 bookmarklet 进来时有值） */
   @Prop navBookmarklet: string = '';
+  /** r469：宿主传入：↓ 回程重开时要恢复的滚动位置（vp，字符串传参；
+   * 空/0 = 不恢复）。只有 MainTabs 消费 ↓ 交接时才带，其余入口恒空 */
+  @Prop navScrollY: string = '';
+  /** r471：宿主传入：↓ 回程重开时要带回的网页内历史链（JSON 串，URL
+   * 数组、旧→新，最后一项为落地页）。只有 MainTabs 消费 ↓ 交接时才带，
+   * 其余入口恒空；恢复实例据它在真实历史耗尽后逐级回退（见 onBackPress） */
+  @Prop navChain: string = '';
   /** 宿主在目标页每次 onShown 时递增；@Watch 触发后走原 onPageShow 的回页刷新 */
   @Prop @Watch('onDestShown') shownTick: number = 0;
   /** 宿主包装组件给的回注口：aboutToAppear 里把本组件的 onBackPress 闭包交回去 */
@@ -1848,6 +1858,22 @@ export struct BrowserLite {
 
   /** 底部栏滚动隐藏：向下滚时隐藏，向上滚时恢复（Web onScroll 驱动，animateTo 做平移动画） */
   @State bottomBarHidden: boolean = false;
+  /** r469：当前页面的最新滚动偏移（vp）——与底栏隐藏共用 onScroll 的
+   * yOffset 逐次记下（scrollDirAnchorY 带 8vp 死区、值会滞后，故另记原始
+   * 最新值）；点 ↓ 回首页时随页面 URL 一并交接，回来时滚回此处 */
+  private lastScrollY: number = 0;
+  /** r469：本实例要恢复的滚动位置（vp）：仅 ↓ 回程重开的实例由 navScrollY
+   * 带入，首次 onPageEnd 后 scrollTo 一次即清零，之后不再干预 */
+  private pendingRestoreScrollY: number = 0;
+  /** r471：↓ 回程恢复实例的虚拟历史链（URL 数组，旧→新）与当前指针：
+   * ptr 指向链中「当前页」那一项（初始 = 最后一项 = 落地页），返回时
+   * 逐级往小走；ptr < 0 表示本实例没有虚拟链（普通实例恒 -1，返回行为
+   * 与既有口径逐字一致）。仅恢复实例由 navChain 在 aboutToAppear 记入 */
+  private restoreChain: string[] = [];
+  private restorePtr: number = -1;
+  /** r471：虚拟链回退步刚发出的目标 URL：这步的 onPageEnd 落地后据它清
+   * WebView 真实历史（见 onPageEnd 的 r471 段）；非链步恒空 */
+  private chainStepTarget: string = '';
   /** 滚动方向锚点与当前认定方向：yOffset 单次波动很小（回弹/舍入/标题栏收起引起的视口变化），
    * 直接拿当前 y 跟上一次 y 比大小，会在一次滑动里反复翻转方向，标题栏高度动画被反复打断重播，
    * 看着就是顶部抖动。改成锚点 + 8vp 死区：只有朝反方向滚出 8vp 以上，才改认方向。 */
@@ -1882,9 +1908,99 @@ export struct BrowserLite {
     })
   }
 
+  /**
+   * r471：快照「当前页之前的后退链」（旧→新，最后一项 = 当前页），给 ↓
+   * 交接用。两段来源：
+   * - 虚拟段：本实例本身是 ↓ 回程恢复实例时，手里还有没退完的虚拟链
+   *   restoreChain[0..restorePtr]（最后一项是当初的落地页）；
+   * - 真实段：webController.getBackForwardEntries() 的 entries[0..
+   *   currentIndex]（同步 API；控制器未就绪等异常时整段取不到）。
+   * 合并规则：有虚拟段时，在真实段里找虚拟段最后一项（锚点）的最后一次
+   * 出现，真实段只取锚点之后的部分拼上——恢复后新点开的页面靠这部分接
+   * 上；链步回退会在真实段里留下「锚点页 + 倒序的链页」，锚点定位能把
+   * 倒序部分整段排除，不把链越接越错。无虚拟段时真实段即全链。真实段
+   * 取不到时退回虚拟段（恢复实例）或 [当前页]（普通实例）。
+   * 收尾不变式：最后一项必须是当前页（标签切换等场景真实段末项可能对
+   * 不上，补当前页）；相邻重复折叠（重定向/重载会留同址连排条目，留着
+   * 会让一次返回看起来没反应）；全链截断到最近 50 条（与自维护返回栈
+   * 同口径）。
+   */
+  private snapshotBackChain(): string[] {
+    let virtualSeg: string[] = [];
+    if (this.restorePtr >= 0 && this.restoreChain.length > 0) {
+      virtualSeg = this.restoreChain.slice(0, this.restorePtr + 1);
+    }
+    let realSeg: string[] = [];
+    try {
+      const list: webview.BackForwardList = this.webController.getBackForwardEntries();
+      const upto: number = Math.min(list.currentIndex, list.size - 1);
+      for (let i = 0; i <= upto; i++) {
+        const item: webview.HistoryItem = list.getItemAtIndex(i);
+        // 条目地址字段是 historyUrl（已提交地址，与 currentUrl 同源）；
+        // 为空时退回 historyRawUrl（原始请求地址）
+        const u: string = item.historyUrl && item.historyUrl.length > 0 ? item.historyUrl : item.historyRawUrl;
+        if (u && u.length > 0 && u !== 'about:blank') {
+          realSeg.push(u);
+        }
+      }
+    } catch (e) {
+      // 控制器未就绪等：真实段取不到，按只有虚拟段/当前页处理
+    }
+    let merged: string[] = [];
+    if (virtualSeg.length > 0 && realSeg.length > 0) {
+      const anchor: string = virtualSeg[virtualSeg.length - 1];
+      let cut: number = -1;
+      for (let i = realSeg.length - 1; i >= 0; i--) {
+        if (realSeg[i] === anchor) {
+          cut = i;
+          break;
+        }
+      }
+      merged = virtualSeg.concat(cut >= 0 ? realSeg.slice(cut + 1) : realSeg);
+    } else if (realSeg.length > 0) {
+      merged = realSeg;
+    } else {
+      merged = virtualSeg;
+    }
+    if (this.currentUrl !== 'about:blank' &&
+      (merged.length === 0 || merged[merged.length - 1] !== this.currentUrl)) {
+      merged.push(this.currentUrl);
+    }
+    const folded: string[] = [];
+    for (const u of merged) {
+      if (folded.length === 0 || folded[folded.length - 1] !== u) {
+        folded.push(u);
+      }
+    }
+    return folded.length > 50 ? folded.slice(folded.length - 50) : folded;
+  }
+
   /** 底部四个页签的动作（r54：书签换成标签，插在 更多 前面） */
   private handleBottomTabAction(index: number): void {
     if (index === 0) {
+      // r469：先把“离开时正在看的页面”交接出去——当前页 URL + 滚动位置
+      // （vp）。本实例随后的 popToRoot 会被销毁，r468 的回程只切回浏览
+      // 页签（起始页），用户得重新搜索；交接值由 MainTabs 在回程消费时
+      // 读走、按它重压一个 BrowserLite 直接回到这一页（消费见
+      // MainTabs.handleRootBack）。无痕模式不留交接（隐私优先，回程只
+      // 切页签）；空白页同样不交接。必须写在 popToRoot 之前，与信号同理。
+      const backUrl: string = (!this.incognito && this.currentUrl !== 'about:blank') ? this.currentUrl : '';
+      AppStorage.setOrCreate<string>('returnBrowserUrl', backUrl);
+      AppStorage.setOrCreate<number>('returnBrowserScrollY', backUrl.length > 0 ? Math.round(this.lastScrollY) : 0);
+      // r471：网页内历史链一并交接（恢复实例据它逐级回退，见
+      // snapshotBackChain）；无交接（无痕/空白页）时写空串防陈值残留。
+      // r472：浏览设置「回程带回历史链」关时同样写空串、不快照——恢复侧
+      // 拿到空链自然不启用虚拟链段，等同 r470（只回当前页）
+      AppStorage.setOrCreate<string>('returnBrowserChain',
+        backUrl.length > 0 && SettingsStore.getInstance().browserReturnChain ?
+          JSON.stringify(this.snapshotBackChain()) : '');
+      // r468：回首页前先自增 'goHomeDownloadsSignal' 武装一次性回程——
+      // MainTabs 消费信号后置 returnToBrowserArmed，用户在首页再侧滑
+      // 一下即切回浏览页签（消费链见 MainTabs.consumeGoHomeSignal）。
+      // 信号须写在 popToRoot 之前：压栈场景靠 Home 目标页 onShown 直读，
+      // 写晚了 onShown 会读到旧水位
+      const homeSignal: number = AppStorage.get<number>('goHomeDownloadsSignal') ?? 0;
+      AppStorage.setOrCreate<number>('goHomeDownloadsSignal', homeSignal + 1);
       NavStore.popToRoot();
     } else if (index === 1) {
       this.startGrab();
@@ -1928,6 +2044,8 @@ export struct BrowserLite {
       // 核心：系统弹窗的沉浸光感必须配在 Controller 的 systemMaterial 字段上！
       systemMaterial: new uiMaterial.ImmersiveMaterial({
         style: uiMaterial.ImmersiveStyle.THICK,
+        interactive: true,
+        lightEffect: { color: Theme.lightEffectColor() },
         applyShadow: false
       })
     });
@@ -2024,6 +2142,8 @@ export struct BrowserLite {
       maskColor: 'rgba(0, 0, 0, 0.22)',
       systemMaterial: new uiMaterial.ImmersiveMaterial({
         style: uiMaterial.ImmersiveStyle.THICK,
+        interactive: true,
+        lightEffect: { color: Theme.lightEffectColor() },
         applyShadow: false
       })
     });
@@ -2080,6 +2200,8 @@ export struct BrowserLite {
       maskColor: 'rgba(0, 0, 0, 0.22)',
       systemMaterial: new uiMaterial.ImmersiveMaterial({
         style: uiMaterial.ImmersiveStyle.THICK,
+        interactive: true,
+        lightEffect: { color: Theme.lightEffectColor() },
         applyShadow: false
       })
     });
@@ -2105,6 +2227,8 @@ export struct BrowserLite {
       maskColor: 'rgba(0, 0, 0, 0.22)',
       systemMaterial: new uiMaterial.ImmersiveMaterial({
         style: uiMaterial.ImmersiveStyle.THICK,
+        interactive: true,
+        lightEffect: { color: Theme.lightEffectColor() },
         applyShadow: false
       })
     });
@@ -2159,6 +2283,8 @@ export struct BrowserLite {
       maskColor: 'rgba(0, 0, 0, 0.22)',
       systemMaterial: new uiMaterial.ImmersiveMaterial({
         style: uiMaterial.ImmersiveStyle.THICK,
+        interactive: true,
+        lightEffect: { color: Theme.lightEffectColor() },
         applyShadow: false
       })
     });
@@ -2192,6 +2318,27 @@ export struct BrowserLite {
     MountTrace.append('aboutToAppear 开始');
     // r288 A6：把返回键处理闭包回注给宿主目标页（它的 onBackPressed 调本组件的 onBackPress）
     this.backHandlerSink(() => this.onBackPress());
+    // r469：↓ 回程重开的实例经 navScrollY 带回滚动位置（vp）：先记下，
+    // 首次 onPageEnd 后滚回去一次（见 onPageEnd 的恢复段）；普通入口恒空
+    const restoreY: number = parseInt(this.navScrollY, 10);
+    if (!isNaN(restoreY) && restoreY > 0) {
+      this.pendingRestoreScrollY = restoreY;
+    }
+    // r471：↓ 回程重开的实例经 navChain 带回网页内历史链（JSON URL 数组，
+    // 旧→新）：记下链、指针初始指向最后一项（落地页）；真实历史耗尽后
+    // 返回按链逐级退（见 onBackPress 的虚拟链段）。解析失败当没有——
+    // 返回行为退回 r470 口径（侧滑直接回首页）
+    if (this.navChain.length > 0) {
+      try {
+        const chain: string[] = JSON.parse(this.navChain) as string[];
+        if (Array.isArray(chain) && chain.length > 0) {
+          this.restoreChain = chain;
+          this.restorePtr = chain.length - 1;
+        }
+      } catch (e) {
+        // 忽略：链坏了就不带链
+      }
+    }
     // 顶栏的搜索引擎按钮显示当前引擎（设置页已不再放引擎选择）
     try {
       this.searchEngineName = SettingsStore.getInstance().searchEngineName;
@@ -2466,6 +2613,21 @@ export struct BrowserLite {
         this.loadUrlApp(prev);
         return true;
       }
+    }
+    // r471：↓ 回程恢复实例的虚拟历史链——真实历史（原生 + 上面的自维护
+    // 返回栈）都耗尽后，按链指针逐级回链上的前一页（新鲜 loadUrl 加载，
+    // 滚动位置不恢复）；指针到 0 才放行默认返回（pop 回首页，r470 往返
+    // 语义不变）。普通实例 restorePtr 恒 -1，不进此段。isGoingBack 与
+    // 返回栈回退同口径（防这次回退导航把离开的页面又压进返回栈）；
+    // chainStepTarget 记下目标，这步的 onPageEnd 落地后清 WebView 真实
+    // 历史——loadUrl 是新导航，不清的话刚离开的链页留在真实历史里，
+    // 下一次返回会被 accessBackward 抢先弹回它、链上来回跳
+    if (this.restorePtr > 0) {
+      this.restorePtr--;
+      this.isGoingBack = true;
+      this.chainStepTarget = this.restoreChain[this.restorePtr];
+      this.loadUrlApp(this.chainStepTarget);
+      return true;
     }
     return false;
   }
@@ -2869,6 +3031,11 @@ export struct BrowserLite {
           .onPageBegin((event: OnPageBeginEvent) => {
             // r254：新导航开始，网页加载进度复位到 0（进度条从头走）
             this.pageProgress = 0;
+            // r469：导航一开始就清上一页嗅探结果（口径与时机见 resetSniffForPage）；
+            // 原先只在 onPageEnd 清，新页加载期间角标与抓取列表全是旧页文件
+            if (event.url && event.url.length > 0) {
+              this.resetSniffForPage(event.url);
+            }
             // r400pre：自动重试期间用户转去别的页面了，别让内核一直停在临时 DoH 上；
             // 重试自己的那次导航（地址相同）不恢复
             if (this.dnsAutoRetryActive && event.url !== this.dnsAutoRetryUrl) {
@@ -2884,6 +3051,35 @@ export struct BrowserLite {
             // r254：页面加载完，进度条走满后隐藏（补 onProgressChange 万一没报 100 的情况）
             this.pageProgress = 100;
             this.syncCurrentUrl();
+            // r469：↓ 回程重开的页面：首次加载完滚回离开时的位置（vp，
+            // 与 onScroll 的 yOffset 同单位，scrollTo 直传）；先清零再滚，
+            // 只恢复这一次。页面重载后内容高度可能变（图片/广告迟到），
+            // 落点按当时的可滚范围钳制，大致位置而非像素级还原
+            if (this.pendingRestoreScrollY > 0) {
+              const restoreTargetY: number = this.pendingRestoreScrollY;
+              this.pendingRestoreScrollY = 0;
+              try {
+                this.webController.scrollTo(0, restoreTargetY);
+              } catch (e) {
+                // 忽略：控制器未挂载等，恢复失败不影响浏览
+              }
+            }
+            // r471：虚拟链回退步落地后清 WebView 真实历史（防下一次返回
+            // 被 accessBackward 弹回刚离开的链页，见 onBackPress 的虚拟
+            // 链段）。标记只认紧接着的这一次 pageEnd：落地地址与目标对得
+            // 上才清；对不上（链页重定向改址、或用户中途改去别页）就不
+            // 清、标记一并作废，退回真实历史优先的既有口径
+            if (this.chainStepTarget.length > 0) {
+              const stepTarget: string = this.chainStepTarget;
+              this.chainStepTarget = '';
+              if (sameUrl(this.currentUrl, stepTarget)) {
+                try {
+                  this.webController.clearHistory();
+                } catch (e) {
+                  // 忽略：清不掉不影响本次页面显示
+                }
+              }
+            }
             // r400pre：自动重试的页面打开成功了，悄悄把内核 DNS 恢复成用户设置（不弹提示）
             if (this.dnsAutoRetryActive && this.currentUrl === this.dnsAutoRetryUrl) {
               this.restoreDnsAfterAutoRetry();
@@ -3105,6 +3301,8 @@ export struct BrowserLite {
             // OnScrollEvent 带 yOffset（vp）：变大=向下滚，变小=向上滚。
             // 方向带 8vp 死区（见 scrollDirAnchorY）：单次 y 波动很小，直接比大小会反复翻转。
             const y: number = event.yOffset;
+            // r469：原始最新偏移逐次记下（↓ 回程交接用，见 lastScrollY）
+            this.lastScrollY = y;
             if (this.scrollDirDown) {
               if (y < this.scrollDirAnchorY - 8) {
                 this.scrollDirDown = false;
@@ -3605,6 +3803,33 @@ export struct BrowserLite {
     }
   }
 
+  /**
+   * r469：真正换到新页面时清掉上一页的嗅探结果（清哪些、什么口径不清与
+   * r221 一致：广告跳转/跟踪中间页不清、与正在嗅探的页面同页不清）。
+   * 调用点两个：onPageBegin（导航一开始就清——修“翻到新页后抓取列表/角标
+   * 先显示上一页文件、等新页加载完才换过来”）与 syncCurrentUrl（onPageEnd /
+   * SPA 的 onRefreshAccessedHistory 兜底，SPA 不触发 onPageBegin）。
+   * 每清一次页面代次 +1：导航前已排进 pendingMediaQueue、还没冲刷的旧页
+   * 上报按代次在冲刷时丢弃，不许串进新页列表。
+   */
+  private resetSniffForPage(url: string): void {
+    if (BrowserLite.isAdHopUrl(url) || BrowserLite.samePageUrl(url, this.sniffPageUrl)) {
+      return;
+    }
+    this.sniffGeneration++;
+    this.foundMediaLinks = [];
+    this.pageMaxVideoDuration = 0;
+    this.sniffLogSeen.clear();
+    this.domVideoSrcSeen.clear();
+    this.sniffLogCount = 0;
+    this.sniffSuppressedCount = 0;
+    this.sniffSummaryLogged = false;
+    this.subFailCount = 0;
+    this.adBlockCount = 0;
+    this.adBlockLogged = 0;
+    this.sniffPageUrl = url;
+  }
+
   /** 页面加载完后用控制器拿真实地址，同步地址栏和标签页（站内跳转后地址栏会变） */
   private syncCurrentUrl(): void {
     try {
@@ -3635,19 +3860,9 @@ export struct BrowserLite {
       this.isGoingBack = false;
       // r221 换页面了：广告跳转/跟踪中间页不清空嗅探记录（回到原站还能抓到主视频）；
       // 回到正在嗅探的那个页面也不清；真正换到别的页面才清（修 hotntubes 主视频被清掉）。
-      if (!BrowserLite.isAdHopUrl(url) && !BrowserLite.samePageUrl(url, this.sniffPageUrl)) {
-        this.foundMediaLinks = [];
-        this.pageMaxVideoDuration = 0;
-        this.sniffLogSeen.clear();
-        this.domVideoSrcSeen.clear();
-        this.sniffLogCount = 0;
-        this.sniffSuppressedCount = 0;
-        this.sniffSummaryLogged = false;
-        this.subFailCount = 0;
-        this.adBlockCount = 0;
-        this.adBlockLogged = 0;
-        this.sniffPageUrl = url;
-      }
+      // r469：清的动作抽到 resetSniffForPage 与 onPageBegin 共用（导航一开始
+      // 就清，不再等本页 onPageEnd）；这里保留作 SPA 跳转等的兜底，口径不变。
+      this.resetSniffForPage(url);
       // 记下访问过的 host（返回导航放行用）
       const visitedHost: string = hostOf(this.currentUrl);
       if (visitedHost.length > 0) {
@@ -3994,9 +4209,11 @@ export struct BrowserLite {
     if (!this.effectiveCaptureEnabled()) {
       return;
     }
-    // 同一地址已在队列里等主线程：只补记新信息（后到的那次可能带上了请求头或清单正文）
+    // 同一地址已在队列里等主线程：只补记新信息（后到的那次可能带上了请求头或清单正文）。
+    // r469：队列里那条若是上一页代次的（还没冲刷就翻了页），不合并——它冲刷时
+    // 会被整条丢弃，本条按新页上报重新入队
     const queued: PendingMedia | undefined =
-      this.pendingMediaQueue.find((it: PendingMedia) => it.url === url);
+      this.pendingMediaQueue.find((it: PendingMedia) => it.url === url && it.gen === this.sniffGeneration);
     if (queued) {
       if (fromDom) {
         queued.domVideo = true;
@@ -4012,7 +4229,7 @@ export struct BrowserLite {
       }
       return;
     }
-    this.pendingMediaQueue.push({ url, type, headers: headersJson, playlist: playlistText, contentType, domVideo: fromDom });
+    this.pendingMediaQueue.push({ url, type, headers: headersJson, playlist: playlistText, contentType, domVideo: fromDom, gen: this.sniffGeneration });
     if (this.mediaDialogScheduled) {
       return;
     }
@@ -4022,6 +4239,11 @@ export struct BrowserLite {
       const queue: PendingMedia[] = this.pendingMediaQueue;
       this.pendingMediaQueue = [];
       for (const item of queue) {
+        // r469：入队后翻了页（代次已变）→ 上一页迟到的上报，整条丢弃，
+        // 不写 foundMediaLinks、不记捕获库、不合并进正开着的抓取列表
+        if (item.gen !== this.sniffGeneration) {
+          continue;
+        }
         const pendingUrl: string = item.url;
         const pendingType: string = item.type;
         const pendingHeaders: string = item.headers;
@@ -4214,7 +4436,19 @@ export struct BrowserLite {
       isVideoLink(item.link) && item.link.isM3u8 === link.isM3u8 && grabVideoKey(item.link.url) === key);
     if (idx >= 0) {
       const cur: GrabItem | undefined = this.grabItems[idx];
-      if (!cur || grabVideoScore(link) < grabVideoScore(cur.link)) {
+      if (!cur) {
+        return;
+      }
+      // r465：同 key 且双方都是 HLS 时改按 r464 主选规则保优（真实时长→画质→
+      // 评分），不再按旧评分——旧评分里主清单吃 3600 秒兜底时长，弹窗打开
+      // 期间后嗅到的高画质变体会压不过主清单、★ 落错档（r464 记账留的尾巴）。
+      // 同分仍替换（新地址签名更新鲜），与非 HLS 分支的原口径一致；非 HLS
+      // 比较逐字保持旧评分。
+      if (link.isM3u8 && cur.link.isM3u8) {
+        if (hlsPrimaryCompare(link, cur.link) < 0) {
+          return;
+        }
+      } else if (grabVideoScore(link) < grabVideoScore(cur.link)) {
         return;
       }
       // 新地址分一样或更高都替换（同分时新地址更新鲜，旧的签名可能已过期）：保留原来的勾选状态
@@ -4316,23 +4550,8 @@ export struct BrowserLite {
               this.closeTab(idx);
             }
           }
-          // r395：点下载直接回首页「下载中」看新任务（r394 是按返回才跳，
-          // 用户澄清要点击即跳）：先经既有分段请求桥让 HomeTab 切到
-          // 「下载中」（homeSegmentRequestIndex=0 + homeSegmentRequestSignal
-          // 自增），再自增 goHomeDownloadsSignal；最后 NavStore.pop()
-          // 弹掉本压栈页，露出页签宿主。信号须在 pop 之前发，
-          // 顺序与 r394 的返回分支一致。
-          // r396：消费端改时序——r395 真机上 @Watch 在 Home 被本页盖住时
-          // 写入信号被吸收、页签没切过去；改由 MainTabs 在 Home 目标页
-          // onShown 直读信号消费切页签，HomeTab 在 onHomeShown 补消费
-          // 分段请求。本处发信号 + 弹页的动作不变，只多一行链路日志。
-          AppStorage.setOrCreate<number>('homeSegmentRequestIndex', 0);
-          const segSignal: number = AppStorage.get<number>('homeSegmentRequestSignal') ?? 0;
-          AppStorage.setOrCreate<number>('homeSegmentRequestSignal', segSignal + 1);
-          const homeSignal: number = AppStorage.get<number>('goHomeDownloadsSignal') ?? 0;
-          AppStorage.setOrCreate<number>('goHomeDownloadsSignal', homeSignal + 1);
-          logInfo('GoHome dispatch jump');
-          NavStore.pop();
+          // r467：用户定版——点下载只关弹窗、留在当前浏览器页，不再跳首页；
+          // r395 的点击即跳与 r466 的 popToRoot 跳转均已作废，整套跳转删除。
         },
         // r192 M-51：导出链接清单（不关弹窗，导完继续选）
         onExport: () => {
@@ -4914,6 +5133,9 @@ export struct BrowserLite {
   /** 嗅探记录属于哪个页面（抓到视频时的 currentUrl）：广告跳转/跟踪中间页不清空记录，
    * 回到这个页面也不清；真正换到别的页面才清（r221 修 hotntubes 主视频被广告跳转清掉） */
   private sniffPageUrl: string = '';
+  /** r469：嗅探页面代次——resetSniffForPage 每清一次 +1；嗅探上报排队时
+   * 带上当时的代次，冲刷时与当前代次不符的（上一页迟到的上报）整条丢弃 */
+  private sniffGeneration: number = 0;
   /** 正在后台拉清单正文的 m3u8 地址（去重，别对同一地址重复拉；最多 3 条并发） */
   private playlistFetchInFlight: Set<string> = new Set<string>();
   /** 本页 <video> 里最长的时长（秒）：用来判断抓到的清单是正片还是广告/预览 */
@@ -5118,6 +5340,10 @@ export struct BrowserLite {
    *   靠这个补漏，比只等 XHR/fetch 钩子可靠。
    */
   private probePageAfterLoad(): void {
+    // r469：记下探测发起时的页面——runJavaScript 的结果异步回来，若期间已
+    // 翻页，结果是上一页的（资源计时/<video> 时长），整段丢弃，别把旧页
+    // 媒体与时长串进新页（与 scheduleDomVideoCollect 的同款守卫）
+    const urlAtProbe: string = this.currentUrl;
     const js: string = `(function(){var r={t:'',b:'',u:[],v:[]};try{r.t=document.title||'';}catch(e){}` +
       `try{r.b=document.body?document.body.innerText.slice(0,400):'';}catch(e){}` +
       `try{var l=performance.getEntriesByType('resource')||[];for(var i=0;i<l.length;i++){var u=l[i].name||'';` +
@@ -5141,6 +5367,11 @@ export struct BrowserLite {
       `return JSON.stringify(r);})()`;
     try {
       this.webController.runJavaScript(js).then((raw: string) => {
+        // r469：探测结果回来时已经翻页 → 是上一页的数据，整段丢弃（新页
+        // 自己 onPageEnd 时会重新探测）
+        if (this.currentUrl !== urlAtProbe) {
+          return;
+        }
         // ArkWeb 的 runJavaScript 会把字符串结果再包一层引号并转义（"{\"t\":…}"），
         // 直接 JSON.parse 得到的是一个字符串而不是对象——之前 r93 的自动切 UA 就是栽在这里，
         // 解析失败直接 return，Google 的“浏览器已不再受支持”永远识别不到。先解开这层再解析。

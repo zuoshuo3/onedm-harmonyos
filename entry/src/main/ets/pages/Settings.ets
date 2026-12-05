@@ -58,6 +58,8 @@ export struct Settings {
   @State browserRealUa: boolean = false;
   /** 安全 DNS（DoH）：绕开域名被拦/DNS 污染导致的 ERR_CONNECTION_REFUSED */
   @State secureDns: boolean = false;
+  /** r472：↓ 回程带回历史链开关（SettingsStore.browserReturnChain 的镜像）；r473 默认关 */
+  @State browserReturnChain: boolean = false;
   // 下载
   @State maxThreads: number = 4;
   @State maxParallelTasks: number = 3;
@@ -105,6 +107,14 @@ export struct Settings {
   @State autoMoveOnComplete: boolean = true;
   /** r192 M-53：字幕自动随片下载 */
   @State autoDownloadSubtitles: boolean = true;
+  /** r491：全局下载限速（绑 SettingsStore.aria2MaxOverallDownloadLimitKBps，
+   * 经 Aria2 通道下发 max-overall-download-limit；开关关 = 0 不限） */
+  @State globalLimitOn: boolean = false;
+  @State globalLimitText: string = '1024';
+  /** r491：下载后按类型分类 */
+  @State categorizeByType: boolean = false;
+  /** r491：下载后自动解压 ZIP */
+  @State autoUnzipZip: boolean = false;
   @State downloadLocation: string = 'public';
   @State downloadDirPathText: string = '';
   @State siteLimitDomain: string = '';
@@ -214,6 +224,7 @@ export struct Settings {
     this.cloudflareFix = s.cloudflareFix;
     this.browserRealUa = s.browserRealUa;
     this.secureDns = s.secureDns;
+    this.browserReturnChain = s.browserReturnChain;
     this.maxThreads = s.maxThreads;
     this.maxParallelTasks = s.maxParallelTasks;
     this.wifiOnly = s.wifiOnly;
@@ -227,6 +238,10 @@ export struct Settings {
     this.advanceDownloadMethod = s.advanceDownloadMethod;
     this.autoMoveOnComplete = s.autoMoveOnComplete;
     this.autoDownloadSubtitles = s.autoDownloadSubtitles;
+    this.globalLimitOn = s.aria2MaxOverallDownloadLimitKBps > 0;
+    this.globalLimitText = `${s.aria2MaxOverallDownloadLimitKBps > 0 ? s.aria2MaxOverallDownloadLimitKBps : 1024}`;
+    this.categorizeByType = s.categorizeByType;
+    this.autoUnzipZip = s.autoUnzipZip;
     this.downloadLocation = s.downloadLocation;
     this.refreshDownloadDirPath();
     this.siteLimits = [];
@@ -476,6 +491,31 @@ export struct Settings {
             this.autoDownloadSubtitles = v;
           })
           Text('非 MP4 的视频下完自动转成 MP4，并删除原文件；转码失败保留原文件。').fontSize(12).fontColor(Theme.muted())
+          // r491：全局下载限速（经 Aria2 通道下发 max-overall-download-limit，
+          // 与 Aria2 设置页的同名字段是同一个值；对新启动的下载生效）
+          this.toggleRow('下载限速', this.globalLimitOn, (v: boolean) => {
+            this.globalLimitOn = v;
+          })
+          if (this.globalLimitOn) {
+            Text('全局限速（KB/s）').fontSize(15).fontColor(Theme.text())
+            TextInput({ text: this.globalLimitText, placeholder: '1024' }).height(44).borderRadius(22).padding({ left: 16, right: 16 })
+              .type(InputType.Number)
+              .onChange((value: string) => {
+                this.globalLimitText = value;
+              })
+              .onSubmit(() => {
+                this.autoSave();
+              })
+            Text('对新启动的下载生效；单个任务的限速在任务长按菜单或详情页里设置。').fontSize(12).fontColor(Theme.muted())
+          }
+          // r491：下载后按类型分类（只作用于新完成的文件，历史文件不搬动）
+          this.toggleRow('下载后按类型分类（移入 视频/图片/音频/文档/压缩包/其他 子文件夹）', this.categorizeByType, (v: boolean) => {
+            this.categorizeByType = v;
+          })
+          // r491：下载后自动解压 ZIP（文案写明只做 ZIP）
+          this.toggleRow('下载后自动解压 ZIP（仅 .zip，解压到同名文件夹）', this.autoUnzipZip, (v: boolean) => {
+            this.autoUnzipZip = v;
+          })
         }.padding(12).backgroundColor(Theme.surface()).borderRadius(8).alignItems(HorizontalAlign.Start)
 
         Text('启动时检测剪贴板').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text())
@@ -851,6 +891,11 @@ export struct Settings {
             '改完返回浏览器即生效；如果换成 DoH 后某些国内站点变慢，把它关掉即可。')
             .fontSize(12)
             .fontColor(Theme.muted())
+          // r472：回程历史链开关——开（默认）= 点 ↓ 时把网页内后退链一并
+          // 交接、恢复后侧滑逐级退链；关 = 只恢复当前页、侧滑直接回首页
+          this.toggleRow('回程带回历史链', this.browserReturnChain, (v: boolean) => {
+            this.browserReturnChain = v;
+          })
         }.padding(12).backgroundColor(Theme.surface()).borderRadius(8).alignItems(HorizontalAlign.Start)
 
         Text('搜索引擎与主页').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text())
@@ -1378,6 +1423,7 @@ export struct Settings {
     s.cloudflareFix = this.cloudflareFix;
     s.browserRealUa = this.browserRealUa;
     s.secureDns = this.secureDns;
+    s.browserReturnChain = this.browserReturnChain;
     s.maxThreads = this.maxThreads;
     s.maxParallelTasks = this.maxParallelTasks;
     s.wifiOnly = this.wifiOnly;
@@ -1394,6 +1440,14 @@ export struct Settings {
     s.advanceDownloadMethod = this.advanceDownloadMethod;
     s.autoMoveOnComplete = this.autoMoveOnComplete;
     s.autoDownloadSubtitles = this.autoDownloadSubtitles;
+    s.aria2MaxOverallDownloadLimitKBps = this.globalLimitOn
+      ? Math.max(0, parseInt(this.globalLimitText, 10) || 0) : 0;
+    // r491 追记：同一数值同步给 SpeedLimiter 的全局限速字段——非 aria2 的
+    // ArkTS 分段/单次下载与 HLS 兜底路径读的是它；一个开关管全部下载路径，
+    // 两条通道各自只被对应路径读，不会叠加
+    s.speedLimitKBps = s.aria2MaxOverallDownloadLimitKBps;
+    s.categorizeByType = this.categorizeByType;
+    s.autoUnzipZip = this.autoUnzipZip;
     s.downloadLocation = this.downloadLocation;
     s.adblockEnabled = this.adblockEnabled;
     s.blockPopups = this.blockPopups;

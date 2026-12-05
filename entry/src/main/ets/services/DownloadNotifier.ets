@@ -116,6 +116,16 @@ export class DownloadNotifier {
     this.notificationIds.delete(taskId);
   }
 
+  /** r491：定时任务到点自动开始的提醒（点击进任务详情，口径同失败通知） */
+  async notifyScheduledStart(taskId: string, fileName: string): Promise<void> {
+    const settings: SettingsStore = SettingsStore.getInstance();
+    if (!settings.notificationsEnabled) {
+      return;
+    }
+    await this.publish(taskId, fileName, '定时下载已开始', false, false, 'openDetails');
+    this.notificationIds.delete(taskId);
+  }
+
   /** 下载失败通知 */
   async notifyFailed(taskId: string, fileName: string, reason: string): Promise<void> {
     const settings: SettingsStore = SettingsStore.getInstance();

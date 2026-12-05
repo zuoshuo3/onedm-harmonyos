@@ -31,7 +31,7 @@ import util from '@ohos.util';
 import { BusinessError } from '@ohos.base';
 import { logInfo, logWarn } from '../utils/Logger';
 import { WebViewFetcher } from './WebViewFetcher';
-import { ERR_WEBVIEW_UNAVAILABLE, isWebViewUnavailableError } from '../utils/HttpClient';
+import { isWebViewUnavailableError, ERR_WEBVIEW_UNAVAILABLE } from '../utils/HttpClient';
 
 interface CdpTarget {
   url: string;
@@ -107,7 +107,7 @@ export class CdpFetcher {
     // Referer 是嵌套页地址，我方之前带的是主页面地址，所以连 <video> 媒体加载也被 403
     // （r244 日志）。用 CDP 的 Network.setExtraHTTPHeaders 把 Referer 改成嵌套页地址，
     // 再触发加载。找不到嵌套页时不改（和原来一样）。
-    const embedReferer: string = await CdpFetcher.findEmbedReferer();
+    const embedReferer: string = await CdpFetcher.findEmbedReferer(c);
     if (embedReferer.length > 0 && embedReferer !== referer) {
       try {
         const params: string = '{"headers":{"Referer":' + JSON.stringify(embedReferer) + '}}';
@@ -169,11 +169,7 @@ export class CdpFetcher {
    * 找不到返回 ''。runJavaScript 的返回值是 JSON 编码的字符串（带引号、转义），按
    * NavWebFetcher 的做法解码；不用 JSON.parse（ArkTS 禁 unknown）。
    */
-  private static async findEmbedReferer(): Promise<string> {
-    const c: webview.WebviewController | null = WebViewFetcher.getWebController();
-    if (!c) {
-      return '';
-    }
+  private static async findEmbedReferer(c: webview.WebviewController): Promise<string> {
     const js: string = '(function(){try{' +
       'var f=document.getElementsByTagName(\'iframe\');' +
       'for(var i=0;i<f.length;i++){var s=f[i].src||\'\';' +

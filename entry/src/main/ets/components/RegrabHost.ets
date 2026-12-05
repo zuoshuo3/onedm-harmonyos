@@ -32,6 +32,12 @@ export type RegrabFn = (referer: string, oldUrl: string) => Promise<RegrabResult
  * DOM 读源脚本：与 BrowserLite.collectDomVideoSources 的脚本同源——
  * 每个 <video> 取 currentSrc/src，其内 <source> 取 src，同源 iframe 也扫。
  * 返回 JSON 字符串数组（未过滤，过滤与解包在 ArkTS 侧做，与浏览器侧同口径）。
+ *
+ * r474 追加一层页面文本扫描：有些站的播放器把 m3u8 清单地址写在页面
+ * 脚本/JSON 里、<video> 上读不到（blob 播法），故再扫一遍整页 innerHTML
+ * 里明文出现的 http(s) 地址，去查询串后以 .m3u8 结尾的并入同一候选数组
+ * （innerHTML 序列化会把 & 写成 &amp;，先还原再交回）。类型过滤仍在
+ * ArkTS 侧 parseCandidates 做，非 m3u8 任务不会收到这批候选。
  */
 const REGRAB_DOM_SCRIPT: string = `(function(){var out=[];` +
   `function scan(d){try{var vs=d.querySelectorAll('video');` +
@@ -45,6 +51,14 @@ const REGRAB_DOM_SCRIPT: string = `(function(){var out=[];` +
   `scan(document);` +
   `try{var frs=document.querySelectorAll('iframe');` +
   `for(var k=0;k<frs.length;k++){try{var fd=frs[k].contentDocument;if(fd)scan(fd);}catch(e){}}}catch(e){}` +
+  `try{var html=document.documentElement.innerHTML||'';var pos=0;` +
+  `while(true){var hs=html.indexOf('http',pos);if(hs<0){break;}` +
+  `var he=hs;while(he<html.length){var hc=html.charAt(he);` +
+  `if(hc===' '||hc==='"'||hc==="'"||hc==='<'||hc==='>'||hc===String.fromCharCode(92)){break;}he++;}` +
+  `var hu=html.substring(hs,he).split('&amp;').join('&');` +
+  `var hp=hu.split('?')[0].split('#')[0].toLowerCase();` +
+  `if((hu.indexOf('http://')===0||hu.indexOf('https://')===0)&&hp.endsWith('.m3u8')){out.push(hu);}` +
+  `pos=he>hs?he:hs+4;}}catch(e){}` +
   `return JSON.stringify(out);})()`;
 
 /** 去掉查询串与锚点 */
@@ -226,6 +240,10 @@ export struct RegrabHost {
     } catch (e) {
       urls = [];
     }
+    // r474：候选类型与任务旧链对齐——旧链（去查询串）以 .m3u8 结尾时只认
+    // .m3u8 候选；旧链是 mp4 时保持 r401 口径一字不变（只认 .mp4 /
+    // /media/mp4/）。两边互不串味：mp4 任务不会拿到 m3u8、反之亦然。
+    const oldIsM3u8: boolean = rgStripQuery(this.oldUrl).toLowerCase().endsWith('.m3u8');
     const out: string[] = [];
     for (const rawUrl of urls) {
       const url: string = (rawUrl ?? '').trim();
@@ -233,7 +251,8 @@ export struct RegrabHost {
         continue;
       }
       const lowerPath: string = url.toLowerCase().split('?')[0].split('#')[0];
-      const isVideoFile: boolean = lowerPath.endsWith('.mp4') || url.toLowerCase().includes('/media/mp4/');
+      const isVideoFile: boolean = oldIsM3u8 ? lowerPath.endsWith('.m3u8')
+        : (lowerPath.endsWith('.mp4') || url.toLowerCase().includes('/media/mp4/'));
       if (!isVideoFile) {
         continue;
       }

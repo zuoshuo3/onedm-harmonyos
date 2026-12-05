@@ -11,6 +11,7 @@
  * 内容根保持透明，不要自己再铺 background/backgroundBlurStyle（会盖住材质）。
  */
 import { uiMaterial } from '@kit.ArkUI';
+import { Theme } from '../services/Theme';
 
 @CustomDialog
 export struct GlassDialog {
@@ -37,11 +38,15 @@ export struct GlassDialog {
   }
 }
 
-/** 方便调用方直接拿到一个非空的材质实例（用于 Controller 的 systemMaterial 选项） */
+/** 方便调用方直接拿到一个非空的材质实例（用于 Controller 的 systemMaterial 选项）。
+ * r484：本构造带 interactive，原先没写 lightEffect（默认白光）——补主题分色，
+ * 与 Theme 工厂同口径（浅蓝深白，见 Theme.lightEffectColor）。每次调用现造
+ * 实例、无缓存，取色即构造时的当前主题。 */
 export function glassDialogMaterial(): uiMaterial.ImmersiveMaterial {
   return new uiMaterial.ImmersiveMaterial({
     style: uiMaterial.ImmersiveStyle.REGULAR,
     interactive: true,
+    lightEffect: { color: Theme.lightEffectColor() },
     applyShadow: true
   });
 }

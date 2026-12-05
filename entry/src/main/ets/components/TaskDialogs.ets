@@ -52,6 +52,113 @@
  * 图对象 id 与 DOM 赢家逐一同序对应。图文收尾后、交付前发这一枪：按对象 id
  * 匹配（对不上按序位兜底）把赢家地址换成 url_list[0]，恰落一行 cleanapi
  * 日志；该通道不稳定（风控时 403），任何失败静默回退 DOM 水印地址、照旧交付。
+ * r496：抖音解析修复——新版分享页 SSR 不再内嵌作品数据、详情靠页面 JS 调
+ * 带签名接口（服务端实测无签名直调全灭，跟跳失败也不再判死，见 ShareParser
+ * 文件头）。隐藏 Web 改「完整渲染等待」：轮询间隔 800→500ms；视频轨（目标
+ * 地址带 /video/、或已认出 video 页、或已有 video 元素）渲染等待上限 12 秒，
+ * 到点那一轮仍走完整旧提取（视频 / 性能探针 / 图文门）兜底、再失败；轮询
+ * 脚本新增 text（页面可见文本前 200 字），页面自渲染的错误文本（错误标记
+ * 清单见 spDouyinErrorMarker）连续两轮命中且无任何媒体时，落 pageText 日志
+ * 并带该文本报错，不再干等超时；每次提取落一行 ShareParse douyin render
+ * hit=video / data / error / timeout 定性。图文轨的 25 秒总截止与 15 秒
+ * 最佳快照阀门不变。
+ * r498：小红书解析本体修复——短链落点已变成 rednote.com 的前端渲染页，
+ * 纯 HTTP 抠 __INITIAL_STATE__ 拿不到数据（r497 真机：识别命中后报「未
+ * 找到笔记数据」）。照抖音两段式迁移：ShareParser 的 HTTP 路线降为首试，
+ * 未命中由 HomeTab 把落点页交本弹窗的隐藏 Web（与抖音共用同一常驻 Web /
+ * 控制器）渲染提取——独立的 xhs* 状态与轮询（XHS_POLL_SCRIPT，桌面 UA，
+ * 500ms 一探、12 秒上限），视频笔记取 <video> 直链、图文笔记取过滤后
+ * 的 DOM 图集，页面自渲染错误文本连续两轮命中按页错收尾；每次提取落
+ * 一行 ShareParse xhs render hit=video / images / error / timeout 定性
+ * （timeout 带 stage=no-render / no-media 分清「页面没渲染出来」与「渲
+ * 染了没提取到」）。抖音轨的字段、脚本与判定逐字未动；因两轨共用 Web，
+ * 两个提取入口各自在开工时显式设回本轨 UA（抖音微信 UA / 小红书桌面
+ * UA），防先后两次解析串味（抖音侧设的是与挂载时同一个值，行为不变）。
+ * r500：小红书 Web 轨两件事。一、图片收紧到笔记本体：过滤改走
+ * ShareParser.xhsFilterImages 的路径围栏（剔 /comment/ 评论图、只留
+ * notes_ / note_ 段本体图），poll 日志加 dropped 数核对。二、多实况
+ * 笔记收齐整组视频：r499 只认第一个 video 元素 + 第一条 perf，页面只
+ * 自动播第一张实况，另外几张的视频从没被请求过、自然拿不到。轮询脚本
+ * 改为枚举全部 video 元素（含 data 属性里的潜伏地址）与全部 perf 条
+ * 目；DOM 里仍凑不齐时用 XHS_NEXT_SLIDE_SCRIPT 脚本驱动轮播翻页逐张
+ * 收集（翻页后无新视频再补点一次唤醒），收集状态机见 driveXhsCollection；
+ * 混合收尾要等收集结束（拿满 / 翻不动 / 轮数耗尽），12 秒上限仍按当时
+ * 最佳快照交付。抖音轨与小红书 HTTP 首试未动。
+ * r501：小红书多实况视频改走「渲染页内存数据」——r500 真机三次运行同
+ * 构定性：围栏已通（每日梗图 kept=8、厦门实况 kept=3 dropped=7~8），
+ * 但翻页收集卡死：脚本翻页确实拨动了轮播（新 slide 的 video 元素出
+ * 现），新 slide 的视频却始终不产生新的 perf 条目，补点唤醒也没用，
+ * 最终 collect blocked、只交付 1 视频 + 3 图。页面自己的详情数据里
+ * 必然有全部实况的视频地址（页面要靠它知道每张是不是实况、动图在
+ * 哪），HTTP 首试拿不到 __INITIAL_STATE__ 是因为原始 HTML 没内嵌，
+ * 但渲染后 WebView 的 JS 上下文里这份状态大概率已生成。故轮询脚本
+ * 新增内存探针（见 XHS_POLL_SCRIPT 的 r501 注）：每轮把全局状态对象
+ * 序列化扫视频地址，作为新来源追加进 collectXhsVideos 的合并池（元
+ * 素→潜伏→perf→内存），poll 日志带 stateVids / stateHit 两字段定
+ * 性这条路通不通；内存拿齐即跳过翻页直接组装，拿不齐仍走 r500 的
+ * 翻页 + blocked 退化，围栏与翻页逻辑逐字未动。
+ * r502：修 r501 的收获环节——探针本身是通的（真机第二轮
+ * stateVids=6、stateHit=INITIAL_STATE，3 实况 × 2 个版本量级吻合），
+ * 但 6 条一条都没进池：state 地址唯一的并入点在 collectXhsVideos
+ * 里，而它只在 xhsPendingMixed 置位后才被调用；探到 state 的那轮还
+ * 没有视频命中、kept=0，收获没被调用，下一轮状态对象已被页面水合
+ * 消费（stateHit=-），第四轮 perf 命中置 pending 后再 collect 时
+ * state 已空，全程无 collect +state 日志。修法：state 并入从
+ * collectXhsVideos 拆出为 harvestXhsStateVideos，pollXhsWeb 每轮
+ * 无条件调用（探到的当轮落袋）；并入逻辑抽成 pushXhsLiveVideo 与
+ * collect 共用；收获带拒绝记账（non-http / path-dup / key-dup），
+ * 输（脚本回传地址数组、parseXhsWebData 回填）与收集池的跨轮累积
+ * 本身经核查无误，围栏 / 翻页 / 抖音 / HTTP 首试未动。
+ * r506：新增推特 Web 渲染兜底轨（tw* 状态 / TW_POLL_SCRIPT /
+ * extractTwViaWeb / pollTwWeb，与小红书轨同构、共用同一常驻 Web）：
+ * syndication 对墓碑 / 404 的推文不发数据（已删 / 上锁 / 敏感内容同
+ * 待遇），但这类推文在带用户登录态的浏览器里能正常播放（真机实证：
+ * hot_778 墓碑推文复制到内置浏览器可播；隐藏 Web 与浏览器共用同一
+ * cookie 存储，抖音 / 小红书轨已证实）。触发只认 tombstone /
+ * not-found 两类 miss（分流在 HomeTab）。UA 用浏览器默认口径
+ * （SettingsStore 的有效 UA，即入口应用级默认 UA，不用桌面 UA）；
+ * X 对敏感推文先盖一层确认（要点击「显示 / 查看」才露媒体），轮询
+ * 脚本探到拦截层就报 reveal，ArkTS 侧发一次 TW_REVEAL_SCRIPT 点掉
+ * （落 tw web reveal clicked 定性）；媒体收集三路——video 元素直
+ * 链、perf 里 video.twimg.com 的地址（MP4 优先，只有 HLS 时收
+ * master 清单）、页面 script 文本扫描（推文数据内嵌的 JSON 里躺着
+ * 全部 MP4 变体，与 r501 内存探针同理），图片认 pbs.twimg.com/media
+ * 走 orig 原图；收集范围优先圈在第一个 article（主推文）内，防回
+ * 复区媒体混入。组装在 ShareParser.twitterWebResult。兜底也失败时
+ * 用 TW_WEB_FAIL_MESSAGE 收尾（说明网页端也取不到），不退回泛化
+ * 解析失败。抖音 / 小红书轨与 HTTP 首试逐字未动。
+ * r507：修推特 Web 兜底的敏感拦截层处理（r506 真机定性）——gate=
+ * sensitive 被探到，但全程没有 reveal clicked 行、poll#7 在 gate 还盖
+ * 着时以 hit=images n=1 收尾：交付的是警告的模糊占位图、标题是警告文
+ * 案本身（假成功）。根因在轮询脚本的探钮口径：reveal 只认 button /
+ * [role=button] / a 里 textContent 与标签精确相等的元素，中文 X 网页
+ * 的「查看」钮不是这个形态（多为无 role 的 div / span 叶子），探不到
+ * → ArkTS 侧点击根本没发出去。本版：① 探钮放宽为两段——先按原口径
+ * 找 button 类，再扫 div / span 叶子元素（文本与标签精确相等且子元素
+ * 不超过 1 个），探到的钮文案经 btn 字段回传、每轮落一行 reveal
+ * probe 定性；点击脚本同口径放宽（命中叶子时经 closest 归到最近
+ * 的可点祖先、只派发一次），返回 clicked:<文案>；脚本回 none（钮
+ * 还没长出来）时下一轮可重试，
+ * 不再一锤定音。② gate（sensitive / login）在场禁止一切成功收尾：
+ * 不组装、不更新最佳快照、不走页错收尾，只继续点钮与轮询；12 秒上
+ * 限 gate 还在 → 按 gate 类别给专用失败文案收尾（settle reason 带
+ * blocked-gate-<gate>），15 秒硬截止同口径。gate 解除后按原口径收
+ * 集收尾——占位图问题由此根治（gate 在场根本不交付）。③ 轮询顺带
+ * 探页面登录态（auth 字段：账号切换钮 / 底部栏个人页链接判
+ * logged-in，/login 链接判 logged-out），poll 行带 auth= 定性隐藏
+ * Web 与浏览器是否同会话——代码层面隐藏 Web 是普通 Web 组件、没开
+ * incognitoMode，与浏览器同 profile，本版不改、只探。另同版小修：
+ * 解析框剪贴板预填首次读到 empty 时隔 600ms 重试一次（疑弹窗刚出
+ * 现窗口未聚焦读空），两次结果都落日志；has-text / no-link 不重试。
+ * r509：登录墙定性收尾（r508 真机日志）——墓碑推文兜底时 gql 侧
+ * session=absent（应用 Web 存储里没存 x.com 会话），Web 轨 auth 全程
+ * logged-out、gate=sensitive 全程在场、reveal probe 恒 btn=-：未登
+ * 录视角的敏感警告只有「需要登录」文案、根本没有钮可点（probe 空
+ * 转是正确现象）；gate 封堵本身已验通（25 轮不假收尾）。本版只加
+ * 提前收尾：auth=logged-out 连 3 轮且（gate 在场或本轮毫无媒体信
+ * 号）→ 立即以登录引导文案收尾（reason=blocked-login-wall），不再
+ * 空转满 12 秒；已登录仍被 gate 挡、auth 探不到两路逐字保留 r507 /
+ * r508 口径。gql / syndication / TwitterResolver / 剪贴板均未动。
  */
 import promptAction from '@ohos.promptAction';
 import pasteboard from '@ohos.pasteboard';
@@ -61,7 +168,8 @@ import fs from '@ohos.file.fs';
 import common from '@ohos.app.ability.common';
 import { WebNetErrorList } from '@ohos.web.netErrorList';
 import { Theme } from '../services/Theme';
-import { ShareParseResult, ShareCandidate, DouyinWebData, ShareParser, ShareCaptionTrack } from '../services/ShareParser';
+import { ShareParseResult, ShareCandidate, DouyinWebData, XhsWebData, XhsWebImage, XhsWebVideo, XhsFilterResult, TwWebData, TwWebImage, ShareParser, ShareCaptionTrack } from '../services/ShareParser';
+import { SettingsStore, DEFAULT_USER_AGENT } from '../services/SettingsStore';
 import { PublicDownloadDir } from '../services/PublicDownloadDir';
 import { MediaHelper } from '../services/MediaHelper';
 import { logInfo, logWarn } from '../utils/Logger';
@@ -77,6 +185,32 @@ const DOUYIN_WEB_UA: string =
 /** r313：抖音 Web 提取失败（超时 / 只有 blob 地址 / 页面加载出错）统一给用户的提示 */
 const DOUYIN_WEB_FAIL_MESSAGE: string = '抖音解析失败：页面未给出视频地址，可在浏览器打开该链接后用抓取下载';
 /**
+ * r498：小红书 Web 提取用的桌面 Chrome UA——短链落点 rednote.com 与主站
+ * 笔记页都是桌面网页口径（真实浏览器未登录即可完整渲染，真机外实测），
+ * 与 cleanapi 用的桌面 UA 同串。提取入口每次开工显式设置（与抖音轨共用
+ * 同一个 Web，挂载时设的是抖音的微信 UA）。
+ */
+const XHS_WEB_UA: string =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+/** r498：小红书 Web 提取失败统一给用户的提示 */
+const XHS_WEB_FAIL_MESSAGE: string = '小红书解析失败：页面未给出可下载内容，可在浏览器打开该链接后用抓取下载';
+/**
+ * r506：推特 Web 渲染兜底也失败时给用户的提示——走到兜底的推文本就是
+ * 匿名通道不发数据的那类，网页端再取不到，原因只剩已删 / 上锁 / 需登录，
+ * 如实写明，不退回泛化的「推特解析失败」。
+ */
+const TW_WEB_FAIL_MESSAGE: string = '推特解析失败：该推文在网页端也取不到（可能已删除、账号受保护或需要登录后查看）';
+/** r507：12 秒上限时敏感拦截层还盖着的专用失败文案（gate 在场不交付占位图，按拦截层定性收尾） */
+const TW_WEB_GATE_SENSITIVE_MESSAGE: string = '推特解析失败：该推文被敏感内容拦截层挡住，网页端未能展开';
+/** r507：12 秒上限时登录墙还挡着的专用失败文案 */
+const TW_WEB_GATE_LOGIN_MESSAGE: string = '推特解析失败：该推文需要登录 X 后查看，网页端被登录墙挡住';
+/**
+ * r509：auth=logged-out 连 3 轮的登录引导文案——未登录视角的敏感警告
+ * 根本没有「显示」钮（r508 真机定性：reveal probe 恒 btn=-），再等满
+ * 12 秒也是空转，提前收尾把话说到登录这一步：没登录 + 去哪登 + 重试。
+ */
+const TW_WEB_LOGIN_WALL_MESSAGE: string = '推特解析失败：内置浏览器尚未登录 X，这类推文登录后才能查看——请先在浏览页签登录 X 再重试';
+/**
  * r338：cleanapi 详情请求用的桌面 Chrome UA（与 ShareParser 的 DESKTOP_UA
  * 同串；r336 探针阶段曾借它加载主站，探针已撤、常量留给 cleanapi 用）。
  */
@@ -91,6 +225,9 @@ const DOUYIN_DESKTOP_UA: string =
  * r318：再多带 imgsAll——DOM 全量图集（扫所有 img 的 currentSrc / src /
  * data-src / data-original / srcset 首址，脚本侧已按抖音 CDN 域名过滤、排除
  * avatar、去重保序），懒加载还没真加载的图靠它才能收齐；imgs 字段原样保留。
+ * r496：再多带 text——页面可见文本（body.innerText）前 200 字；新版分享页的
+ * 签名接口在 Web 里失败时，页面会自己把错误字样（如 Internal error）渲染
+ * 出来，靠它认页错、报错时带页面原话。
  * r319：imgsAll 改按「照片」归组——同一 img 的全部候选地址（srcset 每一项、
  * data-src、data-original、src、currentSrc）先过滤，再以去掉查询串与 ~tplv-
  * 模板后缀的地址为键归组，每组只留最佳变体：优先不带 dy-shrink 的，其次
@@ -235,7 +372,8 @@ const DOUYIN_POLL_SCRIPT: string = `(function(){var v='';var hv=0;var vs=documen
   `if(host.indexOf('douyinvod')>=0||(nm.indexOf('.mp4')>=0&&(host.indexOf('snssdk')>=0||host.indexOf('douyin')>=0))){perf=nm;break;}}}catch(e){}` +
   `var htmlLen=-1;try{htmlLen=document.documentElement.outerHTML.length;}catch(e){}` +
   `var bodyHint='';try{if(document.body&&document.body.innerText){bodyHint=document.body.innerText.substring(0,60);}}catch(e){}` +
-  `return JSON.stringify({v:v,hv:hv,title:title,desc:desc,imgs:imgs,imgsAll:imgsAll,perf:perf,htmlLen:htmlLen,bodyHint:bodyHint,owSkip:owSkip,fps:fps,structDrop:structDrop,scriptDrop:scriptDrop,scriptIds:scriptIds});})()`;
+  `var text='';try{if(document.body&&document.body.innerText){text=document.body.innerText.substring(0,200);}}catch(e){}` +
+  `return JSON.stringify({v:v,hv:hv,title:title,desc:desc,imgs:imgs,imgsAll:imgsAll,perf:perf,htmlLen:htmlLen,bodyHint:bodyHint,owSkip:owSkip,fps:fps,structDrop:structDrop,scriptDrop:scriptDrop,scriptIds:scriptIds,text:text});})()`;
 
 /**
  * r317：唤醒播放器的一次性模拟点击脚本（只在视频页、内容已加载、连续两轮无 video
@@ -263,6 +401,316 @@ const DOUYIN_TAP_SCRIPT: string = `(function(){try{` +
   `try{target.dispatchEvent(new MouseEvent('click',opts));}catch(e){}` +
   `try{target.click();}catch(e){}` +
   `return 'tapped';}catch(e){return 'err';}})()`;
+
+/**
+ * r498：小红书页面轮询脚本——读第一个 video 的地址、og 标题 / 类型、图集
+ * 候选（地址 + natural 尺寸）和页面可见文本，拼成 JSON 返回（解包口径与
+ * 抖音脚本一致）。图集在脚本侧只做一条结构过滤：被「指向其他笔记的链接」
+ * 包裹的 img 剔除（笔记页下半部的相关推荐封面与正片同 CDN、尺寸也像，
+ * 与抖音 r325 同一个坑、同一种判据——从 location.href 抠当前笔记 id，
+ * 逐 img 往上找最近的 <a> 祖先，其 href 能抠出不同笔记 id 才跳过；抠不
+ * 出当前 id 时整条规则不生效）。域名 / 尺寸 / 头像等内容过滤在 ArkTS 侧
+ * （ShareParser.xhsFilterImages，r500 起带路径围栏），轮询日志能同时看到原始数与保留数。
+ * perf 是性能条目里第一个疑似视频文件地址（sns-video 域名，或带 .mp4
+ * 且域名属小红书系 CDN），video 只给 blob 地址时的旁路。
+ * r499：多读一个 poster（第一个 video 元素的封面地址）——实况笔记只剩
+ * 一张保留图时，靠它与 poster 是否同源判那张图是封面还是真照片。
+ * r500：视频侧改为整组枚举——vids 逐个记录全部 video 元素（地址 /
+ * poster / 元素自身或父元素 data 属性里的潜伏地址，未播放的实况常把
+ * 真地址放在 data 里），dormant 是其他元素 data 属性里的疑似视频地址，
+ * perfs 是全部疑似视频 perf 条目（perf 仍为第一个，旧口径不变）；
+ * 另探轮播信息 hasNext（有没有下一张控件）与 slideTotal（分页圆点 /
+ * 分数分页读到的总张数），供 ArkTS 侧判断整组视频是否收齐、要不要
+ * 脚本驱动翻页。内容过滤仍在 ArkTS 侧（xhsFilterImages 路径围栏）。
+ * r501：新增内存探针段 stateVids / stateHit——把 window 上的全局状态
+ * 对象（__INITIAL_STATE__ / __NUXT__ / __NEXT_DATA__ /
+ * __PRELOADED_STATE__ / __APOLLO_STATE__）逐个 JSON 序列化（拼接后
+ * 2MB 截断防卡顿），先把双重编码的转义序列还原，再正则扫其中的小
+ * 红书系视频地址（sns-video 域名，或带 .mp4 且域名属 xhscdn /
+ * xiaohongshu / rednote，与 perf 同判据，上限 40 条）；stateHit 记
+ * 第一个成功序列化的对象名（去首尾下划线，没命中为空串）。整段与
+ * 逐个对象都各自 try 包住：对象不存在、序列化失败（循环引用等）都
+ * 静默跳过，绝不打断轮询主流程。探针动机见文件头 r501 注。
+ */
+const XHS_POLL_SCRIPT: string = `(function(){var v='';var hv=0;var poster='';var vids=[];` +
+  `var scanDormant=function(el){if(!el||!el.attributes){return '';}for(var a=0;a<el.attributes.length;a++){var at=el.attributes[a];` +
+  `if(at.name.indexOf('data-')===0){var av=at.value||'';if(av.indexOf('//')===0){av='https:'+av;}` +
+  `if(av.indexOf('http')===0&&(av.indexOf('.mp4')>=0||av.indexOf('sns-video')>=0)){return av;}}}return '';};` +
+  `var vs=document.querySelectorAll('video');` +
+  `for(var i=0;i<vs.length;i++){hv=1;` +
+  `var s='';try{s=vs[i].currentSrc||vs[i].src||'';}catch(e){}` +
+  `if(!s){var ss=vs[i].querySelectorAll('source');for(var j=0;j<ss.length;j++){` +
+  `try{s=ss[j].src||ss[j].getAttribute('src')||'';}catch(e){}if(s)break;}}` +
+  `var p='';try{p=vs[i].poster||'';}catch(e){}` +
+  `var dmn=scanDormant(vs[i]);if(!dmn){dmn=scanDormant(vs[i].parentElement);}` +
+  `vids.push({s:s,p:p,d:dmn});` +
+  `if(!poster&&p){poster=p;}if(!v&&s){v=s;}}` +
+  `var title='';var og=document.querySelector('meta[property="og:title"]');` +
+  `if(og){title=og.getAttribute('content')||'';}if(!title){title=document.title||'';}` +
+  `var ogType='';var ot=document.querySelector('meta[property="og:type"]');` +
+  `if(ot){ogType=ot.getAttribute('content')||'';}` +
+  `var curId='';try{var cm=location.href.match(/(?:discovery\\/item|explore)\\/([0-9a-fA-F]{24})/);` +
+  `if(cm){curId=cm[1].toLowerCase();}}catch(e){}` +
+  `var imgs=[];var is=document.querySelectorAll('img');` +
+  `for(var k=0;k<is.length;k++){var im=is[k];` +
+  `if(curId){var owHit=false;var anc=im.parentElement;var lv=0;` +
+  `while(anc&&lv<8){lv++;` +
+  `if(anc.tagName==='A'){var hr='';try{hr=anc.href||'';}catch(e){}` +
+  `if(hr){var mm=hr.match(/(?:discovery\\/item|explore)\\/([0-9a-fA-F]{24})/);` +
+  `if(mm&&mm[1].toLowerCase()!==curId){owHit=true;}}` +
+  `break;}` +
+  `anc=anc.parentElement;}` +
+  `if(owHit){continue;}}` +
+  `var cand=[];` +
+  `try{if(im.currentSrc){cand.push(im.currentSrc);}}catch(e){}` +
+  `try{var b1=im.getAttribute('src');if(b1){cand.push(b1);}}catch(e){}` +
+  `try{var b2=im.getAttribute('data-src');if(b2){cand.push(b2);}}catch(e){}` +
+  `try{var b3=im.getAttribute('data-original');if(b3){cand.push(b3);}}catch(e){}` +
+  `try{var sset=im.getAttribute('srcset');if(sset){var tk=sset.split(',')[0].trim().split(' ')[0];if(tk){cand.push(tk);}}}catch(e){}` +
+  `var u='';for(var ci=0;ci<cand.length;ci++){var cu=cand[ci];` +
+  `if(cu.indexOf('//')===0){cu='https:'+cu;}if(cu.indexOf('http')===0){u=cu;break;}}` +
+  `if(!u){continue;}` +
+  `var w=0;var h=0;try{w=im.naturalWidth||0;h=im.naturalHeight||0;}catch(e){}` +
+  `imgs.push({u:u,w:w,h:h});}` +
+  `var perf='';var perfs=[];try{var es=performance.getEntriesByType('resource');` +
+  `for(var q=0;q<es.length;q++){var nm=es[q].name||'';var host='';` +
+  `try{host=new URL(nm).hostname;}catch(e){}` +
+  `if(host.indexOf('sns-video')>=0||(nm.indexOf('.mp4')>=0&&(host.indexOf('xhscdn')>=0||host.indexOf('xiaohongshu')>=0||host.indexOf('rednote')>=0))){perfs.push(nm);if(perfs.length>=40){break;}}}}catch(e){}` +
+  `if(perfs.length>0){perf=perfs[0];}` +
+  `var stateVids=[];var stateHit='';` +
+  `try{var stateNames=['__INITIAL_STATE__','__NUXT__','__NEXT_DATA__','__PRELOADED_STATE__','__APOLLO_STATE__'];` +
+  `var blob='';` +
+  `for(var si=0;si<stateNames.length;si++){var so=null;try{so=window[stateNames[si]];}catch(e){}` +
+  `if(so===undefined||so===null){continue;}` +
+  `var sjs='';try{sjs=JSON.stringify(so);}catch(e){}if(!sjs){continue;}` +
+  `if(stateHit===''){stateHit=stateNames[si].replace(/^_+|_+$/g,'');}` +
+  `blob+=sjs;if(blob.length>=2000000){break;}}` +
+  `if(blob.length>2000000){blob=blob.substring(0,2000000);}` +
+  `if(blob){blob=blob.split('\\\\\\\\').join('\\\\').split('\\\\u002f').join('/').split('\\\\u002F').join('/').split('\\\\u0026').join('&');` +
+  `var ure=/https?:\\/\\/[^\\s"',<>\\\\\\\)\\]}]+/g;var um=null;` +
+  `while((um=ure.exec(blob))!==null){var uu=um[0];var uhost='';try{uhost=new URL(uu).hostname;}catch(e){}` +
+  `if(uhost.indexOf('sns-video')>=0||(uu.indexOf('.mp4')>=0&&(uhost.indexOf('xhscdn')>=0||uhost.indexOf('xiaohongshu')>=0||uhost.indexOf('rednote')>=0))){` +
+  `if(stateVids.indexOf(uu)<0){stateVids.push(uu);}if(stateVids.length>=40){break;}}}}` +
+  `}catch(e){}` +
+  `var dormant=[];try{var de=document.querySelectorAll('[data-src],[data-video],[data-video-src],[data-video-url],[data-url]');` +
+  `for(var di=0;di<de.length&&di<300;di++){var dv=scanDormant(de[di]);if(dv&&dormant.indexOf(dv)<0){dormant.push(dv);}}}catch(e){}` +
+  `var hasNext=0;var slideTotal=-1;` +
+  `try{if(document.querySelector('.swiper-button-next,[class*="swiper-button-next"]')){hasNext=1;}}catch(e){}` +
+  `try{var bl=document.querySelectorAll('.swiper-pagination-bullet');if(bl.length>1){slideTotal=bl.length;}}catch(e){}` +
+  `if(slideTotal<0){try{var fe=document.querySelectorAll('[class*="fraction"],[class*="pagination"]');` +
+  `for(var fi=0;fi<fe.length;fi++){var fm=(fe[fi].textContent||'').match(/(\\d+)\\s*\\/\\s*(\\d+)/);if(fm){slideTotal=parseInt(fm[2],10);break;}}}catch(e){}}` +
+  `var htmlLen=-1;try{htmlLen=document.documentElement.outerHTML.length;}catch(e){}` +
+  `var text='';try{if(document.body&&document.body.innerText){text=document.body.innerText.substring(0,200);}}catch(e){}` +
+  `return JSON.stringify({v:v,hv:hv,poster:poster,title:title,ogType:ogType,imgs:imgs,perf:perf,htmlLen:htmlLen,text:text,vids:vids,dormant:dormant,perfs:perfs,hasNext:hasNext,slideTotal:slideTotal,stateVids:stateVids,stateHit:stateHit});})()`;
+
+/**
+ * r500：小红书轮播「下一张」脚本——多实况笔记里没播过的 slide 视频从没
+ * 被请求过，只能把轮播真翻过去、等新 slide 的 video 地址 / perf 条目
+ * 出现。先找显式下一张控件点它；没有就对媒体容器（video / 首图往上找
+ * 带 swiper / carousel / slider 类名的祖先，找不到退回媒体元素本身）
+ * 派发一整套从右往左的滑动事件（touch + pointer + mouse）。返回走的
+ * 哪条路（btn / swipe / none / err），只用于日志定性，成不成由后续轮询
+ * 有没有新视频说了算。
+ */
+const XHS_NEXT_SLIDE_SCRIPT: string = `(function(){try{` +
+  `var vis=function(el){if(!el){return false;}var r=el.getBoundingClientRect();return r.width>0&&r.height>0;};` +
+  `var sels=['.swiper-button-next','[class*="swiper-button-next"]','[aria-label*="下一张"]','[aria-label*="Next"]','[class*="btn-next"]','[class*="nextBtn"]'];` +
+  `for(var i=0;i<sels.length;i++){var el=document.querySelector(sels[i]);if(vis(el)){el.click();return 'btn';}}` +
+  `var media=document.querySelector('video')||document.querySelector('img');` +
+  `var cont=media;var hops=0;` +
+  `while(cont&&hops<6){var cn='';try{cn=(cont.className&&cont.className.toString)?cont.className.toString():'';}catch(e){}` +
+  `if(cn.indexOf('swiper')>=0||cn.indexOf('carousel')>=0||cn.indexOf('slider')>=0){break;}cont=cont.parentElement;hops++;}` +
+  `if(!cont){cont=media;}if(!cont){return 'none';}` +
+  `var r=cont.getBoundingClientRect();var y=r.top+r.height/2;var x0=r.left+r.width*0.75;var x1=r.left+r.width*0.25;` +
+  `var mk=function(x){return {bubbles:true,cancelable:true,clientX:x,clientY:y,view:window};};` +
+  `try{var t1=new Touch({identifier:1,target:cont,clientX:x0,clientY:y});` +
+  `cont.dispatchEvent(new TouchEvent('touchstart',{bubbles:true,cancelable:true,touches:[t1],changedTouches:[t1]}));` +
+  `var t2=new Touch({identifier:1,target:cont,clientX:x1,clientY:y});` +
+  `cont.dispatchEvent(new TouchEvent('touchmove',{bubbles:true,cancelable:true,touches:[t2],changedTouches:[t2]}));` +
+  `cont.dispatchEvent(new TouchEvent('touchend',{bubbles:true,cancelable:true,touches:[],changedTouches:[t2]}));}catch(e){}` +
+  `try{cont.dispatchEvent(new PointerEvent('pointerdown',mk(x0)));` +
+  `cont.dispatchEvent(new PointerEvent('pointermove',mk(x1)));` +
+  `cont.dispatchEvent(new PointerEvent('pointerup',mk(x1)));}catch(e){}` +
+  `try{cont.dispatchEvent(new MouseEvent('mousedown',mk(x0)));` +
+  `cont.dispatchEvent(new MouseEvent('mousemove',mk(x1)));` +
+  `cont.dispatchEvent(new MouseEvent('mouseup',mk(x1)));}catch(e){}` +
+  `return 'swipe';}catch(e){return 'err';}})()`;
+
+/**
+ * r506：推特 Web 轨轮询脚本——每轮把当前 DOM 快照拼成 JSON 返回
+ * （与小红书轮询脚本同口径：异常一律吞掉返回空串，JS 侧不许抛）。
+ * 收集范围优先圈在第一个 <article> 里（X 的时间线 DOM 中主推文一般
+ * 是第一个 article，回复推文排在后面），圈不到时退回整个 document。
+ * 读回字段：
+ *  - v/hv/vids：video 元素的 currentSrc/src（或 source 子元素）+ poster，
+ *    X 网页播放器多走 blob 地址，元素给不出直链时靠下面两路旁路
+ *  - perf/perfs：性能条目里 video.twimg.com 的地址（.mp4/.m3u8，至多 40 条）
+ *  - svids：页面全部 <script> 文本（封顶约 300 万字、转义斜杠还原成正
+ *    斜杠）里扫到的 video.twimg.com 视频地址——推文数据以 JSON 内嵌
+ *    在页面里，全部 MP4 变体都在其中，这是 Web 轨拿直链的主通道
+ *  - imgs：圈内 img 里 pbs.twimg.com 且路径带 /media/ 的（头像是
+ *    /profile_images/、表情是 /emoji/，不在此列）+ natural 尺寸
+ *  - title/desc：document.title 与 og:description（推文正文）
+ *  - reveal/gate/btn：敏感内容拦截层在场（正文含 sensitive 标记）且
+ *    探到「Show / View / 显示 / 查看」类钮时 reveal=1、btn 是探到的
+ *    钮文案，ArkTS 侧据此发点击脚本；gate='login' 是登录墙。r507：
+ *    探钮放宽为两段（button 类精确匹配 → div / span 叶子兜底），
+ *    r506 只认 button 类、中文页的查看钮探不到（真机定性）
+ *  - auth：页面登录态探针——账号切换钮 / 底部栏个人页链接在场记
+ *    'in'，/login 链接在场记 'out'，都判不出记 ''（r507 新增）
+ *  - htmlLen/text：渲染没渲染出来的定性 + 页面自渲染错误文案识别
+ */
+const TW_POLL_SCRIPT: string = `(function(){
+var scope=document;var scoped=0;
+try{var art=document.querySelector('article');if(art){scope=art;scoped=1;}}catch(e){}
+var v='';var hv=0;var vids=[];
+var vs=scope.querySelectorAll('video');
+for(var i=0;i<vs.length;i++){hv=1;var s='';try{s=vs[i].currentSrc||vs[i].src||'';}catch(e){}
+if(!s){var ss=vs[i].querySelectorAll('source');for(var j=0;j<ss.length;j++){try{s=ss[j].src||ss[j].getAttribute('src')||'';}catch(e){}if(s)break;}}
+var p='';try{p=vs[i].poster||'';}catch(e){}
+vids.push({s:s,p:p});if(!v&&s){v=s;}}
+var title='';try{title=document.title||'';}catch(e){}
+var desc='';var dm=document.querySelector('meta[property="og:description"]');if(dm){desc=dm.getAttribute('content')||'';}
+if(!desc){var dm2=document.querySelector('meta[name="description"]');if(dm2){desc=dm2.getAttribute('content')||'';}}
+var imgs=[];var is=scope.querySelectorAll('img');
+for(var k=0;k<is.length;k++){var im=is[k];var cand=[];
+try{if(im.currentSrc){cand.push(im.currentSrc);}}catch(e){}
+try{var b1=im.getAttribute('src');if(b1){cand.push(b1);}}catch(e){}
+try{var b2=im.getAttribute('data-src');if(b2){cand.push(b2);}}catch(e){}
+try{var sset=im.getAttribute('srcset');if(sset){var tk=sset.split(',')[0].trim().split(' ')[0];if(tk){cand.push(tk);}}}catch(e){}
+var u='';for(var ci=0;ci<cand.length;ci++){var cu=cand[ci];if(cu.indexOf('//')===0){cu='https:'+cu;}if(cu.indexOf('http')===0){u=cu;break;}}
+if(!u){continue;}
+var low=u.toLowerCase();if(low.indexOf('pbs.twimg.com')<0){continue;}
+var upath=u.split('?')[0];if(upath.indexOf('/media/')<0){continue;}
+var w=0;var h=0;try{w=im.naturalWidth||0;h=im.naturalHeight||0;}catch(e){}
+imgs.push({u:u,w:w,h:h});}
+var perf='';var perfs=[];try{var es=performance.getEntriesByType('resource');
+for(var q=0;q<es.length;q++){var nm=es[q].name||'';var host='';try{host=new URL(nm).hostname;}catch(e){}
+if(host.indexOf('video.twimg.com')>=0&&(nm.indexOf('.mp4')>=0||nm.indexOf('.m3u8')>=0)){perfs.push(nm);if(perfs.length>=40){break;}}}}catch(e){}
+if(perfs.length>0){perf=perfs[0];}
+var svids=[];try{var stext='';var scs=document.querySelectorAll('script');
+for(var si2=0;si2<scs.length;si2++){var st=scs[si2].textContent||'';if(st){stext+=st+'\\n';if(stext.length>=3000000){break;}}}
+if(stext.length>3000000){stext=stext.substring(0,3000000);}
+if(stext){stext=stext.split('\\\\/').join('/');
+var ure=/https:\\/\\/video\\.twimg\\.com\\/[^\s"',<>\\\\\\)\\]}]+/g;var um=null;
+while((um=ure.exec(stext))!==null){var uu=um[0];if(uu.indexOf('.mp4')>=0||uu.indexOf('.m3u8')>=0){if(svids.indexOf(uu)<0){svids.push(uu);}if(svids.length>=40){break;}}}}
+}catch(e){}
+var gate='';var reveal=0;var revealBtn='';
+var labels=['Show','View','显示','查看','Show content','View content','显示内容','查看内容','View media','显示媒体','查看媒体'];
+function findRevealBtn(){
+var pass1=document.querySelectorAll('button,[role="button"],a');
+for(var i=0;i<pass1.length;i++){var t1=(pass1[i].textContent||'').trim();if(labels.indexOf(t1)>=0){return t1;}}
+var pass2=document.querySelectorAll('div,span');
+for(var j=0;j<pass2.length;j++){var el=pass2[j];
+if(el.children&&el.children.length>1){continue;}
+var t2=(el.textContent||'').trim();if(t2.length===0||t2.length>10){continue;}
+if(labels.indexOf(t2)>=0){return t2;}}
+return '';}
+try{var btext='';if(document.body&&document.body.innerText){btext=document.body.innerText;}
+var blow=btext.toLowerCase();
+var sens=blow.indexOf('sensitive content')>=0||btext.indexOf('敏感')>=0||blow.indexOf('may contain sensitive')>=0;
+if(sens){gate='sensitive';revealBtn=findRevealBtn();if(revealBtn){reveal=1;}}
+if(location.href.indexOf('/login')>=0||location.href.indexOf('/i/flow/login')>=0){gate='login';}
+else if(gate===''&&!document.querySelector('article')&&blow.indexOf('log in')>=0&&blow.indexOf('sign up')>=0){gate='login';}
+}catch(e){}
+var auth='';
+try{
+if(document.querySelector('[data-testid="SideNav_AccountSwitcher_Button"]')||document.querySelector('a[data-testid="AppTabBar_Profile_Link"]')){auth='in';}
+else if(document.querySelector('a[href="/login"],a[href="/i/flow/login"],a[href^="/i/flow/login"]')){auth='out';}
+}catch(e){}
+var htmlLen=-1;try{htmlLen=document.documentElement.outerHTML.length;}catch(e){}
+var text='';try{if(document.body&&document.body.innerText){text=document.body.innerText.substring(0,200);}}catch(e){}
+return JSON.stringify({v:v,hv:hv,vids:vids,title:title,desc:desc,imgs:imgs,perf:perf,perfs:perfs,svids:svids,reveal:reveal,btn:revealBtn,gate:gate,auth:auth,scoped:scoped,htmlLen:htmlLen,text:text});
+})()`;
+
+/**
+ * r506：点掉 X 敏感内容拦截层的确认钮（事件派发口径与抖音点按脚本
+ * 同款：pointerdown → mousedown → mouseup → click + 原生 click）。
+ * r507：候选收集与轮询探针同口径放宽——先 button / [role=button] /
+ * a，再 div / span 叶子（子元素 ≤1、文本与标签精确相等）；优先点
+ * 「祖先链文本里带 sensitive / 敏感 / 年龄限制字样」的那一个（页面
+ * 上别处也可能有同名钮）；命中的是叶子元素时经 closest 归到最近的
+ * 可点祖先再派发（只派发一次，防双击把展开又收回去），没有可点祖
+ * 先就派发到叶子本身。没点到返回 'none'，点了返回 'clicked:<文案>'。
+ */
+const TW_REVEAL_SCRIPT: string = `(function(){
+var labels=['Show','View','显示','查看','Show content','View content','显示内容','查看内容','View media','显示媒体','查看媒体'];
+function fire(el){try{var r=el.getBoundingClientRect();var x=r.left+r.width/2;var y=r.top+r.height/2;
+var opts={bubbles:true,cancelable:true,clientX:x,clientY:y};
+try{el.dispatchEvent(new PointerEvent('pointerdown',opts));}catch(e){}
+try{el.dispatchEvent(new MouseEvent('mousedown',opts));}catch(e){}
+try{el.dispatchEvent(new MouseEvent('mouseup',opts));}catch(e){}
+try{el.dispatchEvent(new MouseEvent('click',opts));}catch(e){}
+try{el.click();}catch(e){}
+return true;}catch(e){return false;}}
+function nearSensitive(el){var anc=el;var near='';
+for(var d=0;d<6&&anc;d++){near+=(anc.textContent||'')+' ';anc=anc.parentElement;}
+return near.indexOf('sensitive')>=0||near.indexOf('Sensitive')>=0||near.indexOf('敏感')>=0||near.indexOf('年龄限制')>=0;}
+function collect(){
+var out=[];
+var pass1=document.querySelectorAll('button,[role="button"],a');
+for(var i=0;i<pass1.length;i++){var t1=(pass1[i].textContent||'').trim();if(labels.indexOf(t1)>=0){out.push({el:pass1[i],t:t1});}}
+var pass2=document.querySelectorAll('div,span');
+for(var j=0;j<pass2.length;j++){var el=pass2[j];
+if(el.children&&el.children.length>1){continue;}
+var t2=(el.textContent||'').trim();if(t2.length===0||t2.length>10){continue;}
+if(labels.indexOf(t2)>=0){out.push({el:el,t:t2});}}
+return out;}
+var cands=collect();var pick=null;
+for(var k=0;k<cands.length;k++){if(nearSensitive(cands[k].el)){pick=cands[k];break;}}
+if(!pick&&cands.length>0){pick=cands[0];}
+if(!pick){return 'none';}
+var target=pick.el;
+try{var anc2=pick.el.closest('button,[role="button"],a');if(anc2){target=anc2;}}catch(e){}
+return fire(target)?('clicked:'+pick.t):'none';
+})()`;
+
+/**
+ * r506：X 页面自渲染的错误文案（删帖 / 上锁 / 冻结 / 不存在等在网页端
+ * 的说法，中英各备一份）——命中且连着两轮没提取到媒体时按页错收尾，
+ * 定性日志与最终文案都用 TW_WEB_FAIL_MESSAGE（原因口径与任务一致：
+ * 已删 / 上锁 / 需登录）。
+ */
+const TW_ERROR_MARKERS: string[] = [
+  'This Post was deleted',
+  'This post was deleted',
+  'This Post is from a protected account',
+  'This account is private',
+  'page doesn’t exist',
+  "page doesn't exist",
+  'Account suspended',
+  '推文已被删除',
+  '此账号已被冻结',
+  '该账号已被冻结'
+];
+
+/** r506：页面可见文本里命中的第一条 X 错误文案（没命中返回空串） */
+function spTwErrorMarker(pageText: string): string {
+  for (const marker of TW_ERROR_MARKERS) {
+    if (pageText.indexOf(marker) >= 0) {
+      return marker;
+    }
+  }
+  return '';
+}
+
+/** r506：从推文页地址里抠推文 id（/status/ 后的连续数字，抠不到返回空串）——日志定性用 */
+function spTwTweetId(url: string): string {
+  const idx: number = url.indexOf('/status/');
+  if (idx < 0) {
+    return '';
+  }
+  let out: string = '';
+  for (let i: number = idx + 8; i < url.length; i++) {
+    const ch: string = url.charAt(i);
+    if (ch >= '0' && ch <= '9') {
+      out += ch;
+    } else {
+      break;
+    }
+  }
+  return out.length >= 6 ? out : '';
+}
 
 /** r314 诊断日志：长字符串截断，保证单行日志紧凑 */
 function spTrunc(s: string, n: number): string {
@@ -300,6 +748,89 @@ function spDouyinId(url: string): string {
       }
     }
     if (id.length >= 6) {
+      return id;
+    }
+  }
+  return '-';
+}
+
+/** r496：从地址里抠 host（render hit 日志用；抠不到给 '-'） */
+function spHostOf(url: string): string {
+  const schemeEnd: number = url.indexOf('://');
+  if (schemeEnd < 0) {
+    return '-';
+  }
+  const rest: string = url.substring(schemeEnd + 3);
+  const slash: number = rest.indexOf('/');
+  const host: string = slash >= 0 ? rest.substring(0, slash) : rest;
+  return host.length > 0 ? host : '-';
+}
+
+/**
+ * r496：抖音分享页自渲染错误文本的标记清单——新版页面的签名接口在 Web 里
+ * 失败时，页面把错误字样直接渲染进正文（如英文 Internal error），旧流程
+ * 认不出、只会干等超时。命中任一即返回该标记，都不命中返回空串。清单从严：
+ * 都是成句的错误文案，不收单字词，配合调用方的「无任何媒体 + 连续两轮」
+ * 双守卫，避免把正常作品的标题 / 描述误认成页错。
+ */
+const DOUYIN_ERROR_MARKERS: string[] = [
+  'Internal error', '视频不存在', '作品不存在', '内容不存在', '页面不存在',
+  '该视频已被删除', '视频已被删除', '抱歉出错了'
+];
+
+function spDouyinErrorMarker(text: string): string {
+  if (text.length === 0) {
+    return '';
+  }
+  for (const m of DOUYIN_ERROR_MARKERS) {
+    if (text.indexOf(m) >= 0) {
+      return m;
+    }
+  }
+  return '';
+}
+
+/**
+ * r498：小红书笔记页自渲染错误文本的标记清单——笔记被删 / 下线时落点页
+ * 会把提示直接渲染进正文。清单从严（成句文案），配合调用方的「无任何
+ * 媒体 + 连续两轮」双守卫，避免把正常笔记正文误认成页错。
+ */
+const XHS_ERROR_MARKERS: string[] = [
+  '笔记不存在', '该笔记已被删除', '笔记已被删除', '内容不存在', '页面不存在',
+  '你访问的页面不见了', '访问的页面不存在', '内容已下线'
+];
+
+function spXhsErrorMarker(text: string): string {
+  if (text.length === 0) {
+    return '';
+  }
+  for (const m of XHS_ERROR_MARKERS) {
+    if (text.indexOf(m) >= 0) {
+      return m;
+    }
+  }
+  return '';
+}
+
+/** r498：从小红书落点地址里抠笔记 id（/discovery/item/ 或 /explore/ 后的 24 位十六进制），抠不到给 '-'，只用于日志 */
+function spXhsNoteId(url: string): string {
+  const markers: string[] = ['/discovery/item/', '/explore/'];
+  for (const m of markers) {
+    const idx: number = url.indexOf(m);
+    if (idx < 0) {
+      continue;
+    }
+    let id: string = '';
+    for (let i: number = idx + m.length; i < url.length && id.length < 24; i++) {
+      const ch: string = url.charAt(i);
+      const ok: boolean = (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') ||
+        (ch >= 'A' && ch <= 'F');
+      if (!ok) {
+        break;
+      }
+      id += ch;
+    }
+    if (id.length >= 20) {
       return id;
     }
   }
@@ -970,10 +1501,22 @@ export struct NewDownloadDialog {
  * 输入框居中（标题下方与钮上方各一 Blank 夹输入框）。追改 2：弹窗出现时
  * 读剪贴板，含 http(s) 链接的整段文案自动预填输入框（只预填不解析，
  * 读法与 HomeTab.checkClipboard 同路，见 prefillFromClipboard）。
+ * r505：剪贴板预填改口径——不再整段文案照填，改过 extractShareUrl +
+ * detectPlatform、认出支持平台才把抠出的链接本身预填；每条出路落一行
+ * ParseDialog clipboard 日志，便于真机定性是没读到还是没认出。
  * r439：按用户决定退回居中弹窗的紧凑形态——撤 r435 起的整页式结构
  * （根 height('100%')、钮前 Blank 页底锚定、r437 的输入框居中 Blank、
  * 根不透明卡面底），标题 + 输入框 + 行内玻璃钮依次排回紧凑列；呈现由
  * 调用方 Controller 恢复 Center。剪贴板预填与常驻隐藏 Web 不动。
+ * r471：根容器 Stack 改 Column——SDK position 文档明示只有 Row/Column/
+ * Flex 的 position 子组件不占空间，Stack 按最大子节点定尺，r342 的绝对
+ * 定位 Web（720 高）在 Stack 里仍把弹窗撑成大半屏高卡（用户：「这个页面
+ * 不能做下一点嘛」）。改 Column 后 Web 仍是 position 绝对定位的直接子
+ * 节点（位置/尺寸/透明/手势/常驻挂载/控制器持有逐项不变），但在 Column
+ * 里不参与定尺，弹窗高度回到表单本身；呈现改由调用方 Controller 贴底
+ * （DialogAlignment.Bottom + width 100%，与 + 号底表同口径，r439 的
+ * Center 口径撤销）。不用 overlay 挂 Web：SDK 文档明示 CustomBuilder 型
+ * overlay 内容会在页面刷新时销毁重建，与 r315 的常驻 Web 要求冲突。
  * onParse 返回 true 表示解析成功——弹窗自关，调用方在 onDismiss 里接棒打开结果弹窗；
  * 返回 false 表示失败（错误 toast 由调用方弹），弹窗保持打开、忙碌态复位，让用户改链接重试。
  * r313：抖音走隐藏 Web 提取——弹窗出现时把 extractDouyinViaWeb 通过 registerWebExtractor
@@ -985,11 +1528,20 @@ export struct NewDownloadDialog {
 @CustomDialog
 export struct ShareParseDialog {
   controller?: CustomDialogController;
+  /** r491：调用方预填文案（外部分享分流带进来的链接原文）；非空时以它为准、
+   * 不再读剪贴板预填（见 aboutToAppear） */
+  initialText: string = '';
   onParse: (text: string) => Promise<boolean> = async (text: string): Promise<boolean> => false;
   /** r313：弹窗把自己的 Web 提取函数注册给调用方（入参是跟跳后的最终分享地址） */
   registerWebExtractor: (fn: (url: string) => Promise<ShareParseResult>) => void = () => {};
+  /** r498：小红书 Web 提取函数注册（入参是跟跳后的落点页地址），与抖音提取器并列 */
+  registerXhsWebExtractor: (fn: (url: string) => Promise<ShareParseResult>) => void = () => {};
+  /** r506：HomeTab 在弹窗打开时把推特 Web 提取函数注册进来（syndication 落墓碑 / 404 时兜底用） */
+  registerTwWebExtractor: (fn: (url: string) => Promise<ShareParseResult>) => void = () => {};
   onDismiss: () => void = () => {};
   @State localText: string = '';
+  /** r505：本次打开是否已发起剪贴板预填（只发起一次；r507 起首次读空内部重试一次，见 prefillFromClipboard） */
+  private clipboardPrefillTried: boolean = false;
   @State parsing: boolean = false;
   /** r313：抖音提取中才为 true（r315 起 Web 常驻挂载，此标志只表提取状态） */
   @State webActive: boolean = false;
@@ -1052,6 +1604,15 @@ export struct ShareParseDialog {
   private webLastPageEndUrl: string = '';
   /** r338：本次提取是否已跑过 cleanapi 换图（每次提取至多一次） */
   private webCleanApiDone: boolean = false;
+  /** r496：目标地址本身就是视频作品（路径带 /video/）——与 pageType / video
+   * 元素共同决定是否走 12 秒渲染等待上限（图文轨不走，见 pollDouyinWeb 末尾） */
+  private webExpectVideo: boolean = false;
+  /** r496：render hit 定性日志是否已落（每次提取至多一行） */
+  private webRenderHitLogged: boolean = false;
+  /** r496：页面错误标记连续命中的轮数（满 2 轮才按页错收尾，防加载中一闪而过的误判） */
+  private webErrorStreak: number = 0;
+  /** r496：最近一轮读到的页面可见文本（渲染超时失败时若带错误标记，报错带它） */
+  private webPageTextLast: string = '';
   private webResolve: ((r: ShareParseResult) => void) | null = null;
   private webReject: ((e: Error) => void) | null = null;
   private webSettled: boolean = true;
@@ -1060,41 +1621,195 @@ export struct ShareParseDialog {
   private deadlineTimer: number = -1;
   /** r314 诊断：本次提取已完成的轮询次数（只数解出数据的轮） */
   private pollCount: number = 0;
+  /**
+   * r498：小红书 Web 渲染提取的独立状态——与抖音 web* 字段互不相干，
+   * 共用同一个常驻 Web / 控制器；弹窗一次只解析一个链接，两轨不会同时跑。
+   */
+  private xhsSettled: boolean = true;
+  private xhsResolve: ((r: ShareParseResult) => void) | null = null;
+  private xhsReject: ((e: Error) => void) | null = null;
+  private xhsStartAt: number = 0;
+  /** 本次提取的目标落点地址（导航与安全网重发都用它） */
+  private xhsTargetUrl: string = '';
+  /** 本次提取的目标导航是否已发出 */
+  private xhsLoadIssued: boolean = false;
+  /** 安全网是否已重发过一次导航（最多一次） */
+  private xhsReloadIssued: boolean = false;
+  /** 本次提取是否已落过一行 scheme 跳转忽略日志 */
+  private xhsSchemeJumpLogged: boolean = false;
+  private xhsPollTimer: number = -1;
+  private xhsDeadlineTimer: number = -1;
+  /** 本次提取已完成的轮询次数（只数解出数据的轮） */
+  private xhsPollCount: number = 0;
+  /** 本次提取是否见过真内容（htmlLen 涨过 2000）——超时定性分 no-render / no-media 用 */
+  private xhsSawRender: boolean = false;
+  /** render hit 定性日志是否已落（每次提取至多一行） */
+  private xhsRenderHitLogged: boolean = false;
+  /** 页面错误标记连续命中的轮数（满 2 轮才按页错收尾） */
+  private xhsErrorStreak: number = 0;
+  /** 最近一轮读到的页面可见文本 */
+  private xhsPageTextLast: string = '';
+  /** 上一轮过滤后图片地址的拼接签名（判图集稳定用） */
+  private xhsPrevKeptKey: string = '';
+  /** 视频笔记内容已加载却连续无 video 元素的轮数（满 2 轮模拟点一次） */
+  private xhsNoVideoStreak: number = 0;
+  /** 本次提取是否已模拟点击过（至多一次） */
+  private xhsTapIssued: boolean = false;
+  /** 12 秒到点以最佳图集收尾时为 true（settle 日志加 best=1 标记） */
+  private xhsSettleBest: boolean = false;
+  // ---- r506 推特 Web 轨状态（与小红书轨同构；三轨共用同一 Web，同一时刻只有一轨在跑） ----
+  /** 是否已收尾（初值 true 表示未在跑，防回调误触发） */
+  private twSettled: boolean = true;
+  private twResolve: ((r: ShareParseResult) => void) | null = null;
+  private twReject: ((e: Error) => void) | null = null;
+  private twStartAt: number = 0;
+  /** 本次要提取的推文页地址（规范形态，见 ShareParser.twitterPageUrl） */
+  private twTargetUrl: string = '';
+  private twLoadIssued: boolean = false;
+  private twReloadIssued: boolean = false;
+  private twSchemeJumpLogged: boolean = false;
+  private twPollTimer: number = -1;
+  private twDeadlineTimer: number = -1;
+  private twPollCount: number = 0;
+  /** 轮询中见过实质渲染（htmlLen > 2000） */
+  private twSawRender: boolean = false;
+  /** 定性行是否已落过（每轮提取只落一行） */
+  private twRenderHitLogged: boolean = false;
+  /** 敏感内容确认钮是否已成功点过（脚本回 clicked 后置位，之后不再发） */
+  private twRevealClicked: boolean = false;
+  /** r507：确认钮点击脚本是否已发出未回（在途时不重复发；回 none 清掉、下轮重试） */
+  private twRevealInFlight: boolean = false;
+  /** 上一帧的 gate 值（镜像当前帧，变化才落日志；硬截止收尾时按它定性） */
+  private twGateLogged: string = '';
+  /** 页面自渲染错误文案连续命中轮数（连续两轮才判页错） */
+  private twErrorStreak: number = 0;
+  /** r509：auth=logged-out 连续成立轮数（非 out 的帧立即清零；连 3 轮触发登录墙提前收尾判定） */
+  private twLoggedOutStreak: number = 0;
+  /** 最近一轮页面可见文本（页错收尾时落一行原文定性） */
+  private twPageTextLast: string = '';
+  /** 上一轮候选地址签名（连续两轮一致且已过 2.5 秒判稳定，防图片还没加载完就收尾） */
+  private twPrevKey: string = '';
+  /** 12 秒上限到时用的最佳快照（组装出过结果的最后一版） */
+  private twBestResult: ShareParseResult | null = null;
+  /** 上限按最佳快照收尾时置真（settle 日志打 best=1） */
+  private twSettleBest: boolean = false;
+  /**
+   * r499：实况 / 混合笔记待组装的视频直链——视频已命中但同轮还有静图
+   * （kept>=2，或 kept==1 且与 poster 不同源判真照片）时先记在这里，
+   * 等图片组稳定（或 12 秒上限）再与静图一起组装混合候选收尾。
+   */
+  private xhsPendingVideoUrl: string = '';
+  /** 待组装视频是否来自 perf 旁路（元素直链出现时优先替换它） */
+  private xhsPendingFromPerf: boolean = false;
+  /**
+   * r500：已进入实况收集态（视频命中且同轮有静图，判定见 pollXhsWeb）。
+   * 与 xhsPendingVideoUrl 的分工：后者只记第一个命中的视频地址（上限
+   * 兜底降级纯视频时用），整组视频在 xhsLiveVideos 里。
+   */
+  private xhsPendingMixed: boolean = false;
+  /** r500：收集到的整组实况视频（按收集顺序≈slide 顺序，按去掉查询串的路径键去重） */
+  private xhsLiveVideos: string[] = [];
+  /** r500：与 xhsLiveVideos 平行——该条是否来自 perf 旁路（元素直链晚到时替换成元素版） */
+  private xhsLiveVideoFromPerf: boolean[] = [];
+  /** r501：与 xhsLiveVideos 平行——该条是否来自内存探针（页面全局状态对象） */
+  private xhsLiveVideoFromState: boolean[] = [];
+  /** r500：收集是否结束（拿满预期数 / 翻页无新增 / 轮数耗尽），混合稳定收尾要等它 */
+  private xhsCollectDone: boolean = false;
+  /** r500：已执行的翻页次数 */
+  private xhsPageTurns: number = 0;
+  /** r500：最近一次翻页发生在哪一轮轮询（-1 表示没有在途翻页） */
+  private xhsTurnPollMark: number = -1;
+  /** r500：翻页那一刻已收集的视频数（判这页翻得值不值） */
+  private xhsVideosAtTurn: number = 0;
+  /** r500：在途翻页后是否已补点过一次（唤醒新 slide 的播放器） */
+  private xhsTurnTapped: boolean = false;
 
   aboutToAppear(): void {
     this.registerWebExtractor((url: string): Promise<ShareParseResult> => this.extractDouyinViaWeb(url));
+    this.registerXhsWebExtractor((url: string): Promise<ShareParseResult> => this.extractXhsViaWeb(url));
+    this.registerTwWebExtractor((url: string): Promise<ShareParseResult> => this.extractTwViaWeb(url));
+    // r491：调用方给了预填文案（外部分享）就直接用，不读剪贴板
+    if (this.initialText.length > 0) {
+      this.localText = this.initialText;
+      return;
+    }
     this.prefillFromClipboard();
   }
 
-  /** r436 追改 2：弹窗出现时读系统剪贴板——内容非空且含 http(s) 链接时，
-   * 把整段文案预填进输入框（解析器本就能从整段分享文案里抠链接，输入框
-   * 占位文案也明示可粘整段），只预填、不自动解析。读法与 HomeTab 的
-   * checkClipboard 同一路（@ohos.pasteboard：getSystemPasteboard()
-   * .getData() → getPrimaryText()）。输入已有内容（打开时与异步读回时各
-   * 查一次）、剪贴板空 / 无链接 / 读失败都静默跳过，不弹 toast。 */
+  /** r436 追改 2：弹窗出现时读系统剪贴板预填（初版是含 http(s) 链接就把
+   * 整段文案照填）。r505 改口径：剪贴板文本先过 ShareParser.extractShareUrl
+   * 抠链接、detectPlatform 认平台，认出支持平台（抖音 / 小红书 / YouTube /
+   * 推特）才把链接本身预填进输入框；认不出就不填。只预填、不自动解析。
+   * 读法与 HomeTab 的 checkClipboard 同一路（@ohos.pasteboard：
+   * getSystemPasteboard().getData() → getPrimaryText()）。本次打开只读
+   * 一次；输入已有内容（打开时与异步读回时各查一次）、调用方 initialText
+   * 预填（aboutToAppear 已先行返回、根本不进本函数）都不覆盖。每条出路
+   * 落一行日志便于真机定性：成功 `ParseDialog clipboard prefill
+   * platform=<x>`（xhs 记 xiaohongshu，与 ShareParse 定性日志同口径），
+   * 跳过 `ParseDialog clipboard prefill skip reason=<empty|no-link|
+   * has-text>`（empty = 没读到 / 读失败，no-link = 读到了但没认出平台
+   * 链接，has-text = 输入框已有内容）；界面上一律静默，不弹 toast。
+   * r507：真机两次打开都是 skip reason=empty（用户确有复制动作），疑
+   * 弹窗 aboutToAppear 时窗口还没完全聚焦、剪贴板读空——首次读到
+   * empty 隔 600ms 重试一次（同一次打开最多读两次），首读空落
+   * `prefill retry reason=empty attempt=1`、次读仍空落 skip 时带
+   * attempt=2，两次结果都有据可查；has-text / no-link 不重试。 */
   private prefillFromClipboard(): void {
+    if (this.clipboardPrefillTried) {
+      return;
+    }
+    this.clipboardPrefillTried = true;
+    this.readClipboardForPrefill(1);
+  }
+
+  /** r507：预填的一次剪贴板读取（attempt 从 1 起；空读处理见 onPrefillEmpty） */
+  private readClipboardForPrefill(attempt: number): void {
     if (this.localText.length > 0) {
+      logInfo('ParseDialog clipboard prefill skip reason=has-text');
       return;
     }
     try {
       pasteboard.getSystemPasteboard().getData().then((data: pasteboard.PasteData) => {
         if (this.localText.length > 0) {
+          logInfo('ParseDialog clipboard prefill skip reason=has-text');
           return;
         }
-        const text: string = data.getPrimaryText();
+        let text: string = '';
+        try {
+          text = data.getPrimaryText();
+        } catch (e) {
+          text = '';
+        }
         if (text.trim().length === 0) {
+          this.onPrefillEmpty(attempt);
           return;
         }
-        if (text.indexOf('http://') < 0 && text.indexOf('https://') < 0) {
+        const url: string = ShareParser.extractShareUrl(text);
+        const platform: string = url.length > 0 ? ShareParser.detectPlatform(url) : '';
+        if (url.length === 0 || platform.length === 0) {
+          logInfo('ParseDialog clipboard prefill skip reason=no-link');
           return;
         }
-        this.localText = text;
-        logInfo('ShareParseDialog 已从剪贴板预填分享文案');
+        this.localText = url;
+        const shown: string = platform === 'xhs' ? 'xiaohongshu' : platform;
+        logInfo(`ParseDialog clipboard prefill platform=${shown}`);
       }).catch(() => {
-        // 读不到剪贴板就忽略
+        this.onPrefillEmpty(attempt);
       });
     } catch (e) {
-      // 忽略
+      this.onPrefillEmpty(attempt);
+    }
+  }
+
+  /** r507：读到空（或读失败）：第一次隔 600ms 重试，第二次按原口径落 skip（带 attempt 数） */
+  private onPrefillEmpty(attempt: number): void {
+    if (attempt < 2) {
+      logInfo(`ParseDialog clipboard prefill retry reason=empty attempt=${attempt}`);
+      setTimeout(() => {
+        this.readClipboardForPrefill(attempt + 1);
+      }, 600);
+    } else {
+      logInfo(`ParseDialog clipboard prefill skip reason=empty attempt=${attempt}`);
     }
   }
 
@@ -1103,12 +1818,20 @@ export struct ShareParseDialog {
     if (!this.webSettled) {
       this.settleDouyinWeb(null, new Error(''), 'dialog-closed');
     }
+    if (!this.xhsSettled) {
+      this.settleXhsWeb(null, new Error(''), 'dialog-closed');
+    }
+    if (!this.twSettled) {
+      this.settleTwWeb(null, new Error(''), 'dialog-closed');
+    }
     this.onDismiss();
   }
 
   /**
    * r313：抖音 Web 提取入口。让隐藏 Web 加载分享页，800ms 一轮询 DOM，
    * 25 秒超时；成功 resolve 结果、失败 reject 带提示文案的 Error，都经 settleDouyinWeb 收尾。
+   * r496：轮询改 500ms；视频轨另有 12 秒渲染等待上限（收尾判定在
+   * pollDouyinWeb 末尾），25 秒只剩图文轨的总截止。
    * r315：入口只登记目标并调 tryStartDouyinLoad 发导航——控制器早在弹窗打开时就已
    * 挂载就绪（常驻 Web），这里发 loadUrl 与 NavWebFetcher.fetchText 的发法一致：
    * 在 attach 回调之外、对已完成初始空白页加载的控制器按需导航。
@@ -1144,13 +1867,24 @@ export struct ShareParseDialog {
       this.webOtherWorkSkip = 0;
       this.webLastPageEndUrl = '';
       this.webCleanApiDone = false;
+      this.webExpectVideo = url.indexOf('/video/') >= 0;
+      this.webRenderHitLogged = false;
+      this.webErrorStreak = 0;
+      this.webPageTextLast = '';
       this.webActive = true;
       this.pollCount = 0;
+      // r498：提取 Web 与小红书轨共用，UA 可能被小红书提取改成桌面口径——
+      // 这里显式设回微信 UA（与挂载时设的是同一个值，抖音行为不变）。
+      try {
+        this.webController.setCustomUserAgent(DOUYIN_WEB_UA);
+      } catch (e) {
+        logWarn(`抖音解析 Web 设置 UA 失败: ${(e as Error).message}`);
+      }
       logInfo(`ShareParseWeb start url=${url} id=${spDouyinId(url)} ua=wechat`);
       this.tryStartDouyinLoad();
       this.pollTimer = setInterval(() => {
         this.pollDouyinWeb();
-      }, 800);
+      }, 500);
       this.deadlineTimer = setTimeout(() => {
         this.settleDouyinWeb(null, new Error(DOUYIN_WEB_FAIL_MESSAGE), 'timeout');
       }, 25000);
@@ -1200,6 +1934,19 @@ export struct ShareParseDialog {
       line += ` [${i + 1}]${fps[i]}`;
     }
     logInfo(line);
+  }
+
+  /**
+   * r496：渲染等待的定性日志（每次提取至多一行）——hit=video 是 video 元素
+   * 给了直链、data 是性能探针旁路捞到播放地址、error 是页面自渲染错误文本、
+   * timeout 是视频轨渲染等待到点仍无果；host 是命中地址的域名（无地址给 '-'）。
+   */
+  private logRenderHit(kind: string, url: string): void {
+    if (this.webRenderHitLogged) {
+      return;
+    }
+    this.webRenderHitLogged = true;
+    logInfo(`ShareParse douyin render hit=${kind} host=${url.length > 0 ? spHostOf(url) : '-'}`);
   }
 
   /**
@@ -1383,6 +2130,976 @@ export struct ShareParseDialog {
     deliver();
   }
 
+  /**
+   * r498：小红书 Web 提取入口（与抖音 extractDouyinViaWeb 同构）。让隐藏
+   * Web 加载落点页，500ms 一轮询 DOM，12 秒渲染等待上限（判定在
+   * pollXhsWeb 末尾），15 秒总截止兜底；成功 resolve、失败 reject，
+   * 都经 settleXhsWeb 收尾。UA 在入口显式设成桌面口径（落点页是桌面
+   * 网页；与抖音轨共用 Web，抖音入口同样显式设回微信 UA）。
+   */
+  private extractXhsViaWeb(url: string): Promise<ShareParseResult> {
+    return new Promise<ShareParseResult>((resolve: (r: ShareParseResult) => void,
+      reject: (e: Error) => void) => {
+      this.xhsSettled = false;
+      this.xhsResolve = resolve;
+      this.xhsReject = reject;
+      this.xhsStartAt = Date.now();
+      this.xhsTargetUrl = url;
+      this.xhsLoadIssued = false;
+      this.xhsReloadIssued = false;
+      this.xhsSchemeJumpLogged = false;
+      this.xhsPollCount = 0;
+      this.xhsSawRender = false;
+      this.xhsRenderHitLogged = false;
+      this.xhsErrorStreak = 0;
+      this.xhsPageTextLast = '';
+      this.xhsPrevKeptKey = '';
+      this.xhsNoVideoStreak = 0;
+      this.xhsTapIssued = false;
+      this.xhsSettleBest = false;
+      this.xhsPendingVideoUrl = '';
+      this.xhsPendingFromPerf = false;
+      this.xhsPendingMixed = false;
+      this.xhsLiveVideos = [];
+      this.xhsLiveVideoFromPerf = [];
+      this.xhsLiveVideoFromState = [];
+      this.xhsCollectDone = false;
+      this.xhsPageTurns = 0;
+      this.xhsTurnPollMark = -1;
+      this.xhsVideosAtTurn = 0;
+      this.xhsTurnTapped = false;
+      try {
+        this.webController.setCustomUserAgent(XHS_WEB_UA);
+      } catch (e) {
+        logWarn(`小红书解析 Web 设置 UA 失败: ${(e as Error).message}`);
+      }
+      logInfo(`ShareParseWeb xhs start url=${url} id=${spXhsNoteId(url)} ua=desktop`);
+      this.tryStartXhsLoad();
+      this.xhsPollTimer = setInterval(() => {
+        this.pollXhsWeb();
+      }, 500);
+      this.xhsDeadlineTimer = setTimeout(() => {
+        this.logXhsRenderHit('timeout', 0, this.xhsSawRender ? 'no-media' : 'no-render');
+        this.settleXhsWeb(null, new Error(XHS_WEB_FAIL_MESSAGE), 'timeout');
+      }, 15000);
+    });
+  }
+
+  /** r498：发出小红书目标导航（只发一次；控制器还没挂上时等 onControllerAttached 补发，与抖音同口径） */
+  private tryStartXhsLoad(): void {
+    if (this.xhsSettled || this.xhsLoadIssued || this.xhsTargetUrl.length === 0) {
+      return;
+    }
+    if (!this.webAttached) {
+      return;
+    }
+    this.xhsLoadIssued = true;
+    try {
+      this.webController.loadUrl(this.xhsTargetUrl);
+    } catch (e) {
+      logWarn(`小红书解析 Web 加载失败: ${(e as Error).message}`);
+    }
+  }
+
+  /**
+   * r498：小红书渲染等待的定性日志（每次提取至多一行）——hit=video 是
+   * video 元素（或性能探针旁路）给了直链、images 是图文图集组装成功、
+   * error 是页面自渲染错误文本、timeout 是 12 秒到点仍无果（stage 分
+   * no-render 页面没渲染出来 / no-media 渲染了但没提取到媒体）。
+   */
+  private logXhsRenderHit(kind: string, n: number, stage: string = ''): void {
+    if (this.xhsRenderHitLogged) {
+      return;
+    }
+    this.xhsRenderHitLogged = true;
+    logInfo(`ShareParse xhs render hit=${kind} n=${n}${stage.length > 0 ? ` stage=${stage}` : ''}`);
+  }
+
+  /**
+   * r499：实况 / 混合命中的定性日志——与 logXhsRenderHit 共用「每次提取
+   * 至多一行」口径，但混合命中的行式不同（要同时报视频与图片数）：
+   * ShareParse xhs render hit=mixed video=<v> images=<n>。
+   * r500：视频数改为入参（多实况笔记整组视频，单实况时仍是 1）。
+   */
+  private logXhsRenderMixed(videoCount: number, imageCount: number): void {
+    if (this.xhsRenderHitLogged) {
+      return;
+    }
+    this.xhsRenderHitLogged = true;
+    logInfo(`ShareParse xhs render hit=mixed video=${videoCount} images=${imageCount}`);
+  }
+
+  /** r500：视频去重键——同一视频重复请求时签名参数会变，路径不变，按去掉查询串的路径认同一条 */
+  private xhsVideoKey(url: string): string {
+    return url.split('?')[0];
+  }
+
+  /**
+   * r501：视频路径键——再去掉协议与域名，只剩路径（仍去查询串）。同一
+   * 视频在页面状态数据里可能挂在另一家 CDN 域名下（路径相同），全串
+   * 键认不出是同一条，内存来源并入前先按本键与已收集的逐条比对。
+   */
+  private xhsVideoPathKey(url: string): string {
+    let s: string = url;
+    const schemeEnd: number = s.indexOf('://');
+    if (schemeEnd >= 0) {
+      const hostEnd: number = s.indexOf('/', schemeEnd + 3);
+      s = hostEnd >= 0 ? s.substring(hostEnd) : '/';
+    }
+    const q: number = s.indexOf('?');
+    if (q >= 0) {
+      s = s.substring(0, q);
+    }
+    return s;
+  }
+
+  /**
+   * r502：实况组单条并入——返回 true 表示新追加了一条。非 http 地址
+   * 拒收；与池中已有条目同全串键（xhsVideoKey，去查询串）时不追加，
+   * 其中「perf 旁路先记下、后拿到元素直链」时原地替换成元素版（更
+   * 可靠），顺序不动、也不算新增；已验证地址（元素 / perf）与池中
+   * 内存探针条目只是换 CDN 域名（路径键相同）时同样原地顶替那条未
+   * 验证条目。三个平行数组（地址 / 是否来自
+   * perf / 是否来自内存探针）同进同出。r500 的 collectXhsVideos 与
+   * r502 的 harvestXhsStateVideos 共用本口径。
+   */
+  private pushXhsLiveVideo(url: string, fromPerf: boolean, fromState: boolean): boolean {
+    if (!url.startsWith('http')) {
+      return false;
+    }
+    const key: string = this.xhsVideoKey(url);
+    for (let i: number = 0; i < this.xhsLiveVideos.length; i++) {
+      if (this.xhsVideoKey(this.xhsLiveVideos[i]) === key) {
+        if (this.xhsLiveVideoFromPerf[i] && !fromPerf && !fromState) {
+          this.xhsLiveVideos[i] = url;
+          this.xhsLiveVideoFromPerf[i] = false;
+        }
+        return false;
+      }
+    }
+    // r502：内存探针先落袋的条目未经页面请求验证——后来到的已验证地址
+    // （元素 / perf）若只是换了 CDN 域名（路径键相同），原地顶替那条
+    // state 条目，不另起一条重复计数（perf 后到不冲突）。
+    if (!fromState) {
+      const pKey: string = this.xhsVideoPathKey(url);
+      for (let i: number = 0; i < this.xhsLiveVideos.length; i++) {
+        if (this.xhsLiveVideoFromState[i] && this.xhsVideoPathKey(this.xhsLiveVideos[i]) === pKey) {
+          this.xhsLiveVideos[i] = url;
+          this.xhsLiveVideoFromPerf[i] = fromPerf;
+          this.xhsLiveVideoFromState[i] = false;
+          return false;
+        }
+      }
+    }
+    this.xhsLiveVideos.push(url);
+    this.xhsLiveVideoFromPerf.push(fromPerf);
+    this.xhsLiveVideoFromState.push(fromState);
+    return true;
+  }
+
+  /**
+   * r500：把本轮见到的一切视频线索并进实况组（xhsLiveVideos），返回新增
+   * 条数。来源优先级即 slide 顺序的近似：video 元素地址（DOM 序）→ 元素
+   * 与全局 data 属性里的潜伏地址 → perf 条目（请求序）。同一视频先被
+   * perf 旁路记下、后拿到元素直链时原地替换成元素版（更可靠），顺序不动。
+   * r502：内存探针来源（data.stateVideoUrls）不再在这里并——改由
+   * harvestXhsStateVideos 每轮无条件收获（病灶见其注释）。
+   */
+  private collectXhsVideos(data: XhsWebData): number {
+    let added: number = 0;
+    const videoRecs: XhsWebVideo[] = data.videos;
+    for (const rec of videoRecs) {
+      if (this.pushXhsLiveVideo(rec.url, false, false)) {
+        added++;
+      }
+      if (rec.dormant.length > 0) {
+        if (this.pushXhsLiveVideo(rec.dormant, false, false)) {
+          added++;
+        }
+      }
+    }
+    for (const d of data.dormantVideoUrls) {
+      if (this.pushXhsLiveVideo(d, false, false)) {
+        added++;
+      }
+    }
+    for (const p of data.perfVideos) {
+      if (this.pushXhsLiveVideo(p, true, false)) {
+        added++;
+      }
+    }
+    return added;
+  }
+
+  /**
+   * r502：内存探针收获——把本轮状态对象里扫到的视频地址
+   * （data.stateVideoUrls）并进实况组，pollXhsWeb 每轮无条件调用，
+   * 不再等任何命中 / 待组装状态。
+   * r501 的病灶在收获闸门：r501 真机第二轮（t=1123ms）探针命中
+   * __INITIAL_STATE__、扫到 6 条地址（stateVids=6），但那一轮还没有
+   * 元素 / perf 视频命中、kept=0，xhsPendingMixed 未置位——而 state
+   * 地址唯一的并入点在 collectXhsVideos 里、只在 pending 后才被调
+   * 用——6 条随该轮快照被丢弃；下一轮起状态对象已被页面水合消费
+   * （stateHit=-），第四轮 perf 命中置 pending 后再 collect 时 state
+   * 已空，全程没有任何一行 collect +state。状态对象只存在约一轮，
+   * 收获必须在探到的当轮落袋；收集池本身每次提取只在开头重置一次、
+   * 轮内只增不减，后续空轮不会覆盖存量。
+   * 并入口径与 r501 一致：状态地址未经页面实际请求验证，不替换已收
+   * 集的任何条目；同视频可能换 CDN 域名在状态里再出现，并入前先按
+   * xhsVideoPathKey 与池中逐条比对，路径相同视为同一条；剩下的再走
+   * pushXhsLiveVideo 的全串去重。每条被拒都记账（non-http / path-dup
+   * / key-dup），本轮只要探到地址就必落一行收获日志（added 可为 0）：
+   * ShareParseWeb xhs collect +state added=<n> total=<m> rejected=<r>，
+   * 有拒绝时附首条样本与原因，供下份日志直接判读。
+   */
+  private harvestXhsStateVideos(data: XhsWebData): void {
+    if (data.stateVideoUrls.length === 0) {
+      return;
+    }
+    let added: number = 0;
+    let rejected: number = 0;
+    let firstRejected: string = '';
+    let firstWhy: string = '';
+    const noteReject = (url: string, why: string): void => {
+      rejected++;
+      if (firstRejected.length === 0) {
+        firstRejected = url;
+        firstWhy = why;
+      }
+    };
+    for (const s of data.stateVideoUrls) {
+      if (!s.startsWith('http')) {
+        noteReject(s, 'non-http');
+        continue;
+      }
+      const sPath: string = this.xhsVideoPathKey(s);
+      let dup: boolean = false;
+      for (const existing of this.xhsLiveVideos) {
+        if (this.xhsVideoPathKey(existing) === sPath) {
+          dup = true;
+          break;
+        }
+      }
+      if (dup) {
+        noteReject(s, 'path-dup');
+        continue;
+      }
+      if (this.pushXhsLiveVideo(s, false, true)) {
+        added++;
+      } else {
+        noteReject(s, 'key-dup');
+      }
+    }
+    logInfo(`ShareParseWeb xhs collect +state added=${added} total=${this.xhsLiveVideos.length} ` +
+      `rejected=${rejected} stateHit=${data.stateHitName.length > 0 ? data.stateHitName : '-'}` +
+      (rejected > 0 ? ` first=${spTrunc(firstRejected, 80)} why=${firstWhy}` : ''));
+  }
+
+  /**
+   * r500：实况组收集的驱动——每轮在 collectXhsVideos 之后调用，决定
+   * 「收齐了 / 再翻一页 / 到此为止」。预期总数取围栏后静图数与轮播总
+   * 张数（slideTotal）的较大者（每张实况恰好配一个视频、静图也在候选
+   * 里，所以拿满静图数即整组）。翻页节奏：页面先跑满 2 秒才翻第一页；
+   * 一页翻完等两轮没新视频就补点一次唤醒新 slide，四轮还没有就判这
+   * 条路走不通、收集结束（上限兜底会按已收集的交付，不硬凑）；翻页
+   * 总轮数与 9.5 秒时间闸双限，留出稳定收尾的余量。收集结束只置
+   * xhsCollectDone，收尾判定在 pollXhsWeb 本体。
+   */
+  private driveXhsCollection(data: XhsWebData, keptCount: number): void {
+    if (this.xhsCollectDone) {
+      return;
+    }
+    const expected: number = Math.max(keptCount, data.slideTotal > 0 ? data.slideTotal : 0);
+    if (expected > 0 && this.xhsLiveVideos.length >= expected) {
+      this.xhsCollectDone = true;
+      logInfo(`ShareParseWeb xhs collect done videos=${this.xhsLiveVideos.length} expected=${expected} turns=${this.xhsPageTurns}`);
+      return;
+    }
+    const elapsed: number = Date.now() - this.xhsStartAt;
+    if (this.xhsTurnPollMark >= 0) {
+      if (this.xhsLiveVideos.length > this.xhsVideosAtTurn) {
+        // 这页翻得值：清掉在途标记，下面接着判要不要再翻
+        this.xhsTurnPollMark = -1;
+        this.xhsTurnTapped = false;
+      } else {
+        const since: number = this.xhsPollCount - this.xhsTurnPollMark;
+        if (since >= 2 && !this.xhsTurnTapped) {
+          this.xhsTurnTapped = true;
+          logInfo('ShareParseWeb xhs tap after turn');
+          try {
+            this.webController.runJavaScript(DOUYIN_TAP_SCRIPT).catch(() => {
+              // 点不到也没关系，还有两轮观察期
+            });
+          } catch (e) {
+            // 控制器异常时忽略
+          }
+          return;
+        }
+        if (since >= 4) {
+          this.xhsCollectDone = true;
+          this.xhsTurnPollMark = -1;
+          logInfo(`ShareParseWeb xhs collect blocked: turn yielded no new video videos=${this.xhsLiveVideos.length} expected=${expected}`);
+          return;
+        }
+        return;
+      }
+    }
+    const maxTurns: number = Math.max(expected, 2) + 1;
+    if (this.xhsLiveVideos.length >= 1 && this.xhsPageTurns < maxTurns && elapsed >= 2000 && elapsed < 9500) {
+      this.xhsPageTurns++;
+      this.xhsTurnPollMark = this.xhsPollCount;
+      this.xhsVideosAtTurn = this.xhsLiveVideos.length;
+      this.xhsTurnTapped = false;
+      logInfo(`ShareParseWeb xhs page turn #${this.xhsPageTurns} videos=${this.xhsLiveVideos.length} expected=${expected} hasNext=${data.hasNextControl ? 1 : 0}`);
+      try {
+        this.webController.runJavaScript(XHS_NEXT_SLIDE_SCRIPT).then((r: string) => {
+          logInfo(`ShareParseWeb xhs page turn via=${(r ?? '').replace(/"/g, '')}`);
+        }).catch(() => {
+          // 翻页脚本失败不致命，观察期到点会判收集结束
+        });
+      } catch (e) {
+        // 控制器没挂上时调用会抛，观察期到点会判收集结束
+      }
+    } else if (this.xhsPageTurns >= maxTurns || elapsed >= 9500) {
+      this.xhsCollectDone = true;
+      logInfo(`ShareParseWeb xhs collect stop turns=${this.xhsPageTurns} videos=${this.xhsLiveVideos.length} expected=${expected}`);
+    }
+  }
+
+  /** r498：小红书提取收尾（只生效一次）：停轮询与截止、停加载，再兑现承诺（与抖音 settle 同构） */
+  private settleXhsWeb(result: ShareParseResult | null, error: Error | null, reason: string): void {
+    if (this.xhsSettled) {
+      return;
+    }
+    this.xhsSettled = true;
+    const elapsed: number = this.xhsStartAt > 0 ? Date.now() - this.xhsStartAt : 0;
+    logInfo(`ShareParseWeb xhs settle reason=${reason} elapsed=${elapsed}ms polls=${this.xhsPollCount}` +
+      `${this.xhsSettleBest ? ' best=1' : ''}`);
+    if (this.xhsPollTimer >= 0) {
+      clearInterval(this.xhsPollTimer);
+      this.xhsPollTimer = -1;
+    }
+    if (this.xhsDeadlineTimer >= 0) {
+      clearTimeout(this.xhsDeadlineTimer);
+      this.xhsDeadlineTimer = -1;
+    }
+    const res: ((r: ShareParseResult) => void) | null = this.xhsResolve;
+    const rej: ((e: Error) => void) | null = this.xhsReject;
+    this.xhsResolve = null;
+    this.xhsReject = null;
+    try {
+      this.webController.stop();
+    } catch (e) {
+      // 控制器没挂上时调用会抛，忽略
+    }
+    if (result !== null && res !== null) {
+      res(result);
+    } else if (rej !== null) {
+      rej(error !== null ? error : new Error(XHS_WEB_FAIL_MESSAGE));
+    }
+  }
+
+  /**
+   * r506：推特 Web 轨入口（与小红书 extractXhsViaWeb 同构）。UA 设回
+   * 浏览器默认口径——用户在内置浏览器（默认 UA）里已证实墓碑推文能播，
+   * 隐藏 Web 与浏览器共用 cookie 存储，登录态直接可用；不要换桌面 UA。
+   * 500ms 一轮询 DOM，12 秒收尾上限在 pollTwWeb 里，15 秒是硬截止。
+   */
+  private extractTwViaWeb(url: string): Promise<ShareParseResult> {
+    return new Promise<ShareParseResult>((resolve, reject) => {
+      this.twResolve = resolve;
+      this.twReject = reject;
+      this.twSettled = false;
+      this.twStartAt = Date.now();
+      this.twTargetUrl = url;
+      this.twLoadIssued = false;
+      this.twReloadIssued = false;
+      this.twSchemeJumpLogged = false;
+      this.twPollCount = 0;
+      this.twSawRender = false;
+      this.twRenderHitLogged = false;
+      this.twRevealClicked = false;
+      this.twRevealInFlight = false;
+      this.twGateLogged = '';
+      this.twErrorStreak = 0;
+      this.twLoggedOutStreak = 0;
+      this.twPageTextLast = '';
+      this.twPrevKey = '';
+      this.twBestResult = null;
+      this.twSettleBest = false;
+      try {
+        let ua: string = '';
+        try {
+          ua = SettingsStore.getInstance().getEffectiveUserAgent(false);
+        } catch (e) {
+          ua = '';
+        }
+        this.webController.setCustomUserAgent(ua.length > 0 ? ua : DEFAULT_USER_AGENT);
+      } catch (e) {
+        // 控制器没挂上时调用会抛，忽略（挂载回调会再试发导航）
+      }
+      logInfo(`ShareParseWeb tw start url=${url} id=${spTwTweetId(url)} ua=browser`);
+      this.tryStartTwLoad();
+      this.twPollTimer = setInterval(() => {
+        this.pollTwWeb();
+      }, 500);
+      this.twDeadlineTimer = setTimeout(() => {
+        if (!this.twSettled) {
+          // r507：硬截止时 gate 还盖着（12 秒分支没赶上收尾）同样按 gate 定性，不给泛化文案
+          if (this.twGateLogged.length > 0) {
+            this.logTwRenderHit('error', 0, `gate-${this.twGateLogged}`);
+            this.settleTwWeb(null, new Error(this.twGateFailMessage(this.twGateLogged)),
+              `blocked-gate-${this.twGateLogged}`);
+          } else {
+            this.logTwRenderHit('timeout', 0, this.twSawRender ? 'no-media' : 'no-render');
+            this.settleTwWeb(null, new Error(TW_WEB_FAIL_MESSAGE), 'timeout');
+          }
+        }
+      }, 15000);
+    });
+  }
+
+  /** r506：控制器挂上后才真发导航（与 tryStartXhsLoad 同构） */
+  private tryStartTwLoad(): void {
+    if (this.twSettled || this.twLoadIssued || this.twTargetUrl.length === 0) {
+      return;
+    }
+    try {
+      this.webController.loadUrl(this.twTargetUrl);
+      this.twLoadIssued = true;
+      logInfo('ShareParseWeb tw loadUrl issued');
+    } catch (e) {
+      // 控制器未挂载时 loadUrl 会抛，onControllerAttached 会再调本函数
+    }
+  }
+
+  /** r507：gate 类别 → 专用失败文案（sensitive 走拦截层文案，其余（login）走登录墙文案） */
+  private twGateFailMessage(gate: string): string {
+    return gate === 'login' ? TW_WEB_GATE_LOGIN_MESSAGE : TW_WEB_GATE_SENSITIVE_MESSAGE;
+  }
+
+  /** r506：定性行——每次提取只落一行（hit=video / images / mixed / error / timeout，timeout 带 stage 分清没渲染还是没提取到） */
+  private logTwRenderHit(kind: string, n: number, stage: string = ''): void {
+    if (this.twRenderHitLogged) {
+      return;
+    }
+    this.twRenderHitLogged = true;
+    logWarn(`ShareParse tw web hit=${kind} n=${n}${stage.length > 0 ? ` stage=${stage}` : ''}`);
+  }
+
+  /** r506：推特提取收尾（只生效一次）：停轮询与截止、停加载，再兑现承诺（与小红书 settle 同构） */
+  private settleTwWeb(result: ShareParseResult | null, error: Error | null, reason: string): void {
+    if (this.twSettled) {
+      return;
+    }
+    this.twSettled = true;
+    const elapsed: number = this.twStartAt > 0 ? Date.now() - this.twStartAt : 0;
+    logInfo(`ShareParseWeb tw settle reason=${reason} elapsed=${elapsed}ms polls=${this.twPollCount}` +
+      `${this.twSettleBest ? ' best=1' : ''}`);
+    if (this.twPollTimer >= 0) {
+      clearInterval(this.twPollTimer);
+      this.twPollTimer = -1;
+    }
+    if (this.twDeadlineTimer >= 0) {
+      clearTimeout(this.twDeadlineTimer);
+      this.twDeadlineTimer = -1;
+    }
+    const res: ((r: ShareParseResult) => void) | null = this.twResolve;
+    const rej: ((e: Error) => void) | null = this.twReject;
+    this.twResolve = null;
+    this.twReject = null;
+    try {
+      this.webController.stop();
+    } catch (e) {
+      // 控制器没挂上时调用会抛，忽略
+    }
+    if (result !== null && res !== null) {
+      res(result);
+    } else if (rej !== null) {
+      rej(error !== null ? error : new Error(TW_WEB_FAIL_MESSAGE));
+    }
+  }
+
+  /**
+   * r506：一轮推特 DOM 轮询。判定顺序：敏感确认钮先点（点完等媒体露
+   * 出）→ 每轮用 ShareParser.twitterWebResult 组装（视频在前、图片在
+   * 后）→ 纯视频立即收尾、图文 / 混合等候选签名连续两轮一致且已过
+   * 2.5 秒再收尾 → 页面自渲染错误文案连续两轮按页错收尾 → 12 秒上
+   * 限（有最佳快照按快照交付，否则按 stage 失败）。
+   * r507：gate（sensitive / login）在场时上面所有成功 / 页错收尾全
+   * 部封死——gate 盖着时收集到的图是警告的模糊占位图（r506 真机假
+   * 成功定性），只继续发确认钮点击与轮询，也不更新最佳快照、候选签
+   * 名清零；12 秒上限 gate 还在 → 按 gate 类别给专用失败文案收尾
+   * （reason=blocked-gate-<gate>）。gate 解除后的帧按原口径走。登录
+   * 墙在加载早期可能闪现（无 article 时误判），只在上限那一帧仍在
+   * 场才算数、不会误杀正常渲染。
+   * r509：auth=logged-out 连 3 轮且（gate 在场或本轮毫无媒体信号）
+   * → 登录墙提前收尾（reason=blocked-login-wall，文案
+   * TW_WEB_LOGIN_WALL_MESSAGE 引导去浏览页签登录）：r508 真机定性
+   * 未登录视角的敏感警告根本没有可点的「显示」钮，等满 12 秒纯空转。
+   */
+  private pollTwWeb(): void {
+    if (this.twSettled) {
+      return;
+    }
+    try {
+      this.webController.runJavaScript(TW_POLL_SCRIPT).then((raw: string) => {
+        if (this.twSettled) {
+          return;
+        }
+        let payload: string = raw ?? '';
+        if (payload.startsWith('"')) {
+          try {
+            payload = JSON.parse(payload) as string;
+          } catch (e) {
+            payload = '';
+          }
+        }
+        const data: TwWebData | null = payload.length > 0 ? ShareParser.parseTwWebData(payload) : null;
+        if (data === null) {
+          return;
+        }
+        this.twPollCount++;
+        const elapsed: number = Date.now() - this.twStartAt;
+        if (data.htmlLen > 2000) {
+          this.twSawRender = true;
+        }
+        this.twPageTextLast = data.pageText;
+        const kept: TwWebImage[] = ShareParser.twKeptImages(data);
+        const authShown: string = data.auth === 'in' ? 'logged-in' : (data.auth === 'out' ? 'logged-out' : '-');
+        logInfo(`ShareParseWeb tw poll#${this.twPollCount} t=${elapsed} v=${data.video.length > 0 ? 1 : 0} ` +
+          `hv=${data.hasVideo ? 1 : 0} perf=${data.perf.length > 0 ? 1 : 0} perfs=${data.perfVideos.length} ` +
+          `svids=${data.stateVideoUrls.length} imgs=${data.images.length} kept=${kept.length} ` +
+          `gate=${data.gate.length > 0 ? data.gate : '-'} auth=${authShown} htmlLen=${data.htmlLen}`);
+        // r507：reveal 探针每轮一行——钮探没探到、点没点成，下份日志直接定性
+        logInfo(`ShareParseWeb tw web reveal probe btn=${data.revealBtn.length > 0 ? data.revealBtn : '-'} ` +
+          `clicked=${this.twRevealClicked ? 1 : 0}`);
+        // r509：未登录连续轮数镜像——auth='out' 才累加，其余帧（in / 探不到）立即清零，必须连 3 轮
+        if (data.auth === 'out') {
+          this.twLoggedOutStreak++;
+        } else {
+          this.twLoggedOutStreak = 0;
+        }
+        // 与小红书轨同一个安全网：第 3 轮地址仍空 / about:blank 时重发一次导航
+        if (this.twPollCount === 3 && !this.twReloadIssued) {
+          let cur: string = '';
+          try {
+            cur = this.webController.getUrl();
+          } catch (e) {
+            cur = '';
+          }
+          if (cur.length === 0 || cur === 'about:blank') {
+            this.twReloadIssued = true;
+            try {
+              this.webController.loadUrl(this.twTargetUrl);
+              logInfo('ShareParseWeb tw reload issued');
+            } catch (e) {
+              // 忽略
+            }
+          }
+        }
+        // 页面状态定性（敏感拦截层 / 登录墙）：镜像当前帧，出现 / 解除各落一行
+        if (data.gate !== this.twGateLogged) {
+          if (data.gate.length > 0) {
+            logInfo(`ShareParseWeb tw web gate=${data.gate}`);
+          } else if (this.twGateLogged.length > 0) {
+            logInfo('ShareParseWeb tw web gate cleared');
+          }
+          this.twGateLogged = data.gate;
+        }
+        const gated: boolean = data.gate.length > 0;
+        // 敏感内容确认钮：探到钮就发点击脚本；脚本回 clicked 才置位，
+        // 回 none（钮还没长出来 / 没匹配上）下一轮重试，不再一锤定音
+        if (data.revealGate && !this.twRevealClicked && !this.twRevealInFlight) {
+          this.twRevealInFlight = true;
+          logInfo('ShareParseWeb tw web reveal clicked');
+          try {
+            this.webController.runJavaScript(TW_REVEAL_SCRIPT).then((r: string) => {
+              this.twRevealInFlight = false;
+              let out: string = r ?? '';
+              if (out.startsWith('"')) {
+                try {
+                  out = JSON.parse(out) as string;
+                } catch (e) {
+                  // 解包失败就按原文落日志
+                }
+              }
+              if (out.startsWith('clicked')) {
+                this.twRevealClicked = true;
+              }
+              logInfo(`ShareParseWeb tw web reveal result=${out}`);
+            }).catch((e: Error) => {
+              this.twRevealInFlight = false;
+              logWarn(`ShareParseWeb tw web reveal failed msg=${e.message}`);
+            });
+          } catch (e) {
+            this.twRevealInFlight = false;
+          }
+        }
+        // 本轮组装（有结果就更新最佳快照与候选签名）。r507：gate 在场
+        // 强制不组装（result=null 连带签名清零、快照不更新）——gate 盖着
+        // 时页面里只有警告的模糊占位图，组装出来就是 r506 的假成功
+        const result: ShareParseResult | null = gated ? null : ShareParser.twitterWebResult(data);
+        if (result !== null) {
+          this.twBestResult = result;
+          const sig: string = result.candidates.map((c: ShareCandidate): string => c.url).join('|');
+          const hasVideo: boolean = result.candidates.some((c: ShareCandidate): boolean => c.kind === 'video');
+          const videoCount: number = result.candidates.filter((c: ShareCandidate): boolean => c.kind === 'video').length;
+          const imgCount: number = result.candidates.length - videoCount;
+          if (hasVideo && data.images.length === 0) {
+            // 纯视频：媒体齐了（图片一张都没有），立即收尾
+            this.logTwRenderHit('video', result.candidates.length);
+            logWarn(`推特页面解析成功: ${result.title}，${result.candidates.length} 个媒体`);
+            this.settleTwWeb(result, null, 'success-video');
+            return;
+          }
+          if (sig === this.twPrevKey && elapsed >= 2500) {
+            // 图文 / 混合：候选连续两轮一致且已过 2.5 秒，判定稳定收尾
+            const kind: string = hasVideo ? 'mixed' : 'images';
+            this.logTwRenderHit(kind, result.candidates.length);
+            logWarn(`推特页面解析成功: ${result.title}，${result.candidates.length} 个媒体`);
+            this.settleTwWeb(result, null, hasVideo ? 'success-mixed' : 'success-images');
+            return;
+          }
+          this.twPrevKey = sig;
+        } else {
+          this.twPrevKey = '';
+        }
+        // 页面自渲染错误文案：没提取到任何媒体时才算数，连续两轮命中按页错收尾（r507：gate 在场不走此路，上限处按 gate 定性）
+        if (result === null && !gated) {
+          const marker: string = spTwErrorMarker(data.pageText);
+          if (marker.length > 0 && data.htmlLen > 0) {
+            this.twErrorStreak++;
+            if (this.twErrorStreak >= 2) {
+              logInfo(`ShareParseWeb tw pageText=${spTrunc(this.twPageTextLast.replace(/[\r\n]+/g, ' '), 160)}`);
+              this.logTwRenderHit('error', 0);
+              this.settleTwWeb(null, new Error(TW_WEB_FAIL_MESSAGE), 'page-error');
+              return;
+            }
+          } else {
+            this.twErrorStreak = 0;
+          }
+        }
+        // r509：登录墙提前收尾——auth=logged-out 连 3 轮且（gate 在场或
+        // 本轮毫无媒体信号）时立即按登录墙定性收尾，不再空转满 12 秒：
+        // 未登录视角的敏感警告没有「显示」钮可点（r508 真机 probe 恒
+        // btn=-），等下去不会有进展。有媒体信号的帧不触发（公开推文未
+        // 登录也能渲染，组装 / 稳定收尾在上面已先行处理）；auth 要页面
+        // 渲染出登录链接才报 out、再加连 3 轮，慢渲染不会误伤。
+        if (this.twLoggedOutStreak >= 3) {
+          const noMedia: boolean = result === null && kept.length === 0 &&
+            data.video.length === 0 && data.perfVideos.length === 0 && data.stateVideoUrls.length === 0;
+          if (gated || noMedia) {
+            logInfo(`ShareParseWeb tw web login wall streak=${this.twLoggedOutStreak} poll=${this.twPollCount} ` +
+              `gate=${data.gate.length > 0 ? data.gate : '-'}`);
+            this.logTwRenderHit('error', 0, 'login-wall');
+            this.settleTwWeb(null, new Error(TW_WEB_LOGIN_WALL_MESSAGE), 'blocked-login-wall');
+            return;
+          }
+        }
+        // 12 秒上限：gate 还在按 gate 定性失败；有最佳快照按快照交付，否则按 stage 失败
+        if (elapsed >= 12000) {
+          if (gated) {
+            this.logTwRenderHit('error', 0, `gate-${data.gate}`);
+            this.settleTwWeb(null, new Error(this.twGateFailMessage(data.gate)), `blocked-gate-${data.gate}`);
+          } else if (this.twBestResult !== null) {
+            const best: ShareParseResult = this.twBestResult;
+            const hasVideo: boolean = best.candidates.some((c: ShareCandidate): boolean => c.kind === 'video');
+            const hasImage: boolean = best.candidates.some((c: ShareCandidate): boolean => c.kind === 'image');
+            const kind: string = hasVideo && hasImage ? 'mixed' : (hasVideo ? 'video' : 'images');
+            this.logTwRenderHit(kind, best.candidates.length);
+            logWarn(`推特页面解析成功: ${best.title}，${best.candidates.length} 个媒体`);
+            this.twSettleBest = true;
+            this.settleTwWeb(best, null, 'success-best');
+          } else {
+            this.logTwRenderHit('timeout', 0, this.twSawRender ? 'no-media' : 'no-render');
+            this.settleTwWeb(null, new Error(TW_WEB_FAIL_MESSAGE), 'timeout');
+          }
+        }
+      }).catch((e: Error) => {
+        logWarn(`ShareParseWeb tw poll error msg=${e.message}`);
+      });
+    } catch (e) {
+      // 控制器没挂上时调用会抛，忽略
+    }
+  }
+
+  /**
+   * r498：一轮小红书 DOM 轮询。判定顺序与抖音轨同构：video 直链 → 性能
+   * 探针旁路 → 页面自渲染错误文本（连续两轮）→ 视频笔记模拟点击唤醒 →
+   * 图文双轮稳定收尾 → 12 秒上限（有图走最佳图集、否则按 stage 失败）。
+   * 视频笔记（有 video 元素 / og:type 带 video / 当前地址带 type=video）
+   * 永不走图文收尾——封面图混进来会误报（抖音 r317 同一个坑）。
+   * r499：视频命中先分流——纯视频（kept==0 / 唯一图是封面）立即收尾；
+   * 实况 / 混合（kept>=2，或 kept==1 判真照片）记待组装视频，在图文
+   * 稳定判定处多一条混合收尾（视频 + 静图全量），12 秒上限处同样先按
+   * 混合最佳快照兜底、图集散尽才降为纯视频。
+   * r500：图片计数改走围栏后口径（xhsFilterImages）；实况 / 混合先入
+   * 收集态——整组视频靠 DOM 枚举 + perf 全量 + 脚本翻页收齐，收集结束
+   * （xhsCollectDone）才许稳定收尾，上限兜底按已收集的整组交付。
+   */
+  private pollXhsWeb(): void {
+    if (this.xhsSettled) {
+      return;
+    }
+    try {
+      this.webController.runJavaScript(XHS_POLL_SCRIPT).then((raw: string) => {
+        if (this.xhsSettled) {
+          return;
+        }
+        // 解包口径与抖音轮询一致：字符串结果会被 ArkWeb 再包一层引号
+        let payload: string = (raw ?? '').trim();
+        if (payload.startsWith('"')) {
+          try {
+            payload = JSON.parse(payload) as string;
+          } catch (e) {
+            payload = '';
+          }
+        }
+        if (payload.length === 0) {
+          return;
+        }
+        const data: XhsWebData | null = ShareParser.parseXhsWebData(payload);
+        if (data === null) {
+          return;
+        }
+        this.xhsPollCount++;
+        if (data.htmlLen > 2000) {
+          this.xhsSawRender = true;
+        }
+        if (data.pageText.length > 0) {
+          this.xhsPageTextLast = data.pageText;
+        }
+        const filtered: XhsFilterResult = ShareParser.xhsFilterImages(data);
+        const kept: XhsWebImage[] = filtered.kept;
+        logInfo(`ShareParseWeb xhs poll#${this.xhsPollCount} t=${Date.now() - this.xhsStartAt}ms ` +
+          `v=${data.video.length > 0 ? spTrunc(data.video, 120) : '-'} hv=${data.hasVideo ? 1 : 0} ` +
+          `perf=${data.perf.length > 0 ? spTrunc(data.perf, 120) : '-'} ` +
+          `title=${data.title.length > 0 ? spTrunc(data.title, 40) : '-'} imgs=${data.images.length} ` +
+          `kept=${kept.length} dropped=${filtered.dropped}${filtered.fenced ? ' fence=wl' : ''} ` +
+          `vids=${data.videos.length} perfs=${data.perfVideos.length} ` +
+          `stateVids=${data.stateVideoUrls.length} stateHit=${data.stateHitName.length > 0 ? data.stateHitName : '-'} ` +
+          `htmlLen=${data.htmlLen}`);
+        // r502：内存探针收获——状态对象在页面水合后只存在约一轮，必须
+        // 在探到的当轮就落袋，且不能等视频命中 / 待组装置位（r501 真机
+        // 就是死在这里：探到 6 条的那轮没命中视频、收获没被调用，下一
+        // 轮状态已被消费）。每轮无条件先收，收集池只增不减，后续空轮
+        // 不覆盖存量。
+        this.harvestXhsStateVideos(data);
+        // 安全网：第 3 轮（约 1.5 秒）当前地址仍是 about:blank，说明目标
+        // 导航被吞了——重发一次（最多一次），与抖音同口径
+        if (this.xhsPollCount === 3 && !this.xhsReloadIssued) {
+          let cur: string = 'unknown';
+          try {
+            cur = this.webController.getUrl();
+          } catch (e) {
+            // 读不到当前地址就不重发
+          }
+          if (cur === '' || cur === 'about:blank') {
+            this.xhsReloadIssued = true;
+            logInfo('ShareParseWeb xhs reload issued');
+            try {
+              this.webController.loadUrl(this.xhsTargetUrl);
+            } catch (e) {
+              logWarn(`小红书解析 Web 重发加载失败: ${(e as Error).message}`);
+            }
+          }
+        }
+        // 当前落点地址（跟跳后才是真地址，候选 Referer 与视频笔记判定都按它）
+        let pageUrl: string = this.xhsTargetUrl;
+        try {
+          const cur: string = this.webController.getUrl();
+          if (cur.startsWith('http')) {
+            pageUrl = cur;
+          }
+        } catch (e) {
+          // 读不到就用目标地址
+        }
+        const isVideoNote: boolean = data.hasVideo ||
+          data.ogType.toLowerCase().indexOf('video') >= 0 ||
+          pageUrl.indexOf('type=video') >= 0;
+        // 视频命中判定（r499 改）：元素直链优先、其次 perf 旁路。实况 /
+        // 混合笔记不再一命中就收尾——同轮还有静图（kept>=2，或 kept==1
+        // 且与 poster 不同源判真照片）时先把视频记为待组装，等图片组
+        // 稳定后与静图一起出混合候选；kept==0（纯视频，如 RePlayX）或
+        // 唯一一张图判为封面时仍按 r498 口径单视频立即收尾。
+        // r500：进入待组装即置 xhsPendingMixed 并转入收集态（见下方），
+        // 整组视频由 collectXhsVideos / driveXhsCollection 收齐，
+        // xhsPendingVideoUrl 只保留第一个命中地址供上限兜底降级用。
+        let hitVideoUrl: string = '';
+        let hitViaPerf: boolean = false;
+        if (data.video.startsWith('http')) {
+          hitVideoUrl = data.video;
+        } else if (data.perf.startsWith('http')) {
+          hitVideoUrl = data.perf;
+          hitViaPerf = true;
+        }
+        if (hitVideoUrl.length > 0 && !this.xhsPendingMixed) {
+          const wantMixed: boolean = kept.length >= 2 ||
+            (kept.length === 1 && ShareParser.xhsIsRealPhoto(kept[0], data.poster));
+          if (wantMixed) {
+            this.xhsPendingMixed = true;
+            this.xhsPendingVideoUrl = hitVideoUrl;
+            this.xhsPendingFromPerf = hitViaPerf;
+            logInfo(`ShareParseWeb xhs video pending url=${spTrunc(hitVideoUrl, 120)} kept=${kept.length}`);
+            if (hitViaPerf) {
+              logInfo(`ShareParseWeb xhs perf accepted url=${spTrunc(hitVideoUrl, 120)}`);
+            }
+          } else {
+            // 纯视频收尾（r498 两条分支口径不变：元素直链 / perf 旁路）
+            const vResult: ShareParseResult | null = ShareParser.xhsVideoResultFromWeb(data, pageUrl);
+            if (vResult !== null) {
+              this.logXhsRenderHit('video', 1);
+              logWarn(`小红书页面解析成功: ${vResult.title}`);
+              this.settleXhsWeb(vResult, null, 'success-video');
+              return;
+            }
+            if (data.perf.startsWith('http')) {
+              const perfData: XhsWebData = new XhsWebData();
+              perfData.video = data.perf;
+              perfData.title = data.title;
+              const pResult: ShareParseResult | null = ShareParser.xhsVideoResultFromWeb(perfData, pageUrl);
+              if (pResult !== null) {
+                logInfo(`ShareParseWeb xhs perf accepted url=${spTrunc(data.perf, 120)}`);
+                this.logXhsRenderHit('video', 1);
+                logWarn(`小红书页面解析成功(性能条目): ${pResult.title}`);
+                this.settleXhsWeb(pResult, null, 'success-video');
+                return;
+              }
+            }
+          }
+        }
+        // r500：收集态——每轮把 DOM / data 属性 / perf 里见到的视频并进
+        // 实况组，再驱动翻页收集；混合稳定收尾在下面等 xhsCollectDone。
+        // 本轮不满足混合条件（如静图暂时掉回 0 张）也不收尾，继续等
+        // 图片组稳定或 12 秒上限兜底交付（与 r499 同口径）。
+        if (this.xhsPendingMixed) {
+          this.collectXhsVideos(data);
+          this.driveXhsCollection(data, kept.length);
+        }
+        // 页面自渲染错误文本收尾：无 video 元素、无图集、可见文本连续
+        // 两轮带错误标记——页面自己已经给出结论，再等也不会有媒体
+        const errMarker: string = spXhsErrorMarker(data.pageText);
+        if (errMarker.length > 0 && !data.hasVideo && kept.length === 0 && data.htmlLen > 0) {
+          this.xhsErrorStreak++;
+          if (this.xhsErrorStreak >= 2) {
+            logInfo(`ShareParse xhs pageText=${spTrunc(spOneLine(data.pageText), 200)}`);
+            this.logXhsRenderHit('error', 0);
+            this.settleXhsWeb(null,
+              new Error(`小红书解析失败：${spTrunc(spOneLine(data.pageText), 80)}`), 'page-error');
+            return;
+          }
+        } else {
+          this.xhsErrorStreak = 0;
+        }
+        // 视频笔记内容已加载却连续两轮没 video 元素：模拟点一次唤醒
+        // 播放器（每次提取至多一次，脚本与抖音共用同一个通用实现）
+        if (isVideoNote && !this.xhsTapIssued) {
+          if (!data.hasVideo && (data.htmlLen > 10000 || data.title.length > 0)) {
+            this.xhsNoVideoStreak++;
+            if (this.xhsNoVideoStreak >= 2) {
+              this.xhsTapIssued = true;
+              logInfo('ShareParseWeb xhs tap simulated');
+              try {
+                this.webController.runJavaScript(DOUYIN_TAP_SCRIPT).catch(() => {
+                  // 点不到也没关系，继续轮询等上限
+                });
+              } catch (e) {
+                // 控制器异常时忽略，后续轮询照常
+              }
+            }
+          } else {
+            this.xhsNoVideoStreak = 0;
+          }
+        }
+        // 图文收尾：过滤后图片非空、连续两轮逐项不变（稳定）、已跑满
+        // 2.5 秒——懒加载还在往 DOM 里补图时签名会变，不算稳
+        const keptKey: string = kept.map((img: XhsWebImage) => img.url).join('|');
+        // r499 实况 / 混合收尾：待组装视频在手、图片组连续两轮不变且已
+        // 跑满 2.5 秒（与图文轨同一稳定口径）——组装视频 + 静图全量的
+        // 混合候选。视频笔记走不到下面的图文收尾，这里是实况笔记唯一
+        // 的稳定收尾点。
+        // r500：多一条收集闸——整组视频收齐（xhsCollectDone）才许在这
+        // 里收尾，否则第一张实况刚播上就会把整组提前交付；组装入参是
+        // 收集到的整组视频（单实况时就是 1 个，与 r499 一致）。
+        if (this.xhsPendingMixed && this.xhsCollectDone && this.xhsLiveVideos.length > 0 &&
+          kept.length > 0 && keptKey === this.xhsPrevKeptKey && Date.now() - this.xhsStartAt >= 2500) {
+          const mResult: ShareParseResult | null =
+            ShareParser.xhsMixedResultFromWeb(data, pageUrl, this.xhsLiveVideos);
+          if (mResult !== null) {
+            const imgCount: number = mResult.candidates.length - this.xhsLiveVideos.length;
+            this.logXhsRenderMixed(this.xhsLiveVideos.length, imgCount);
+            logWarn(`小红书页面解析成功(实况): ${mResult.title}，视频 ${this.xhsLiveVideos.length} 个 + 图片 ${imgCount} 张`);
+            this.settleXhsWeb(mResult, null, 'success-mixed');
+            return;
+          }
+        }
+        if (!isVideoNote && kept.length > 0 && keptKey === this.xhsPrevKeptKey &&
+          Date.now() - this.xhsStartAt >= 2500) {
+          const iResult: ShareParseResult | null = ShareParser.xhsImageResultFromWeb(data, pageUrl);
+          if (iResult !== null) {
+            this.logXhsRenderHit('images', iResult.candidates.length);
+            logWarn(`小红书页面解析成功(图文): ${iResult.title}，共 ${iResult.candidates.length} 张`);
+            this.settleXhsWeb(iResult, null, 'success-images');
+            return;
+          }
+        }
+        this.xhsPrevKeptKey = keptKey;
+        // 12 秒渲染等待上限：走到这里说明本轮已把各路提取都跑过仍无果——
+        // 手里有图（一直没稳住）用本轮图集交付，否则按 stage 定性失败
+        if (Date.now() - this.xhsStartAt >= 12000) {
+          // r499：待组装视频在手——图集还在就按最佳快照出混合候选（不
+          // 退回纯视频）；图集散尽了按纯视频交付（视频本身实打实命中）
+          // r500：混合快照用收集到的整组视频（收集没跑完也按已收到的
+          // 交付，不硬凑）；降级纯视频取整组第一个（没有再退回待组装
+          // 记录的第一个命中地址）。
+          if (this.xhsPendingMixed) {
+            if (kept.length > 0 && this.xhsLiveVideos.length > 0) {
+              const mResult: ShareParseResult | null =
+                ShareParser.xhsMixedResultFromWeb(data, pageUrl, this.xhsLiveVideos);
+              if (mResult !== null) {
+                this.xhsSettleBest = true;
+                const imgCount: number = mResult.candidates.length - this.xhsLiveVideos.length;
+                this.logXhsRenderMixed(this.xhsLiveVideos.length, imgCount);
+                logWarn(`小红书页面解析成功(实况): ${mResult.title}，视频 ${this.xhsLiveVideos.length} 个 + 图片 ${imgCount} 张`);
+                this.settleXhsWeb(mResult, null, 'success-mixed');
+                return;
+              }
+            }
+            const onlyData: XhsWebData = new XhsWebData();
+            onlyData.video = this.xhsLiveVideos.length > 0 ? this.xhsLiveVideos[0] : this.xhsPendingVideoUrl;
+            onlyData.title = data.title;
+            const onlyResult: ShareParseResult | null = ShareParser.xhsVideoResultFromWeb(onlyData, pageUrl);
+            if (onlyResult !== null) {
+              this.xhsSettleBest = true;
+              this.logXhsRenderHit('video', 1);
+              logWarn(`小红书页面解析成功: ${onlyResult.title}`);
+              this.settleXhsWeb(onlyResult, null, 'success-video');
+              return;
+            }
+          }
+          if (!isVideoNote && kept.length > 0) {
+            const bResult: ShareParseResult | null = ShareParser.xhsImageResultFromWeb(data, pageUrl);
+            if (bResult !== null) {
+              this.xhsSettleBest = true;
+              this.logXhsRenderHit('images', bResult.candidates.length);
+              logWarn(`小红书页面解析成功(图文): ${bResult.title}，共 ${bResult.candidates.length} 张`);
+              this.settleXhsWeb(bResult, null, 'success-images');
+              return;
+            }
+          }
+          this.logXhsRenderHit('timeout', 0, this.xhsSawRender ? 'no-media' : 'no-render');
+          this.settleXhsWeb(null, new Error(XHS_WEB_FAIL_MESSAGE), 'timeout');
+          return;
+        }
+      }).catch(() => {
+        // 页面还没跑起来时读不到，下一轮再试
+      });
+    } catch (e) {
+      // 控制器没挂上时调用会抛，等下一轮
+    }
+  }
+
   /** 一轮 DOM 轮询：video 给了 http 直链就成功；没 video 元素且大图齐了、页面跑满 3 秒按图文成功 */
   private pollDouyinWeb(): void {
     if (this.webSettled || !this.webActive) {
@@ -1417,6 +3134,10 @@ export struct ShareParseDialog {
           `perf=${data.perf.length > 0 ? spTrunc(data.perf, 120) : '-'} ` +
           `title=${data.title.length > 0 ? spTrunc(data.title, 40) : '-'} imgs=${data.images.length} ` +
           `ia=${data.imagesAll.length} htmlLen=${data.htmlLen} body=${hint.length > 0 ? hint : '-'}`);
+        // r496：记住最近一轮的页面可见文本（页错判定、渲染超时报错带原话都用它）
+        if (data.pageText.length > 0) {
+          this.webPageTextLast = data.pageText;
+        }
         // r325：脚本回传的其他作品跳过数是本轮扫描口径，取全程最大，收尾时统一落一行
         const owSkipNow: number = spOwSkip(payload);
         if (owSkipNow > this.webOtherWorkSkip) {
@@ -1485,7 +3206,7 @@ export struct ShareParseDialog {
         } catch (e) {
           // 读不到当前地址就沿用 pageEnd 认的类型
         }
-        // r315 安全网：第 3 轮（约 2.4 秒）时当前地址仍是 about:blank，说明目标导航
+        // r315 安全网：第 3 轮（r496 起轮询 500ms，约 1.5 秒）当前地址仍是 about:blank，说明目标导航
         // 被吞了——重发一次（最多一次），落日志备查；导航已在途/已到达则不打扰。
         if (this.pollCount === 3 && !this.webReloadIssued) {
           let cur: string = 'unknown';
@@ -1506,6 +3227,7 @@ export struct ShareParseDialog {
         }
         const vResult: ShareParseResult | null = ShareParser.douyinVideoResultFromWeb(data);
         if (vResult !== null) {
+          this.logRenderHit('video', data.video);
           logWarn(`抖音页面解析成功: ${vResult.title}`);
           this.settleDouyinWeb(vResult, null, 'success-video');
           return;
@@ -1522,10 +3244,29 @@ export struct ShareParseDialog {
           perfData.images = data.images;
           const pResult: ShareParseResult | null = ShareParser.douyinVideoResultFromWeb(perfData);
           if (pResult !== null) {
+            this.logRenderHit('data', data.perf);
             logWarn(`抖音页面解析成功(性能条目): ${pResult.title}`);
             this.settleDouyinWeb(pResult, null, 'success-video');
             return;
           }
+        }
+        // r496：页面自渲染错误文本收尾——视频 / 探针两路都没命中，且页面里
+        // 既无 video 元素、也无任何图集，而可见文本连续两轮带错误标记，说明
+        // 页面自己的签名请求已经失败、再等也不会有媒体。把可见文本前 200
+        // 字落日志，报错带页面原话（截 80 字），不再干等超时后只报通用文案。
+        const errMarker: string = spDouyinErrorMarker(data.pageText);
+        if (errMarker.length > 0 && !data.hasVideo && data.imagesAll.length === 0 &&
+          data.images.length === 0 && data.htmlLen > 0) {
+          this.webErrorStreak++;
+          if (this.webErrorStreak >= 2) {
+            logInfo(`ShareParse douyin pageText=${spTrunc(spOneLine(data.pageText), 200)}`);
+            this.logRenderHit('error', '');
+            this.settleDouyinWeb(null,
+              new Error(`抖音解析失败：${spTrunc(spOneLine(data.pageText), 80)}`), 'page-error');
+            return;
+          }
+        } else {
+          this.webErrorStreak = 0;
         }
         // r317：视频页内容已加载（文档够大或标题已出）却连续两轮没 video 元素——
         // 微信页的播放器要点封面才建 <video>，模拟点一次唤醒它（每次提取至多一次），
@@ -1606,6 +3347,21 @@ export struct ShareParseDialog {
         // r319：连本轮 htmlLen 一起记，下一轮双稳判定用
         this.webPrevImgsAll = data.imagesAll.slice();
         this.webPrevHtmlLen = data.htmlLen;
+        // r496：视频轨渲染等待上限 12 秒——走到这里说明本轮已把旧提取路径
+        // （video 元素 / 性能探针 / 图文门）完整跑过一遍仍无果，这轮就是超时
+        // 后的兜底一试，再失败。只管视频轨（目标地址带 /video/、已认出
+        // video 页、或已有 video 元素）；图文轨继续走 15 秒阀门与 25 秒
+        // 总截止，不受这条影响。页面文本带错误标记时报错带原话，否则旧文案。
+        if (!this.webSettled && Date.now() - this.webStartAt >= 12000 &&
+          (this.webExpectVideo || this.webPageType === 'video' || data.hasVideo)) {
+          this.logRenderHit('timeout', '');
+          let failMsg: string = DOUYIN_WEB_FAIL_MESSAGE;
+          if (spDouyinErrorMarker(this.webPageTextLast).length > 0) {
+            failMsg = `抖音解析失败：${spTrunc(spOneLine(this.webPageTextLast), 80)}`;
+          }
+          this.settleDouyinWeb(null, new Error(failMsg), 'timeout');
+          return;
+        }
       }).catch(() => {
         // 页面还没跑起来时读不到，下一轮再试
       });
@@ -1615,7 +3371,7 @@ export struct ShareParseDialog {
   }
 
   build() {
-    Stack() {
+    Column() {
       // r313 隐藏提取 Web：铺满弹窗内容区（真尺寸，渲染器能初始化）、透明、不拦截触摸，
       // 用户看不见它。r315：常驻挂载（不再按 webActive 条件进出组件树），声明式只给
       // about:blank；onControllerAttached 只登记就绪 + 设 UA，绝不在此发导航——目标
@@ -1624,6 +3380,10 @@ export struct ShareParseDialog {
       // 弹窗撑到近全屏（用户：「弹出页面太大了」）；脱离 Stack 尺寸测量后弹窗按
       // 下方表单 Column 定尺，Web 仍保留接近全屏的视口，页面渲染/懒加载与
       // 提取门控的预期不变（百分比会塌到弹窗小尺寸，故不能用百分比）。
+      // r471：r342 的「脱离测量」对 Stack 不成立（SDK position 文档：只有
+      // Row/Column/Flex 的 position 子组件不占空间，Stack 按最大子节点定
+      // 尺），根容器改 Column 后本 Web 在父容器里不参与定尺（见结构体头注）；
+      // Web 本体与全部事件处理逐字不变。
       Web({ src: 'about:blank', controller: this.webController })
         .position({ x: 0, y: 0 })
         .width(360)
@@ -1644,6 +3404,10 @@ export struct ShareParseDialog {
           }
           // 提取若先于挂载登记了目标，这里补发（正常路径下提取在挂载之后，不走这支）
           this.tryStartDouyinLoad();
+          // r498：小红书提取同理补发
+          this.tryStartXhsLoad();
+          // r506：推特提取同理补发
+          this.tryStartTwLoad();
         })
         .onOverrideUrlLoading((request: WebResourceRequest) => {
           // r318：图文页会自己跳起 App（r317 真机 pageEnd 落到 snssdk1128://aweme/
@@ -1689,12 +3453,50 @@ export struct ShareParseDialog {
             }
           }
           this.pollDouyinWeb();
+          // r498：小红书提取进行中时顺带触发一轮小红书轮询（未在提取时
+          // pollXhsWeb 内部按 xhsSettled 直接返回，不扰抖音轨）
+          this.pollXhsWeb();
+          // r506：推特提取进行中时顺带触发一轮推特轮询（未在提取时
+          // pollTwWeb 内部按 twSettled 直接返回，不扰另两轨）
+          this.pollTwWeb();
         })
         .onErrorReceive((event: OnErrorReceiveEvent) => {
           try {
             if (event.request.isMainFrame()) {
               const errCode: number = event.error.getErrorCode();
               const errInfo: string = event.error.getErrorInfo();
+              // r506：推特提取进行中时，主文档错误归推特轨收尾（三轨不会
+              // 同时在跑，先判推特不影响另两轨）——未知 scheme 忽略、继续
+              // 轮询，其余主文档错误按推特失败收尾后返回，不落下面两轨
+              if (!this.twSettled) {
+                if (errCode === WebNetErrorList.ERR_UNKNOWN_URL_SCHEME) {
+                  if (!this.twSchemeJumpLogged) {
+                    this.twSchemeJumpLogged = true;
+                    logInfo(`ShareParseWeb tw scheme jump ignored code=${errCode}`);
+                  }
+                  return;
+                }
+                logInfo(`ShareParseWeb tw webError code=${errCode} info=${errInfo}`);
+                logWarn(`推特解析 Web 主文档加载出错: ${errInfo}`);
+                this.settleTwWeb(null, new Error(TW_WEB_FAIL_MESSAGE), 'web-error');
+                return;
+              }
+              // r498：小红书提取进行中时，主文档错误归小红书轨收尾——未知
+              // scheme 是页面试图跳起 App（与抖音同口径忽略、继续轮询），
+              // 其余主文档错误按小红书失败收尾后返回，不落抖音轨
+              if (!this.xhsSettled) {
+                if (errCode === WebNetErrorList.ERR_UNKNOWN_URL_SCHEME) {
+                  if (!this.xhsSchemeJumpLogged) {
+                    this.xhsSchemeJumpLogged = true;
+                    logInfo(`ShareParseWeb xhs scheme jump ignored code=${errCode}`);
+                  }
+                  return;
+                }
+                logInfo(`ShareParseWeb xhs webError code=${errCode} info=${errInfo}`);
+                logWarn(`小红书解析 Web 主文档加载出错: ${errInfo}`);
+                this.settleXhsWeb(null, new Error(XHS_WEB_FAIL_MESSAGE), 'web-error');
+                return;
+              }
               // r316：页面跳起抖音 App 的未知 scheme（snssdk1128:// 等）不是加载失败——
               // 分享页本身可能已加载完（r315 真机 pageEnd 在该错误后到达），忽略并继续
               // 轮询，只记第一次；其余主文档错误仍按原路收尾。
@@ -1764,6 +3566,8 @@ export struct ShareParseDialog {
     .width('100%')
     // r439：撤根 height('100%') 与 r435 不透明卡面底——弹窗回到按表单
     // Column 定尺的紧凑居中形态（r342 的 Web 绝对定位正为此定尺方式）。
+    // r471：根容器由 Stack 改为 Column（本行是根 Column 的 width）——Web
+    // 在 Column 里不参与定尺，弹窗高度即表单高度；呈现贴底在调用方。
   }
 }
 
@@ -1779,6 +3583,9 @@ export struct ShareParseDialog {
  * r434：行内钮（候选「下载」/「全部下载」/字幕「下载」）改内容区玻璃配方
  * （Theme.glass() + BlurStyle.Thin），撤掉原来的平灰填充 rgba(128,128,128,0.18)
  * ——行内钮不在任何材质栏里，按用户定版走玻璃配方对齐观感，尺寸/行为不变。
+ * r512：推特分组呈现——结果带组标记（twGroup / twTop）时默认只列每个视频组
+ * 的最高档 + 全部图片，最高档行带「更多画质」展开同组其余档位逐行下载；
+ * 「全部下载」只下默认集合（HomeTab 侧选档）。其余平台呈现逐字不变。
  */
 @CustomDialog
 export struct ShareResultDialog {
@@ -1790,6 +3597,8 @@ export struct ShareResultDialog {
   onDownloadAll: () => boolean[] = (): boolean[] => [];
   onDismiss: () => void = () => {};
   @State added: boolean[] = [];
+  /** r512：推特分组呈现中已展开的视频组号（只记组号，组间互不串扰；弹窗每次新建，天然重置） */
+  @State twExpanded: number[] = [];
 
   aboutToAppear(): void {
     const flags: boolean[] = [];
@@ -1856,6 +3665,124 @@ export struct ShareResultDialog {
           }
         })
     }.width('100%').padding({ left: 4, right: 4, top: 6, bottom: 6 })
+  }
+
+  /** r512：推特分组呈现是否生效——platform 为「推特」且候选带组标记（twGroup >= 0）时才走；
+   * 其余平台候选恒无组标记，弹窗呈现与行为逐字不变 */
+  private twGrouped(): boolean {
+    if (this.result.platform !== '推特') {
+      return false;
+    }
+    for (const c of this.result.candidates) {
+      if (c.twGroup >= 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** r512：某组在候选里的视频成员数（大于 1 才有展开入口） */
+  private twGroupSize(group: number): number {
+    let n: number = 0;
+    for (const c of this.result.candidates) {
+      if (c.kind === 'video' && c.twGroup === group) {
+        n++;
+      }
+    }
+    return n;
+  }
+
+  /** r512：某组是否有 twTop 标记（没有时按组首兜底，与 HomeTab「全部下载」选档同口径） */
+  private twGroupHasTop(group: number): boolean {
+    for (const c of this.result.candidates) {
+      if (c.kind === 'video' && c.twGroup === group && c.twTop) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** r512：某组第一个视频候选的原始下标（组内按码率 / 分辨率降序，组首即最高档） */
+  private twGroupFirst(group: number): number {
+    for (let i: number = 0; i < this.result.candidates.length; i++) {
+      const c: ShareCandidate = this.result.candidates[i];
+      if (c.kind === 'video' && c.twGroup === group) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  /** r512：候选是否为默认行——图片恒是；视频只认本组最高档（twTop，无标记时组首兜底）；
+   * 其余低档位默认藏起，展开本组后才出现 */
+  private twIsDefaultRow(i: number): boolean {
+    const c: ShareCandidate = this.result.candidates[i];
+    if (c.kind !== 'video' || c.twGroup < 0) {
+      return true;
+    }
+    if (c.twTop) {
+      return true;
+    }
+    return !this.twGroupHasTop(c.twGroup) && this.twGroupFirst(c.twGroup) === i;
+  }
+
+  /** r512：当前呈现的扁平下标表——默认行全列，低档位行只在其组展开时出现
+   * （组内变体在候选里相邻排列，展开行自然跟在组首行之后） */
+  private twVisibleIndices(): number[] {
+    const out: number[] = [];
+    for (let i: number = 0; i < this.result.candidates.length; i++) {
+      if (this.twIsDefaultRow(i) || this.twExpanded.includes(this.result.candidates[i].twGroup)) {
+        out.push(i);
+      }
+    }
+    return out;
+  }
+
+  /** r512：展开 / 收起一个视频组 */
+  private twToggleGroup(group: number): void {
+    if (this.twExpanded.includes(group)) {
+      this.twExpanded = this.twExpanded.filter((g: number) => g !== group);
+    } else {
+      const next: number[] = this.twExpanded.slice();
+      next.push(group);
+      this.twExpanded = next;
+    }
+  }
+
+  /** r512：推特分组候选行——默认行与现有候选行同款（标签含档位与 ★、同款下载钮）；
+   * 多档位组的最高档行多一个「更多画质 / 收起」钮（同玻璃配方、略小）展开同组
+   * 低档位；低档位行缩进呈现，下载钮行为与逐行下载逐字一致（派发成功即关窗） */
+  @Builder
+  twCandidateRow(i: number) {
+    Row({ space: 8 }) {
+      Text(this.result.candidates[i].label).fontSize(15).fontColor(Theme.text()).layoutWeight(1)
+        .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+      if (this.twIsDefaultRow(i) && this.result.candidates[i].kind === 'video' &&
+        this.result.candidates[i].twGroup >= 0 &&
+        this.twGroupSize(this.result.candidates[i].twGroup) > 1) {
+        Button(this.twExpanded.includes(this.result.candidates[i].twGroup) ? '收起' : '更多画质')
+          .border({ width: 1, color: Theme.controlBorder() })
+          .systemMaterial(Theme.material()).padding({ left: 10, right: 10 }).height(30).borderRadius(15).fontSize(13)
+          .backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin).fontColor($r('sys.color.font_primary'))
+          .onClick(() => {
+            this.twToggleGroup(this.result.candidates[i].twGroup);
+          })
+      }
+      Button(this.added[i] ? '已添加' : '下载').border({ width: 1, color: Theme.controlBorder() })
+        .systemMaterial(Theme.material()).padding({ left: 14, right: 14 }).height(34).borderRadius(17).fontSize(14)
+        .backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin).fontColor($r('sys.color.font_primary'))
+        .enabled(!this.added[i])
+        .onClick(() => {
+          const ok: boolean = this.onDownloadOne(i);
+          if (ok) {
+            const next: boolean[] = this.added.slice();
+            next[i] = true;
+            this.added = next;
+            // 与 candidateRow 同口径：已派发就关弹窗，toast 照旧由调用方在后台弹
+            this.controller?.close();
+          }
+        })
+    }.width('100%').padding({ left: this.twIsDefaultRow(i) ? 4 : 24, right: 4, top: 6, bottom: 6 })
   }
 
   /**
@@ -1966,6 +3893,19 @@ export struct ShareResultDialog {
           .height(Math.min(this.liveIndices().length * 52, 260))
           .scrollBar(BarState.Auto)
         }
+      } else if (this.twGrouped()) {
+        // r512：推特分组呈现——默认只列各组最高档 + 全部图片，低档位展开本组才见；
+        // 「全部下载」只下默认集合（HomeTab 侧按组标记选档），逐行下载仍可下任意档
+        List({ space: 6 }) {
+          ForEach(this.twVisibleIndices(), (idx: number) => {
+            ListItem() {
+              this.twCandidateRow(idx)
+            }
+          }, (idx: number) => `${idx}`)
+        }
+        .width('100%')
+        .height(Math.min(this.twVisibleIndices().length * 52, 300))
+        .scrollBar(BarState.Auto)
       } else {
         List({ space: 6 }) {
           ForEach(this.result.candidates, (c: ShareCandidate, i: number) => {
@@ -2043,6 +3983,64 @@ export struct DeleteConfirmDialog {
       }
       .width('100%')
       .justifyContent(FlexAlign.SpaceAround)
+    }
+    .padding(16)
+    .width('100%')
+  }
+}
+
+/**
+ * r491：单任务限速输入弹窗（首页长按菜单与任务详情页共用）。
+ * 样式照 NewDownloadDialog：标题 + 圆角数字输入框 + 说明小字 + 玻璃动作钮，
+ * 无取消钮（点外侧/侧滑关）。输入 KB/s：空或 0 = 不限速（清除单任务限速）；
+ * 点「确定」把解析后的数值（非法输入按 0）交 onConfirm，关弹窗由调用方做。
+ */
+@CustomDialog
+export struct SpeedLimitDialog {
+  controller?: CustomDialogController;
+  /** 当前限速（KB/s，0 = 未设置），打开时预填 */
+  currentKBps: number = 0;
+  /** HLS 任务的提示文案不同（aria2 批量分片只受全局限速，见 build 内说明行） */
+  isHls: boolean = false;
+  onConfirm: (kbps: number) => void = () => {};
+  onDismiss: () => void = () => {};
+  @State localText: string = '';
+
+  aboutToAppear(): void {
+    this.localText = this.currentKBps > 0 ? `${this.currentKBps}` : '';
+  }
+
+  aboutToDisappear(): void {
+    this.onDismiss();
+  }
+
+  build() {
+    Column({ space: 8 }) {
+      Text('下载限速').fontSize(18).fontWeight(FontWeight.Bold).fontColor(Theme.text())
+      TextInput({ placeholder: '限速 KB/s（空或 0 = 不限速）', text: this.localText })
+        .height(40).borderRadius(20).padding({ left: 16, right: 16 })
+        .backgroundColor(Theme.isDark() ? '#262629' : '#F2F3F5')
+        .placeholderColor('#8E8E93')
+        .fontColor($r('sys.color.font_primary'))
+        .type(InputType.Number)
+        .onChange((v: string) => {
+          this.localText = v;
+        })
+      Text(this.isHls
+        ? '只对本任务生效。HLS 的 aria2 批量分片下载只受全局限速，本设置作用于其余下载路径。'
+        : '只对本任务生效：下次启动该任务时按此限速下载（非 aria2 路径即时生效）。')
+        .fontSize(12).fontColor(Theme.muted())
+      Button('确定')
+        .border({ width: 1, color: Theme.controlBorder() })
+        .systemMaterial(Theme.material())
+        .width('100%').height(56).borderRadius(28)
+        .fontSize(15)
+        .backgroundColor(Theme.glass()).backgroundBlurStyle(BlurStyle.Thin)
+        .fontColor($r('sys.color.font_primary'))
+        .onClick(() => {
+          const parsed: number = parseInt(this.localText.trim(), 10);
+          this.onConfirm(isNaN(parsed) || parsed < 0 ? 0 : parsed);
+        })
     }
     .padding(16)
     .width('100%')

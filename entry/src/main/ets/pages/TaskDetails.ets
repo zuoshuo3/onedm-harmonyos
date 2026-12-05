@@ -20,9 +20,18 @@ import { formatSize, maskUrlPassword } from '../utils/UrlUtils';
 import { logInfo, logWarn } from '../utils/Logger';
 import { RegrabHost, RegrabResult, RegrabFn } from '../components/RegrabHost';
 import { PublicDownloadDir } from '../services/PublicDownloadDir';
-import { DeleteConfirmDialog } from '../components/TaskDialogs';
+import { DeleteConfirmDialog, SpeedLimitDialog } from '../components/TaskDialogs';
+import { HashUtil, HashControl, HASH_CANCELLED } from '../services/HashUtil';
 import { NavStore } from '../services/NavStore';
 import { PlayerQueue, PlayerQueueItem } from '../services/PlayerQueue';
+
+/** r491：定时开始时间的显示文案（如「12/3 23:00」，与首页卡片同口径） */
+function formatScheduleTime(atMs: number): string {
+  const d: Date = new Date(atMs);
+  const hh: string = `${d.getHours()}`.padStart(2, '0');
+  const mm: string = `${d.getMinutes()}`.padStart(2, '0');
+  return `${d.getMonth() + 1}/${d.getDate()} ${hh}:${mm}`;
+}
 
 function statusText(status: TaskStatus): string {
   switch (status) {
@@ -63,6 +72,15 @@ export struct TaskDetails {
   @State convertingPercent: number = 0;
   /** 删除确认 */
   @State showDeleteConfirm: boolean = false;
+  /** r491：限速弹窗控制器（与首页长按菜单共用 SpeedLimitDialog） */
+  private speedLimitController: CustomDialogController | null = null;
+  /** r491：MD5 校验状态（计算中进度、结果、期望值与比对结论） */
+  @State md5Busy: boolean = false;
+  @State md5Progress: number = 0;
+  @State md5Value: string = '';
+  @State md5Expected: string = '';
+  @State md5Verdict: string = '';
+  private hashControl: HashControl | null = null;
   /** 状态栏高度（r255 同款：顶栏 top 留出状态栏，防与状态栏重叠） */
   @StorageProp('topInsetVp') topInsetVp: number = 48;
   private engine: DownloadEngine = DownloadEngine.getInstance();
@@ -120,6 +138,10 @@ export struct TaskDetails {
     this.engine.removeProgressListener(this.progressListener);
     this.engine.removeStatusListener(this.statusListener);
     this.engine.removeRemoveListener(this.removeListener);
+    // r491：离开页面时中止在途的 MD5 计算（结果不再需要，别在后台白算）
+    if (this.hashControl) {
+      this.hashControl.cancelled = true;
+    }
   }
 
   // ---------------- 进度与采样 ----------------
@@ -480,12 +502,13 @@ export struct TaskDetails {
 
   /**
    * r401：失败任务重试分流（与 HomeTab.retryFailedTask 同规则，两处入口共用
-   * RegrabHost 重抓组件）：非 HLS、存了来源页的失败任务先回原页面重抓新鲜
+   * RegrabHost 重抓组件）：存了来源页的失败任务先回原页面重抓新鲜
    * 直链，拿到才换链重试，拿不到就停下说明原因、不回退旧链接；其余失败
-   * 任务原重试行为一字不动。
+   * 任务原重试行为一字不动。r474：HLS 任务一并纳入（此前排除），候选
+   * 类型由 RegrabHost 按旧链对齐。
    */
   private retryFailedTask(task: DownloadTaskInfo): void {
-    if (task.isM3u8 || task.referer.length === 0 || task.referer === task.url) {
+    if (task.referer.length === 0 || task.referer === task.url) {
       this.engine.retryTask(task.id).catch((e: Error) => {
         logWarn(`重试失败: ${e.message}`);
       });
@@ -721,6 +744,116 @@ export struct TaskDetails {
     this.deleteConfirmController?.close();
   }
 
+  // ---------------- r491：下载设置（限速/定时）与 MD5 校验 ----------------
+
+  /** r491：详情页「设置限速」——与首页长按菜单同一个弹窗 */
+  private openSpeedLimitDialog(): void {
+    const task: DownloadTaskInfo | null = this.task;
+    if (!task) {
+      return;
+    }
+    this.speedLimitController?.close();
+    this.speedLimitController = new CustomDialogController({
+      builder: SpeedLimitDialog({
+        currentKBps: task.speedLimitKBps,
+        isHls: task.isM3u8,
+        onConfirm: (kbps: number) => {
+          this.speedLimitController?.close();
+          this.engine.setTaskSpeedLimit(task.id, kbps).then(() => {
+            promptAction.showToast({ message: kbps > 0 ? `已限速 ${kbps} KB/s` : '已取消限速' });
+          }).catch((e: Error) => {
+            logWarn(`设置限速失败: ${e.message}`);
+          });
+        },
+        onDismiss: () => {
+        }
+      }),
+      alignment: DialogAlignment.Center,
+      autoCancel: true,
+      customStyle: false,
+      backgroundColor: Color.Transparent,
+      cornerRadius: 24,
+      maskColor: 'rgba(0, 0, 0, 0.22)',
+      systemMaterial: Theme.materialOrFallback()
+    });
+    this.speedLimitController.open();
+  }
+
+  /** r491：详情页「定时开始」——系统日期时间选择器（与首页菜单同口径） */
+  private openSchedulePicker(): void {
+    const task: DownloadTaskInfo | null = this.task;
+    if (!task) {
+      return;
+    }
+    const now: Date = new Date();
+    DatePickerDialog.show({
+      start: now,
+      selected: new Date(now.getTime() + 60 * 60 * 1000),
+      showTime: true,
+      useMilitaryTime: true,
+      onDateAccept: (value: Date) => {
+        const at: number = value.getTime();
+        if (at <= Date.now()) {
+          promptAction.showToast({ message: '所选时间已过，请选一个未来的时间' });
+          return;
+        }
+        this.engine.setTaskSchedule(task.id, at).then((ok: boolean) => {
+          promptAction.showToast({
+            message: ok ? `已定时：${formatScheduleTime(at)} 开始下载` : '该任务当前状态不能设定时'
+          });
+        }).catch((e: Error) => {
+          logWarn(`设定时失败: ${e.message}`);
+        });
+      }
+    });
+  }
+
+  /** r491：流式计算本任务文件的 MD5（HashUtil 增量摘要、1MB 分块，大文件不整读入内存） */
+  private async computeMd5(): Promise<void> {
+    const task: DownloadTaskInfo | null = this.task;
+    if (!task || this.md5Busy) {
+      return;
+    }
+    this.md5Busy = true;
+    this.md5Progress = 0;
+    this.md5Verdict = '';
+    const control: HashControl = new HashControl();
+    this.hashControl = control;
+    try {
+      const value: string = await HashUtil.hashFile(task.filePath, 'MD5',
+        (done: number, total: number) => {
+          this.md5Progress = total > 0 ? Math.floor((done / total) * 100) : 100;
+        }, control);
+      this.md5Value = value;
+      this.md5Progress = 100;
+    } catch (e) {
+      if ((e as Error).message === HASH_CANCELLED) {
+        promptAction.showToast({ message: '已取消计算' });
+      } else {
+        logWarn(`MD5 计算失败: ${(e as Error).message}`);
+        promptAction.showToast({ message: `计算失败: ${(e as Error).message}` });
+      }
+    } finally {
+      this.md5Busy = false;
+      this.hashControl = null;
+    }
+  }
+
+  /** r491：取消在途的 MD5 计算（下一块边界生效） */
+  private cancelMd5(): void {
+    if (this.hashControl) {
+      this.hashControl.cancelled = true;
+    }
+  }
+
+  /** r491：把算出的 MD5 与用户粘贴的期望值比对（忽略大小写与空格） */
+  private compareMd5(): void {
+    if (this.md5Value.length === 0) {
+      return;
+    }
+    this.md5Verdict = HashUtil.matches(this.md5Value, this.md5Expected) ? 'match' : 'mismatch';
+  }
+
   // ---------------- 渲染 ----------------
 
   /** r286 A2：短值信息行改 HDS 原生 HdsListItemCard（主文本=标签、后缀文本=值，
@@ -838,6 +971,91 @@ export struct TaskDetails {
               }
             }.padding(16).width('100%')
             .backgroundColor(Theme.surface()).borderRadius(12)
+
+            // r491：下载设置（限速 / 定时开始）——已完成/已取消任务不再显示
+            if (this.task!.status === TaskStatus.DOWNLOADING || this.task!.status === TaskStatus.PAUSED ||
+              this.task!.status === TaskStatus.QUEUED || this.task!.status === TaskStatus.FAILED) {
+              Column() {
+                Text('下载设置').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text())
+                  .margin({ bottom: 4 })
+                this.infoRow('限速', this.task!.speedLimitKBps > 0 ? `${this.task!.speedLimitKBps} KB/s` : '不限速')
+                this.infoRow('定时开始', this.task!.scheduledAt > Date.now()
+                  ? formatScheduleTime(this.task!.scheduledAt) : '未设置')
+                Row({ space: 8 }) {
+                  this.actionButton('设置限速', false, () => {
+                    this.openSpeedLimitDialog();
+                  })
+                  if (this.task!.status === TaskStatus.PAUSED || this.task!.status === TaskStatus.QUEUED ||
+                    this.task!.status === TaskStatus.FAILED) {
+                    if (this.task!.scheduledAt > Date.now()) {
+                      this.actionButton('取消定时', false, () => {
+                        this.engine.clearTaskSchedule(this.task!.id).then(() => {
+                          promptAction.showToast({ message: '已取消定时' });
+                        }).catch((e: Error) => {
+                          logWarn(`取消定时失败: ${e.message}`);
+                        });
+                      })
+                    } else {
+                      this.actionButton('定时开始', false, () => {
+                        this.openSchedulePicker();
+                      })
+                    }
+                  }
+                }.width('100%').margin({ top: 8 })
+              }.padding(16).width('100%')
+              .backgroundColor(Theme.surface()).borderRadius(12)
+            }
+
+            // r491：文件校验（MD5）——仅已完成任务
+            if (this.task!.status === TaskStatus.COMPLETED) {
+              Column() {
+                Text('文件校验').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text())
+                  .margin({ bottom: 4 })
+                if (this.md5Busy) {
+                  Row({ space: 8 }) {
+                    Text(`计算中 ${this.md5Progress}%`).fontSize(13).fontColor(Theme.muted()).layoutWeight(1)
+                    this.actionButton('取消', false, () => {
+                      this.cancelMd5();
+                    })
+                  }.width('100%')
+                  Progress({ value: this.md5Progress, total: 100, type: ProgressType.Linear })
+                    .width('100%').margin({ top: 8 })
+                } else {
+                  Row({ space: 8 }) {
+                    this.actionButton('计算 MD5', false, () => {
+                      this.computeMd5().catch((e: Error) => {
+                        logWarn(`MD5 计算异常: ${e.message}`);
+                      });
+                    })
+                    if (this.md5Value.length > 0) {
+                      Text(this.md5Value).fontSize(12).fontColor(Theme.text()).layoutWeight(1)
+                        .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+                    }
+                  }.width('100%')
+                }
+                if (this.md5Value.length > 0 && !this.md5Busy) {
+                  Row({ space: 8 }) {
+                    TextInput({ placeholder: '粘贴期望的 MD5 值', text: this.md5Expected })
+                      .height(36).borderRadius(18).padding({ left: 14, right: 14 }).layoutWeight(1)
+                      .backgroundColor(Theme.isDark() ? '#262629' : '#F2F3F5')
+                      .placeholderColor('#8E8E93').fontColor(Theme.text()).fontSize(13)
+                      .onChange((v: string) => {
+                        this.md5Expected = v;
+                        this.md5Verdict = '';
+                      })
+                    this.actionButton('比对', false, () => {
+                      this.compareMd5();
+                    })
+                  }.width('100%').margin({ top: 8 })
+                  if (this.md5Verdict === 'match') {
+                    Text('✓ 一致，文件完整').fontSize(13).fontColor('#34C759').margin({ top: 8 })
+                  } else if (this.md5Verdict === 'mismatch') {
+                    Text('✗ 不一致，文件可能损坏或期望值填错').fontSize(13).fontColor(Color.Red).margin({ top: 8 })
+                  }
+                }
+              }.padding(16).width('100%')
+              .backgroundColor(Theme.surface()).borderRadius(12)
+            }
 
             // 下载速度折线图
             Column() {

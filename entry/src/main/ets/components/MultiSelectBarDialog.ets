@@ -276,14 +276,17 @@ export struct MultiSelectBarHost {
    * FileListView 同式）高过整条栏带，内容永远到不了栏后方，
    * 两侧自然透不出东西；非多选时留白 0、内容恒从主底栏后穿过，
    * 正是此差。本版已同步撤掉两页的多选留白（两模式恒 0），
-   * 内容能滑到栏后，罩按主栏原义羽化。其余逐字不动。 */
+   * 内容能滑到栏后，罩按主栏原义羽化。其余逐字不动。
+   * r485：页内路 lightColor 改走 Theme.lightEffectColor() 主题分色（浅蓝
+   * 深白，与主底栏同口径）；build 里 floatingStyle() 本就挂在 themeTick
+   * 表达式上（见 build 注），切外观即时跟变。其余逐字不动。 */
   private floatingStyle(): HdsTabsFloatingStyle {
     if (this.fullHost) {
       return {
         barWidth: { smallWidth: 306, mediumWidth: 400, largeWidth: 500 },
         barBottomMargin: this.bottomMargin,
         gradientMask: { maskColor: Theme.gradientMaskColor(), maskHeight: 92 },
-        lightColor: '#007AFF',
+        lightColor: Theme.lightEffectColor(),
         systemMaterialEffect: Theme.hdsBarMaterialParams()
       };
     }

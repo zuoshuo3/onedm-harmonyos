@@ -18,6 +18,7 @@ import { DownloadEngine } from '../services/DownloadEngine';
 import { Theme } from '../services/Theme';
 import { ImageExtensionFixer } from '../services/ImageExtensionFixer';
 import { CdpFetcher } from '../services/CdpFetcher';
+import { WebViewFetcher } from '../services/WebViewFetcher';
 import { SettingsStore } from '../services/SettingsStore';
 import { AdBlocker } from '../services/AdBlocker';
 import { PasswordStore } from '../services/PasswordStore';
@@ -38,6 +39,7 @@ import { logError, logInfo, logWarn, initLogger } from '../utils/Logger';
 import { CrashRecorder } from '../utils/CrashRecorder';
 import { MountTrace } from '../utils/MountTrace';
 import { MediaConverter } from '../services/MediaConverter';
+import { LegacyCookieCleanup } from '../services/LegacyCookieCleanup';
 
 export default class EntryAbility extends UIAbility {
   /** 待打开的主题链接（idmtheme 深链收到后由首页 onPageShow 消费） */
@@ -47,6 +49,21 @@ export default class EntryAbility extends UIAbility {
    * 两路都先经 captureNotifyAction 暂存到这里 + AppStorage，首页 HomeTab 消费一次后清空。 */
   static pendingNotifyAction: string = '';
   static pendingNotifyTaskId: string = '';
+  /** r491：待消费的外部分享链接（其他应用经 sendData 分享进来的文本/链接里
+   * 抠出的第一个 URL）。智能下载关闭时不再直接忽略：暂存到这里 + AppStorage
+   * 'sharedInUrl'，由首页 HomeTab 消费并走与 + 号粘贴相同的入口流（平台链接
+   * 解析弹窗、直链新建确认、普通网页嗅探）。冷启动（onCreate 收到启动 Want）
+   * 时设置还没初始化，只能先存静态字段，onWindowStageCreate 里引擎就绪后再
+   * 按智能下载开关分流；热启动（onNewWant）当场分流。 */
+  static pendingSharedUrl: string = '';
+
+  /** r491：把分享链接暂存给首页消费（静态字段供冷启动兜底、AppStorage 供已
+   * 运行的首页 Watch 立即反应，与 r382 通知点击同一套双路暂存） */
+  private static stashSharedUrl(url: string): void {
+    EntryAbility.pendingSharedUrl = url;
+    AppStorage.setOrCreate<string>('sharedInUrl', url);
+    logInfo(`外部分享链接已暂存，待首页处理: ${url}`);
+  }
 
   /**
    * r382：从 Want 里提取通知点击动作（DownloadNotifier 给终态通知挂的 WantAgent
@@ -85,6 +102,14 @@ export default class EntryAbility extends UIAbility {
     // r382：冷启动点通知进来时，启动 Want 就带着 notifyAction——先暂存，
     // 首页挂载后由 HomeTab.aboutToAppear 消费（此刻 UI 还不存在，不能直接处理）
     EntryAbility.captureNotifyAction(want);
+    // r491：冷启动被其他应用分享拉起时，启动 Want 里带着分享链接——此刻设置
+    // 与引擎都没初始化，先存静态字段，onWindowStageCreate 里再分流（智能下载
+    // 开 → 直接下载；关 → 暂存给首页走粘贴入口流）
+    const coldSharedUrl: string = EntryAbility.extractUrlFromWant(want);
+    if (coldSharedUrl.length > 0) {
+      EntryAbility.pendingSharedUrl = coldSharedUrl;
+      logInfo(`冷启动收到外部分享链接（待初始化后处理）: ${coldSharedUrl}`);
+    }
     // r143 临时诊断：把上次挂载留下的里程碑倒进内存日志（闪退前走到了哪一步）
     MountTrace.init(this.context);
     MountTrace.loadIntoMemory();
@@ -128,6 +153,23 @@ export default class EntryAbility extends UIAbility {
       // 已 try/catch），不影响启动。HLS 的 CDP 兜底靠它读浏览器子资源响应体。
       CdpFetcher.enableDebugging();
       await DownloadEngine.getInstance().init(this.context);
+      // r491：冷启动分享链接在此分流（设置与引擎都已就绪）：智能下载开着走
+      // 原有直接下载；关着暂存给首页走粘贴入口流（首页挂载后消费，清静态字段）
+      if (EntryAbility.pendingSharedUrl.length > 0) {
+        const coldUrl: string = EntryAbility.pendingSharedUrl;
+        if (SettingsStore.getInstance().smartDownload) {
+          EntryAbility.pendingSharedUrl = '';
+          DownloadEngine.getInstance().addTask(coldUrl).then((task) => {
+            return DownloadEngine.getInstance().startTask(task.id);
+          }).then(() => {
+            logInfo(`智能下载已开始（冷启动分享）: ${coldUrl}`);
+          }).catch((e: Error) => {
+            logError(`智能下载失败（冷启动分享）: ${e.message}`);
+          });
+        } else {
+          EntryAbility.stashSharedUrl(coldUrl);
+        }
+      }
       // r321：图片扩展名纠正——任务完成时按文件头魔数改名（内容与扩展名对不上
       // 系统文件管理器拒绝预览）；进程级状态监听，只注册一次。
       ImageExtensionFixer.register(this.context);
@@ -193,6 +235,9 @@ export default class EntryAbility extends UIAbility {
       await NotificationOptOutStore.getInstance().init(this.context);
       await Scheduler.getInstance().init(this.context);
       Scheduler.getInstance().startPolling();
+      // r494：一次性清理 r492/r493 实验功能留在设备上的登录会话 cookie
+      // （内部自带完成标记与异常吞没，跑过一次后每次启动直接跳过）
+      await LegacyCookieCleanup.runOnce(this.context);
       logInfo('后台初始化完成');
     } catch (e) {
       logError(`后台初始化失败: ${(e as Error).message}`);
@@ -239,7 +284,9 @@ export default class EntryAbility extends UIAbility {
     logInfo(`收到外部链接: ${url}`);
     const settings: SettingsStore = SettingsStore.getInstance();
     if (!settings.smartDownload) {
-      logInfo('智能下载未开启，忽略外部链接');
+      // r491：智能下载关着不再静默吞掉——暂存给首页，走与 + 号粘贴相同的
+      // 入口流（平台链接解析弹窗 / 直链新建确认 / 普通网页嗅探）
+      EntryAbility.stashSharedUrl(url);
       return;
     }
     DownloadEngine.getInstance().addTask(url).then((task) => {
@@ -265,15 +312,29 @@ export default class EntryAbility extends UIAbility {
       }
       return `https://${rest}`;
     }
-    // 分享来的文本（ACTION_SEND）：从 parameters 里找文本
+    // 分享来的文本（sendData）：从 parameters 里找文本。
+    // r491：系统分享契约的 shareUrl 参数本身就是链接，先于文本参数检查；
+    // 文本参数除原有 text 键外再认 shareText（不同来源应用键名不一）。
     try {
       const params = want.parameters as Record<string, string> | undefined;
       if (params) {
+        const shareUrl: string = (params['ohos.extra.param.key.shareUrl'] as string) ?? '';
+        if (shareUrl.startsWith('http://') || shareUrl.startsWith('https://')) {
+          return shareUrl;
+        }
         const text: string = (params['ohos.extra.param.key.text'] as string) ??
-          (params['text'] as string) ?? '';
+          (params['text'] as string) ?? (params['shareText'] as string) ??
+          (params['ohos.extra.param.key.shareText'] as string) ?? '';
         const m: RegExpExecArray | null = /(https?:\/\/[^\s"']+)/.exec(text);
         if (m) {
           return m[1];
+        }
+        // 分享文本本身可能就是一条裸链接被放在 shareUrl 之外的位置
+        if (shareUrl.length > 0) {
+          const m2: RegExpExecArray | null = /(https?:\/\/[^\s"']+)/.exec(shareUrl);
+          if (m2) {
+            return m2[1];
+          }
         }
       }
     } catch (e) {

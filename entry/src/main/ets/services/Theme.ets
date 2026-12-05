@@ -188,10 +188,16 @@ export class Theme {
     return `#${alphaHex}${c.substring(1)}`;
   }
 
-  /** 底部 Tabs 栏用的材质（barFloatingStyle 里必须是实体对象，不能传 undefined） */
+  /** 底部 Tabs 栏用的材质（barFloatingStyle 里必须是实体对象，不能传 undefined）。
+   * 全仓唯一调用方是 BrowserLite 浏览器底栏（普通 Tabs 的 FloatingTabBarStyle
+   * 没有 lightColor 字段，栏光效全靠本实例驱动）。r485：补 interactive +
+   * lightEffect 主题分色（浅蓝深白，lightEffectColor），与全应用同口径；
+   * 本方法每次现造、无缓存，取色即调用时当前主题。 */
   static barMaterial(): uiMaterial.ImmersiveMaterial {
     return new uiMaterial.ImmersiveMaterial({
       style: Theme.styleOf(Theme.materialStrength()),
+      interactive: true,
+      lightEffect: { color: Theme.lightEffectColor() },
       applyShadow: false
     });
   }
@@ -241,19 +247,38 @@ export class Theme {
     };
   }
 
+  /**
+   * r484：滑动光效（lightEffect）的主题分色——用户定版：浅色模式统一蓝
+   * '#007AFF'、深色模式统一白 '#FFFFFF'。r483 只给 FAB 与浏览起始页四钮的
+   * 手写实例分了色，其余走本工厂的表面（顶栏按钮 / 搜索框 / 菜单钮等）仍是
+   * 写死白光；自本版起工厂所有带 interactive 的构造统一经此助手取色。
+   * 材质实例不可变且按缓存复用、光效色在构造时定死，故各缓存键必须并入
+   * 主题维度（见 material() / immersive() / immersiveUngated() 的键），
+   * 否则先建的那份会被另一主题错误复用。
+   */
+  static lightEffectColor(): string {
+    return Theme.isDark() ? '#FFFFFF' : '#007AFF';
+  }
+
   /** 给 CustomDialogControllerOptions 用：一定要拿到实例（那里的类型不接受 undefined） */
   static materialOrFallback(): uiMaterial.ImmersiveMaterial {
     const m: uiMaterial.ImmersiveMaterial | undefined = Theme.material();
     if (m !== undefined) {
       return m;
     }
+    // r485：兜底分支也补 interactive + lightEffect 主题分色，与主路（material()
+    // 工厂实例，r484 已分色）参数对齐；本分支仅在材质不受支持时构造、现造无缓存
     return new uiMaterial.ImmersiveMaterial({
       style: Theme.styleOf(Theme.materialStrength()),
+      interactive: true,
+      lightEffect: { color: Theme.lightEffectColor() },
       applyShadow: true
     });
   }
 
-  /** 缓存：key = 厚度|色调，避免每次 build 都 new（材质实例是不可变的） */
+  /** 缓存：key = 厚度|色调|主题，避免每次 build 都 new（材质实例是不可变的）；
+   * r484 起并入主题维度——光效色随主题分色（见 lightEffectColor），不并入
+   * 主题的话浅色先建的蓝光实例会被深色错误复用、反之亦然 */
   private static materialCache: Map<string, uiMaterial.ImmersiveMaterial> = new Map<string, uiMaterial.ImmersiveMaterial>();
   /** 设备是否支持（运行期不变，只查一次） */
   private static supportChecked: boolean = false;
@@ -307,7 +332,7 @@ export class Theme {
     // 导致所有 systemMaterial 都成了空操作。已删掉这层误判。
     const level: string = Theme.materialStrength();
     const color: string = tint ?? '';
-    const key: string = `${level}|${color}`;
+    const key: string = `${level}|${color}|${Theme.isDark() ? 'd' : 'l'}`;
     const cached: uiMaterial.ImmersiveMaterial | undefined = Theme.materialCache.get(key);
     if (cached !== undefined) {
       return cached;
@@ -320,7 +345,7 @@ export class Theme {
           style: style,
           // 按压有弹性形变，触摸有流光，和系统弹窗观感一致
           interactive: true,
-          lightEffect: { color: Color.White },
+          lightEffect: { color: Theme.lightEffectColor() },
           applyShadow: true
         });
       } else {
@@ -329,7 +354,7 @@ export class Theme {
           // 60% 透明度：不透明的 materialColor 会把材质滤镜整个盖掉（官方 FAQ 的错误示例）
           materialColor: Theme.withAlpha(color, '99'),
           interactive: true,
-          lightEffect: { color: Color.White },
+          lightEffect: { color: Theme.lightEffectColor() },
           applyShadow: true
         });
       }
@@ -342,22 +367,24 @@ export class Theme {
     return made;
   }
 
-  /** r349：按 ImmersiveStyle 显式取材质的缓存（key = style 枚举值），与 material()
-   * 的「厚度|色调」缓存分开。本助手给页眉带 / 顶部按钮 / 分段轨道这类整片表面用：
-   * 无色调，构造参数与 material() 同（interactive 按压形变 + 白流光 + 材质阴影），
-   * 同一 style 全局共用一个实例（材质对象不可变，不要每次 build 现造——HDS 的
-   * init-only 参数已被现造新对象坑过）。不传 style 时用当前设置厚度映射的 style，
-   * 与全应用其它 uiMaterial 表面（弹窗、底栏）同一套厚度体系。设备不支持返回
+  /** r349：按 ImmersiveStyle 显式取材质的缓存（key = style 枚举值|主题，r484 起
+   * 并入主题维度——光效色随主题分色，见 lightEffectColor；键型随之由 number
+   * 改为 string），与 material() 的「厚度|色调|主题」缓存分开。本助手给页眉带 /
+   * 顶部按钮 / 分段轨道这类整片表面用：无色调，构造参数与 material() 同
+   * （interactive 按压形变 + 主题分色流光 + 材质阴影），同一 style 全局共用
+   * 一个实例（材质对象不可变，不要每次 build 现造——HDS 的 init-only 参数
+   * 已被现造新对象坑过）。不传 style 时用当前设置厚度映射的 style，与全应用
+   * 其它 uiMaterial 表面（弹窗、底栏）同一套厚度体系。设备不支持返回
    * undefined（.systemMaterial(undefined) 即不挂材质，调用方走 glass + 磨砂回落）。 */
-  private static immersiveCache: Map<number, uiMaterial.ImmersiveMaterial> =
-    new Map<number, uiMaterial.ImmersiveMaterial>();
+  private static immersiveCache: Map<string, uiMaterial.ImmersiveMaterial> =
+    new Map<string, uiMaterial.ImmersiveMaterial>();
 
   static immersive(style?: uiMaterial.ImmersiveStyle): uiMaterial.ImmersiveMaterial | undefined {
     if (!Theme.supportsMaterial()) {
       return undefined;
     }
     const s: uiMaterial.ImmersiveStyle = style ?? Theme.styleOf(Theme.materialStrength());
-    const key: number = s as number;
+    const key: string = `${s as number}|${Theme.isDark() ? 'd' : 'l'}`;
     const cached: uiMaterial.ImmersiveMaterial | undefined = Theme.immersiveCache.get(key);
     if (cached !== undefined) {
       return cached;
@@ -367,7 +394,7 @@ export class Theme {
       made = new uiMaterial.ImmersiveMaterial({
         style: s,
         interactive: true,
-        lightEffect: { color: Color.White },
+        lightEffect: { color: Theme.lightEffectColor() },
         applyShadow: true
       });
     } catch (e) {
@@ -379,18 +406,21 @@ export class Theme {
     return made;
   }
 
-  /** r358 诊断：无门控版材质缓存（与 immersiveCache 分开，key = style 枚举值）。
+  /** r358 诊断：无门控版材质缓存（与 immersiveCache 分开，key = style 枚举值|主题，
+   * r484 起并入主题维度——光效色随主题分色，见 lightEffectColor；键型随之由
+   * number 改为 string）。
    * immersive() 被 supportsMaterial() 探针门控——r357 真机上 SegmentButton
    * 分段与多选 Chip 拿到 undefined、双双回落平板默认底（录屏实证），头号嫌疑
    * 是 isImmersiveMaterialSupported() 在 Mate 80 Pro 上误报 false。本方法跳过
-   * 探针直接构造，构造参数与 immersive() 完全相同（interactive + 白流光 +
-   * applyShadow）；构造若抛错退到最小参数 {style} 再试，诊断构建宁可样式弱些
+   * 探针直接构造，构造参数与 immersive() 完全相同（interactive + 主题分色
+   * 流光 + applyShadow）；构造若抛错退到最小参数 {style} 再试（该兜底分支无
+   * interactive、无光效，不在分色口径内，保持原样），诊断构建宁可样式弱些
    * 也要交出实例。仅供分段 / Chip 这类「材质默认生效」的具名组件诊断用。 */
-  private static immersiveUngatedCache: Map<number, uiMaterial.ImmersiveMaterial> =
-    new Map<number, uiMaterial.ImmersiveMaterial>();
+  private static immersiveUngatedCache: Map<string, uiMaterial.ImmersiveMaterial> =
+    new Map<string, uiMaterial.ImmersiveMaterial>();
 
   static immersiveUngated(style: uiMaterial.ImmersiveStyle): uiMaterial.ImmersiveMaterial {
-    const key: number = style as number;
+    const key: string = `${style as number}|${Theme.isDark() ? 'd' : 'l'}`;
     const cached: uiMaterial.ImmersiveMaterial | undefined = Theme.immersiveUngatedCache.get(key);
     if (cached !== undefined) {
       return cached;
@@ -400,7 +430,7 @@ export class Theme {
       made = new uiMaterial.ImmersiveMaterial({
         style: style,
         interactive: true,
-        lightEffect: { color: Color.White },
+        lightEffect: { color: Theme.lightEffectColor() },
         applyShadow: true
       });
     } catch (e) {

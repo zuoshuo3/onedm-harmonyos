@@ -16,7 +16,7 @@
  */
 import webview from '@ohos.web.webview';
 import { logInfo, logWarn } from '../utils/Logger';
-import { ERR_WEBVIEW_UNAVAILABLE, isWebViewUnavailableError } from '../utils/HttpClient';
+import { isWebViewUnavailableError, ERR_WEBVIEW_UNAVAILABLE } from '../utils/HttpClient';
 
 export class NavWebFetcher {
   /** 隐藏 WebView 的控制器（BrowserLite 里那个 1x1 透明 Web 挂上后才有）。 */
@@ -38,6 +38,7 @@ export class NavWebFetcher {
   static hasController(): boolean {
     return NavWebFetcher.controller !== null;
   }
+
 
   /**
    * 隐藏 Web 的 onErrorReceive 调这里：导航本身失败（断网/DNS/SSL 等），记下错误码与说明，

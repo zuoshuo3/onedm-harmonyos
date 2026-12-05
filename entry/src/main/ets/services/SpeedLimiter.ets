@@ -20,6 +20,9 @@ export class SpeedLimiter {
   private static instance: SpeedLimiter | null = null;
   /** 各桶的下一个可用时间点（毫秒时间戳）：实现“平均速度不超过限额” */
   private nextAt: Map<string, number> = new Map<string, number>();
+  /** r491：单任务限速覆盖表（taskId → KB/s，>0 才有项）；引擎在启动任务时按
+   * 任务记录写入、任务收尾时随 clear() 一并摘除。优先级：单任务 > 站点 > 全局 */
+  private taskLimits: Map<string, number> = new Map<string, number>();
 
   static getInstance(): SpeedLimiter {
     if (!SpeedLimiter.instance) {
@@ -28,12 +31,27 @@ export class SpeedLimiter {
     return SpeedLimiter.instance;
   }
 
+  /** r491：登记/清除某任务的单任务限速（KB/s，<=0 表示清除覆盖） */
+  setTaskLimit(taskId: string, kbps: number): void {
+    if (kbps > 0) {
+      this.taskLimits.set(taskId, kbps);
+    } else {
+      this.taskLimits.delete(taskId);
+    }
+  }
+
   /**
    * 某任务本轮下载了 bytes 字节后按限额等待。
    * 全局限速与站点限速共用同一套桶逻辑，只是 key 不同。
+   * r491：单任务限速优先（每任务独立桶），未设置时才走站点/全局口径。
    */
   async throttle(taskId: string, url: string, bytes: number): Promise<void> {
     if (bytes <= 0) {
+      return;
+    }
+    const taskLimit: number = this.taskLimits.get(taskId) ?? 0;
+    if (taskLimit > 0) {
+      await this.consume(`task:${taskId}`, taskLimit * 1024, bytes);
       return;
     }
     const settings: SettingsStore = SettingsStore.getInstance();
@@ -73,6 +91,8 @@ export class SpeedLimiter {
 
   /** 任务结束/取消时清掉它占用的桶（全局桶保留，避免每次重新攒额度导致突发） */
   clear(taskId: string): void {
+    // r491：单任务限速覆盖随任务收尾摘除（引擎下次启动会按任务记录重新登记）
+    this.taskLimits.delete(taskId);
     // 全局/站点桶与任务无关，这里只做兜底：把明显过期的桶清掉，防止 Map 无限增长
     const now: number = Date.now();
     const expired: string[] = [];

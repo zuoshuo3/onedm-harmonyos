@@ -9,9 +9,24 @@ import { logWarn } from '../utils/Logger';
 
 export type HashAlgorithm = 'MD5' | 'SHA256';
 
+/** r491：哈希计算的取消控制（调用方置 cancelled=true 即在下一块边界中止） */
+export class HashControl {
+  cancelled: boolean = false;
+}
+
+/** r491：被取消时抛出的错误（message 固定 HASH_CANCELLED，调用方据此区分） */
+export const HASH_CANCELLED: string = 'HASH_CANCELLED';
+
 export class HashUtil {
-  /** 算一个文件的哈希（MD5 或 SHA-256），返回小写十六进制 */
-  static async hashFile(filePath: string, algorithm: HashAlgorithm): Promise<string> {
+  /**
+   * 算一个文件的哈希（MD5 或 SHA-256），返回小写十六进制。
+   * 增量摘要、1MB 分块流式读，整文件不入内存。
+   * r491：可选 onProgress（已读字节, 总字节）与 control（取消）——老调用方
+   * 不传参，行为逐字不变；取消时抛 Error(HASH_CANCELLED)。
+   */
+  static async hashFile(filePath: string, algorithm: HashAlgorithm,
+    onProgress?: (done: number, total: number) => void,
+    control?: HashControl): Promise<string> {
     const md = cryptoFramework.createMd(algorithm);
     const file: fs.File = fs.openSync(filePath, fs.OpenMode.READ_ONLY);
     const fd: number = file.fd;
@@ -20,11 +35,17 @@ export class HashUtil {
       const CHUNK: number = 1024 * 1024;
       let offset = 0;
       while (offset < stat.size) {
+        if (control && control.cancelled) {
+          throw new Error(HASH_CANCELLED);
+        }
         const len: number = Math.min(CHUNK, stat.size - offset);
         const buf: ArrayBuffer = new ArrayBuffer(len);
         fs.readSync(fd, buf, { offset: offset, length: len });
         await md.update({ data: new Uint8Array(buf) });
         offset += len;
+        if (onProgress) {
+          onProgress(offset, stat.size);
+        }
       }
     } finally {
       fs.closeSync(file);

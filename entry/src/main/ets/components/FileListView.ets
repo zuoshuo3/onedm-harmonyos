@@ -406,7 +406,14 @@ export struct FileListView {
       // ——r406 用的 Theme.immersive(THIN) 是与标题栏按钮共用的缓存单例，
       // 疑已被别的表面占用而在弹窗上成空操作。内容本身透明带描边（见
       // MultiSelectBarDialog），盒面材质全靠这一项
-      systemMaterial: new uiMaterial.ImmersiveMaterial({ style: uiMaterial.ImmersiveStyle.THIN }),
+      // r485：用户点名弹窗也要带滑动光效——「现造独立实例」不变（r409 的
+      // 真修复点），仅补 interactive + lightEffect 主题分色（浅蓝深白，
+      // Theme.lightEffectColor）；打开处现造，取色即打开时当前主题
+      systemMaterial: new uiMaterial.ImmersiveMaterial({
+        style: uiMaterial.ImmersiveStyle.THIN,
+        interactive: true,
+        lightEffect: { color: Theme.lightEffectColor() }
+      }),
       // 交互关闭请求一律转调本页既有退出语义（关多选 + 清选中集，与父页面
       // 退出信号的落点一致），由多选态 Watch 统一关弹窗，不让弹窗自己关掉
       // 造成脱节；已不在多选态时才放行弹窗自行关闭
@@ -1661,7 +1668,9 @@ export struct FileListView {
                     Text(file.name).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
                       .fontSize(15)
                       .fontColor(this.isMatched(file) ? '#007AFF' : Theme.text())
-                    Text(formatSize(file.size)).fontSize(13).fontColor(Theme.muted())
+                    Text(file.folderLabel.length > 0
+                      ? `${formatSize(file.size)} · ${file.folderLabel}`
+                      : formatSize(file.size)).fontSize(13).fontColor(Theme.muted())
                   }.layoutWeight(1).alignItems(HorizontalAlign.Start)
                   if (this.multiSelect) {
                     this.selectCircle(this.isSelected(file.path))

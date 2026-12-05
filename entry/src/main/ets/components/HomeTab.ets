@@ -3,7 +3,8 @@
  * 顶部“首页”大标题 + 右侧多选 / 搜索 / ⋮；下方“下载中 / 已完成”分段切换；
  * 任务卡片 = 视频图标 + 文件名 + 进度条 + 副文案（已下载 · 分片 / 总大小，行尾单挂速度）+ 右侧暂停按钮；
  * 右下角蓝色圆形 + 号悬浮按钮，点开底部“选择下载方式”——只放真正能用的四项
- * （URL链接、M3U8链接、抖音/小红书/YouTube解析、FTP下载；磁力/种子/RTSP 精简版做不了，按要求不出现在列表里）。
+ * （URL链接、M3U8链接、抖音/小红书/YouTube解析、FTP下载；RTSP 等做不了的不出现在列表里）。
+ * r469：BT（磁力）下载已按用户要求整个撤除（r466/r468 加入的入口与通道全撤）。
  * 任务卡片长按弹磨砂玻璃菜单：多选、暂停下载/继续/重试、详细信息、删除任务。
  * 页签常驻挂载（MainTabs 用可见性切换，不销毁重建），启动自动续传只跑一次。
  */
@@ -32,13 +33,14 @@ import { Theme } from '../services/Theme';
 import { TabScrollers, HOME_BAR_BOTTOM_HEIGHT, TabBarScrollHideTracker } from '../services/TabScrollers';
 import { DownloadTaskInfo, ProgressEvent, TaskStatus } from '../models/DownloadTask';
 import { TwitterResolver, TwitterVideo } from '../services/TwitterResolver';
-import { ShareParser, ShareParseResult, ShareCandidate, DouyinShareTarget } from '../services/ShareParser';
+import { ShareParser, ShareParseResult, ShareCandidate, DouyinShareTarget, TwHttpOutcome } from '../services/ShareParser';
+import { extOfFile } from '../services/FilePostProcess';
 import { formatSize, isTwitterStatusUrl, sanitizeFileName, maskUrlPassword } from '../utils/UrlUtils';
 import { RegrabHost, RegrabResult, RegrabFn } from '../components/RegrabHost';
 import { buildMsBarContent, MsBarParams, MultiSelectBarHost, MS_BAR_SWAP_DELAY_MS } from '../components/MultiSelectBarDialog';
 import { PublicDownloadDir } from '../services/PublicDownloadDir';
 import { logInfo, logWarn } from '../utils/Logger';
-import { NewDownloadDialog, DeleteConfirmDialog, ShareParseDialog, ShareResultDialog } from '../components/TaskDialogs';
+import { NewDownloadDialog, DeleteConfirmDialog, ShareParseDialog, ShareResultDialog, SpeedLimitDialog } from '../components/TaskDialogs';
 import { GlassDialog } from '../components/GlassDialog';
 import { uiMaterial, ComponentContent } from '@kit.ArkUI';
 
@@ -60,6 +62,24 @@ function statusText(status: TaskStatus): string {
     default:
       return '未知';
   }
+}
+
+/** r491：定时开始时间的卡片/提示文案（如「12/3 23:00」） */
+function formatScheduleTime(atMs: number): string {
+  const d: Date = new Date(atMs);
+  const hh: string = `${d.getHours()}`.padStart(2, '0');
+  const mm: string = `${d.getMinutes()}`.padStart(2, '0');
+  return `${d.getMonth() + 1}/${d.getDate()} ${hh}:${mm}`;
+}
+
+/** r491：外部分享分流用——URL 路径尾像不像一个直链文件（已知媒体/文档/压缩包扩展名） */
+function looksLikeDirectFileUrl(url: string): boolean {
+  const path: string = url.split('?')[0].split('#')[0];
+  const ext: string = extOfFile(path.substring(path.lastIndexOf('/') + 1));
+  const exts: string[] = ['mp4', 'mkv', 'mov', 'webm', 'm4v', 'ts', 'm3u8', 'mp3', 'm4a',
+    'aac', 'flac', 'wav', 'ogg', 'zip', 'rar', '7z', 'tar', 'gz', 'apk', 'pdf',
+    'jpg', 'jpeg', 'png', 'gif', 'webp'];
+  return exts.includes(ext);
 }
 
 /** r334：文件名拆 [主名, 扩展名]（扩展名带点并转小写；无扩展名时第二项为空） */
@@ -274,6 +294,28 @@ export struct HomeTab {
   @State fabShiftX: number = 0;
   private fabStackWidth: number = 0;
   private fabHandSubbed: boolean = false;
+  /** r476：FAB 真沉浸光感（华为 2026-12-02 官方回复定案：Toggle 在页面全部
+   * 区域可用沉浸光感，官方 demo 即以 Toggle(ToggleType.Button) 做悬浮钮）——
+   * 「真材质 + 角落翻转不可兼得」的旧结论就此作废，宿主换 Toggle 后握姿翻转
+   * 与真材质并存。支持性与材质实例只算一次（材质对象不可变，不要每次 build
+   * 现造，同 Theme 的缓存口径）；materialColor = FAB 蓝 #007AFF（r480：
+   * 原按 demo 口径用半透明版 #80007AFF，真机实证 THIN 材质在浅色页底上
+   * 把蓝冲淡、用户要求恢复旧蓝盘同色，故改回不透明原色）。fabToggleOn 是 Toggle 的
+   * 选中态载体，onChange 执行动作后立刻复位 false，按钮恒回未选中样式。
+   * r479：复位要成立须配双保险——onChange 里 false 赋 false 会被 @State
+   * 等值跳过、Toggle 内部选中态没同步回去，默认 selectedColor 蓝填充
+   * 残留（浏览三钮真机实证，同写法同隐患）；故 isOn 改 $$ 双向绑定
+   * （toggle.d.ts 已验明支持 $$：点按真变 true、复位成真变化强制重
+   * 渲染），且 selectedColor 设透明、选中态根本不画填充
+   * r483：材质改按主题双份缓存、取值走 currentFabMaterial()（与
+   * BrowseTab r481 同款式）——只为 lightEffect 按主题分色：浅色
+   * '#007AFF'、深色 '#FFFFFF'（用户定版「滑动光效浅色统一蓝、深色
+   * 统一白」）；tint 两份都是 '#007AFF'（r480 定版、不随主题变），
+   * style/colorInvert/interactive 两份逐项相同 */
+  @State fabToggleOn: boolean = false;
+  private fabMaterialSupported: boolean = uiMaterial.isImmersiveMaterialSupported();
+  private fabMaterialLight: uiMaterial.ImmersiveMaterial | undefined = undefined;
+  private fabMaterialDark: uiMaterial.ImmersiveMaterial | undefined = undefined;
   private holdingHandListener: (status: motion.HoldingHandStatus) => void = (status: motion.HoldingHandStatus): void => {
     if (status === motion.HoldingHandStatus.LEFT_HAND_HELD) {
       this.setFabSide(true);
@@ -281,6 +323,40 @@ export struct HomeTab {
       this.setFabSide(false);
     }
   };
+  /**
+   * r483：当前主题下的 FAB 材质。开头读 themeTick 挂主题依赖（本页
+   * themeListener 在切外观时自增它，FAB 的 build 求值期内读到即进
+   * 依赖集，与 BrowseTab currentStartBtnMaterial 同理）——活页切外
+   * 观时 FAB 光效色即时跟变。不支持材质时返回 undefined（Toggle 回
+   * 落原蓝盘 + 旧阴影，与改前一致）。
+   */
+  private currentFabMaterial(): uiMaterial.ImmersiveMaterial | undefined {
+    if (!this.fabMaterialSupported) {
+      return undefined;
+    }
+    if (this.themeTick >= 0 && Theme.isDark()) {
+      if (this.fabMaterialDark === undefined) {
+        this.fabMaterialDark = new uiMaterial.ImmersiveMaterial({
+          style: uiMaterial.ImmersiveStyle.THIN,
+          materialColor: '#007AFF',
+          colorInvert: true,
+          interactive: true,
+          lightEffect: { color: '#FFFFFF' }
+        });
+      }
+      return this.fabMaterialDark;
+    }
+    if (this.fabMaterialLight === undefined) {
+      this.fabMaterialLight = new uiMaterial.ImmersiveMaterial({
+        style: uiMaterial.ImmersiveStyle.THIN,
+        materialColor: '#007AFF',
+        colorInvert: true,
+        interactive: true,
+        lightEffect: { color: '#007AFF' }
+      });
+    }
+    return this.fabMaterialLight;
+  }
   /** r452：FAB 显隐与页签栏同步（推翻 r450 的独立滚动链）——r450 时
    * FAB 由任务 List 的 onScrollStart / onScrollStop 独立驱动（起滚即
    * 藏、停滚即现），与 r451 页签栏的方向隐藏（下滑藏、上滑现）步调
@@ -328,6 +404,14 @@ export struct HomeTab {
    * 见 consumePendingNotifyAction）；冷启动时 Watch 不补发，靠 aboutToAppear 里
    * 读 EntryAbility 静态字段兜底，两路共用同一消费方法、先清后做只消费一次 */
   @StorageProp('notifyOpenAction') @Watch('onNotifyOpenSignal') notifyOpenAction: string = '';
+  /** r491：外部分享链接桥（EntryAbility 在智能下载关闭时写入 'sharedInUrl'）——
+   * 与通知点击同款双路消费：Watch 收热启动分享，aboutToAppear 读静态字段捡
+   * 冷启动分享（见 consumeSharedInUrl） */
+  @StorageProp('sharedInUrl') @Watch('onSharedInSignal') sharedInUrl: string = '';
+  /** r491：分享解析弹窗的预填文案（外部分享分流时把链接原文带进去，其余入口为空） */
+  @State sharePrefillText: string = '';
+  /** r491：单任务限速弹窗控制器（长按菜单「限速」用） */
+  private speedLimitController: CustomDialogController | null = null;
   private lastHomeShownTick: number = 0;
   private lastMultiSignal: number = 0;
   private lastMoreSignal: number = 0;
@@ -339,13 +423,17 @@ export struct HomeTab {
   @State showEditor: boolean = false;
   @State editorUrl: string = '';
   @State editorFileName: string = '';
-  /** 编辑器模式：'url' 普通链接 / 'm3u8' M3U8 链接（建任务时传 isHls=true） */
+  /** 编辑器模式：'url' 普通链接 / 'm3u8' M3U8 链接（建任务时传 isHls=true）/ 'ftp' FTP（r339） */
   @State editorMode: string = 'url';
   /** r312：分享解析（抖音/小红书/YouTube）的结果与接棒标记（解析弹窗关闭后据此打开结果弹窗） */
   @State shareResult: ShareParseResult | null = null;
   private shareParseOk: boolean = false;
   /** r313：解析弹窗注册进来的抖音 Web 提取函数（弹窗出现时登记，见 ShareParseDialog） */
   private shareWebExtractor: ((url: string) => Promise<ShareParseResult>) | null = null;
+  /** r498：解析弹窗注册进来的小红书 Web 提取函数（HTTP 首试未命中时用，见 ShareParseDialog） */
+  private shareXhsWebExtractor: ((url: string) => Promise<ShareParseResult>) | null = null;
+  /** r506：解析弹窗注册进来的推特 Web 提取函数（syndication 落墓碑 / 404 时兜底用，见 ShareParseDialog） */
+  private shareTwWebExtractor: ((url: string) => Promise<ShareParseResult>) | null = null;
   /** 删除确认弹窗 */
   @State showDeleteConfirm: boolean = false;
   @State deleteTaskId: string = '';
@@ -365,6 +453,21 @@ export struct HomeTab {
    * 批次簇发、间隔 >2 秒，窗口永远采不到字节增量），卡片改用事件时间戳算尾部
    * 平均速度（见 hlsDisplaySpeed）。纯数据收集，与渲染修复无关 */
   private hlsSpeedSamples: Map<string, HlsSpeedSample[]> = new Map<string, HlsSpeedSample[]>();
+  /** r475：停滞节拍定时器（1 秒）——分片批次被节流卡住时进度事件断流，卡片
+   * 无人重渲染，hlsDisplaySpeed 的停滞判定没机会被求值、速度冻在卡住前的值
+   * （真机实证：后台节流卡 61 秒、卡面恒显 4.7M，详情图表却如实归零）。本
+   * 定时器只在「本页签可见且有 DOWNLOADING 任务」时运行，每拍沿进度事件
+   * 同款路径（tasksVersion++ + tasks 整体赋值）轻推一次重渲染，不改任何
+   * 数据；启停由 syncStallTickTimer 按可见态与任务态校准（见该方法） */
+  private stallTickTimer: number = -1;
+  /** r475：本页签当前是否可见（首页页签选中且未被压栈页盖住）——
+   * aboutToAppear / onHomeShown 置真，aboutToDisappear 置假；切去其它页签
+   * 经 onTabSwitchMultiExitSignal 的延后复查置假（切回首页时 homeShownTick
+   * 同批自增、复查据 homeShownGeneration 已变放行） */
+  private homeTabShown: boolean = true;
+  /** r475：onHomeShown 实际执行次数（过守卫才自增），供切页签延后复查判别
+   * 「本批信号里是否夹着切回首页」——与 homeShownTick 的写入时序无关 */
+  private homeShownGeneration: number = 0;
   private progressListener: (e: ProgressEvent) => void = (e: ProgressEvent) => {
     const idx: number = this.tasks.findIndex((t: DownloadTaskInfo) => t.id === e.taskId);
     if (idx < 0) {
@@ -395,6 +498,8 @@ export struct HomeTab {
     // 赋值了新数组——监听改完数据后同样补一次整体赋值（slice 浅拷贝，任务
     // 对象本身已是替换过的克隆），与 resync 走同一条触发路径。
     this.tasks = this.tasks.slice();
+    // r475：任务态可能刚进入 DOWNLOADING，校准停滞节拍定时器启停
+    this.syncStallTickTimer();
   };
   private statusListener: (task: DownloadTaskInfo) => void = (task: DownloadTaskInfo) => {
     const idx: number = this.tasks.findIndex((t: DownloadTaskInfo) => t.id === task.id);
@@ -407,6 +512,8 @@ export struct HomeTab {
     this.syncSegmentButton();
     // r386：同 progressListener——改完数据后整体赋值一次，触发列表重绘
     this.tasks = this.tasks.slice();
+    // r475：状态迁移可能让 DOWNLOADING 集合增减，校准停滞节拍定时器启停
+    this.syncStallTickTimer();
   };
   private removeListener: (taskId: string) => void = (taskId: string) => {
     this.hlsSpeedSamples.delete(taskId);
@@ -418,6 +525,8 @@ export struct HomeTab {
       // r386：同 progressListener——改完数据后整体赋值一次，触发列表重绘
       this.tasks = this.tasks.slice();
     }
+    // r475：被删的可能是最后一个 DOWNLOADING 任务，校准停滞节拍定时器启停
+    this.syncStallTickTimer();
   };
   /** 主题变化监听：光感切主题时刷新任务列表，页面跟着变色。
    * r370：同时自增 themeTick——根 Stack 底色表达式显式读它才会被重算（见
@@ -517,7 +626,14 @@ export struct HomeTab {
       // ——r406 用的 Theme.immersive(THIN) 是与标题栏按钮共用的缓存单例，
       // 疑已被别的表面占用而在弹窗上成空操作。内容本身透明带描边（见
       // MultiSelectBarDialog），盒面材质全靠这一项
-      systemMaterial: new uiMaterial.ImmersiveMaterial({ style: uiMaterial.ImmersiveStyle.THIN }),
+      // r485：用户点名弹窗也要带滑动光效——「现造独立实例」不变（r409 的
+      // 真修复点），仅补 interactive + lightEffect 主题分色（浅蓝深白，
+      // Theme.lightEffectColor）；打开处现造，取色即打开时当前主题
+      systemMaterial: new uiMaterial.ImmersiveMaterial({
+        style: uiMaterial.ImmersiveStyle.THIN,
+        interactive: true,
+        lightEffect: { color: Theme.lightEffectColor() }
+      }),
       // 交互关闭请求（返回键 / 滑动等）一律转调本页既有退出路径（关多选 +
       // 清选中集，与 onHomeMultiExitSignal 同体），由多选态 Watch 统一关
       // 弹窗——不让弹窗自己关掉造成「条没了、人还停在多选态」的脱节；
@@ -577,6 +693,18 @@ export struct HomeTab {
       this.multiSelect = false;
       this.selectedTaskIds = [];
     }
+    // r475：本信号对任何切页签都发（含切回首页，MainTabs.onChange 同批还会
+    // 自增 homeShownTick）——延后一拍复查可见态：复查时 onHomeShown 若已为
+    // 本批信号执行过（homeShownGeneration 已变），说明是切回首页、保持
+    // 可见；没变即已切去其它页签，置不可见并停停滞节拍定时器。延后是为
+    // 了避开两个 @Watch 的到达时序不确定性，50ms 后两者必都已落定。
+    const generationAtSignal: number = this.homeShownGeneration;
+    setTimeout(() => {
+      if (this.homeShownGeneration === generationAtSignal) {
+        this.homeTabShown = false;
+        this.syncStallTickTimer();
+      }
+    }, 50);
   }
 
   /** r364：标题栏桥发布（值未变不写——引擎高频推送下避免无谓的 AppStorage 通知；
@@ -774,6 +902,9 @@ export struct HomeTab {
     this.tasks = this.engine.getAllTasks();
     this.tasksVersion++;
     this.syncSegmentButton();
+    // r475：全量对齐后任务态已是最新，校准停滞节拍定时器启停（aboutToAppear
+    // 与 onHomeShown 共用本方法，两处可见态都在调用前已置真）
+    this.syncStallTickTimer();
   }
 
   /** r379：Home 重新可见（目标页 onShown / 切回首页页签，MainTabs 自增
@@ -784,6 +915,11 @@ export struct HomeTab {
       return;
     }
     this.lastHomeShownTick = this.homeShownTick;
+    // r475：本页重新可见（切回首页页签 / 压栈页退去）——置可见态并记一
+    // 代，供 onTabSwitchMultiExitSignal 的延后复查判别；定时器启停由随后
+    // 的 resyncFromEngine 统一校准
+    this.homeTabShown = true;
+    this.homeShownGeneration++;
     this.attachEngineListeners();
     // r449：被压栈页盖住回来时重挂智感握姿订阅（幂等，与引擎监听同口径）
     this.subscribeHoldingHand();
@@ -836,8 +972,75 @@ export struct HomeTab {
     }
   }
 
+  /** r491：外部分享链接到达（AppStorage 'sharedInUrl' 被 EntryAbility 写入） */
+  private onSharedInSignal(): void {
+    this.consumeSharedInUrl();
+  }
+
+  /**
+   * r491：消费外部分享链接（只消费一次，先清两处暂存再分流——与通知点击同款）：
+   * EntryAbility 在智能下载关闭时把其他应用 sendData 分享来的链接暂存到这里，
+   * 冷启动时 aboutToAppear 捡静态字段、热启动时 Watch 触发，两路共用本方法。
+   */
+  private consumeSharedInUrl(): void {
+    const url: string = EntryAbility.pendingSharedUrl;
+    if (url.length === 0) {
+      return;
+    }
+    EntryAbility.pendingSharedUrl = '';
+    AppStorage.setOrCreate<string>('sharedInUrl', '');
+    this.routeIncomingUrl(url);
+  }
+
+  /**
+   * r491：外部链接入口分流——与 + 号粘贴相同的入口流：
+   * 平台链接（抖音/小红书/YouTube）→ 解析弹窗（预填原文，点「解析」走既有流）；
+   * FTP → FTP 新建编辑器（预填地址）；直链文件 → 新建编辑器确认（m3u8 走 HLS 模式）；
+   * 普通网页 → 直接建任务，addTask 内部走 r432 嗅探（无媒体落 FAILED 并写明原因）；
+   * 磁力 → 明确不支持（与编辑器口径一致）。
+   */
+  private routeIncomingUrl(rawUrl: string): void {
+    const url: string = rawUrl.trim();
+    if (url.length === 0) {
+      return;
+    }
+    logInfo(`外部分享链接分流: ${maskUrlPassword(url).substring(0, 100)}`);
+    if (url.toLowerCase().startsWith('magnet:')) {
+      promptAction.showToast({ message: '不支持磁力链接' });
+      return;
+    }
+    if (!url.startsWith('http://') && !url.startsWith('https://') && !url.startsWith('ftp://')) {
+      promptAction.showToast({ message: '分享内容里没有可下载的链接' });
+      return;
+    }
+    if (url.startsWith('ftp://')) {
+      this.openEditor('ftp', url);
+      return;
+    }
+    if (ShareParser.detectPlatform(url).length > 0) {
+      this.openShareParse(url);
+      return;
+    }
+    if (looksLikeDirectFileUrl(url)) {
+      const isHls: boolean = url.split('?')[0].toLowerCase().endsWith('.m3u8');
+      this.openEditor(isHls ? 'm3u8' : 'url', url);
+      return;
+    }
+    // 普通网页：建任务走嗅探（与剪贴板链接下载同一条尾巴）
+    this.engine.addTask(url, undefined, undefined, undefined, undefined, undefined,
+      undefined, undefined, getContext(this) as common.UIAbilityContext).then((task: DownloadTaskInfo) => {
+      promptAction.showToast({ message: '已开始下载' });
+      return this.engine.startTask(task.id);
+    }).catch((e: Error) => {
+      logWarn(`外部分享链接新建下载失败: ${e.message}`);
+      promptAction.showToast({ message: `新建下载失败: ${e.message}` });
+    });
+  }
+
   aboutToAppear(): void {
     this.logMaterialProbe();
+    // r475：进页即可见（定时器启停由下方 resyncFromEngine 内统一校准）
+    this.homeTabShown = true;
     AppStorage.setOrCreate<boolean>('homeMultiSelect', this.multiSelect);
     // r451：进页时页签栏滚动隐藏复位为显示
     this.barScrollHide.reset();
@@ -855,6 +1058,8 @@ export struct HomeTab {
     // r382：冷启动点通知进来时动作只暂存在 EntryAbility 静态字段里（AppStorage
     // 的 Watch 在挂载前写入不补发），在这里捡一次；热启动走 Watch，两路不重复
     this.consumePendingNotifyAction();
+    // r491：冷启动被分享拉起时链接同样只在静态字段里，这里捡一次
+    this.consumeSharedInUrl();
     this.loading = false;
     // 启动时：自动继续未完成的下载（设置开启时，只续传已下载了一部分的；整个应用生命周期只跑一次，
     // 否则每次回到列表页都会把用户手动暂停的任务又续传起来）
@@ -878,6 +1083,9 @@ export struct HomeTab {
   }
 
   aboutToDisappear(): void {
+    // r475：离页（被压栈页盖住 / 销毁）即不可见，停停滞节拍定时器防残留
+    this.homeTabShown = false;
+    this.syncStallTickTimer();
     // r430：栏内搜索框离页撤防（与 FileListView 同规则）
     AppStorage.setOrCreate<boolean>('homeSearchArmed', false);
     this.engine.removeProgressListener(this.progressListener);
@@ -1061,6 +1269,11 @@ export struct HomeTab {
     if (task.status !== TaskStatus.DOWNLOADING) {
       return '';
     }
+    // r473：等 aria2 会话中（底层单会话串行、字节未动）——行尾速度位如实
+    // 显示「等待中」，不显示假的 0 速度；标记清掉后自动恢复速度显示。
+    if (task.sessionWaiting) {
+      return '等待中';
+    }
     const speed: number = task.isM3u8 ? this.hlsDisplaySpeed(task) : task.speed;
     return speed > 0 ? this.formatSpeedCompact(speed) : '';
   }
@@ -1090,15 +1303,29 @@ export struct HomeTab {
 
   /** r384：HLS 卡片显示速度（字节/秒）——用进度事件采样算尾部平均：近 30 秒
    * 窗口内首末两点间隔 ≥3 秒且字节有增长时取 (Δ字节×1000/Δ毫秒)；样本不足时
-   * 回落 task.speed（引擎 2 秒窗口速度，HLS 下通常为 0，即不显示速度段） */
+   * 回落 task.speed（引擎 2 秒窗口速度，HLS 下通常为 0，即不显示速度段）
+   * r475：停滞如实归零——最新样本距今 >4 秒即判停滞直接回 0（真机实证：
+   * 一批分片被后台节流卡住 61 秒、无新样本到达，原尾部平均一直拿卡住前
+   * 的首末两点算、卡面冻结在 4.7M）。最新样本时刻在窗口修剪前先记下：
+   * 停滞 >30 秒时样本会被修剪殆尽，修剪后数组为空、无从取 last，靠这个
+   * 先记值照样判停滞（此情形原先回落 task.speed——那是最后一次事件带来
+   * 的旧值、同样是假数）。求值机会由停滞节拍定时器每秒轻推重渲染保证
+   * （见 syncStallTickTimer） */
   private hlsDisplaySpeed(task: DownloadTaskInfo): number {
     const samples: HlsSpeedSample[] | undefined = this.hlsSpeedSamples.get(task.id);
     if (samples === undefined || samples.length === 0) {
       return task.speed;
     }
     const now: number = Date.now();
+    const newestT: number = samples[samples.length - 1].t;
     while (samples.length > 0 && now - samples[0].t > 30000) {
       samples.shift();
+    }
+    // r475：停滞判定（窗口修剪之后、算平均之前）——样本非空时 newestT 即
+    // 末点时刻，与 last.t 同值；样本被修剪殆尽时 newestT 必然 >30 秒、
+    // 同样命中。正常流动时样本间隔约 1 秒，永不误触
+    if (now - newestT > 4000) {
+      return 0;
     }
     if (samples.length >= 2) {
       const first: HlsSpeedSample = samples[0];
@@ -1108,6 +1335,37 @@ export struct HomeTab {
       }
     }
     return task.speed;
+  }
+
+  /** r475：停滞节拍定时器的启停校准（幂等，任务/可见态变化处都调）——
+   * 运行条件：本页签可见（homeTabShown）且任务表里有 DOWNLOADING 任务。
+   * 不满足即停表清句柄，无残留 */
+  private syncStallTickTimer(): void {
+    const shouldRun: boolean = this.homeTabShown &&
+      this.tasks.some((t: DownloadTaskInfo) => t.status === TaskStatus.DOWNLOADING);
+    if (shouldRun && this.stallTickTimer < 0) {
+      this.stallTickTimer = setInterval(() => {
+        this.onStallTick();
+      }, 1000);
+    } else if (!shouldRun && this.stallTickTimer >= 0) {
+      clearInterval(this.stallTickTimer);
+      this.stallTickTimer = -1;
+    }
+  }
+
+  /** r475：停滞节拍每拍——先复查运行条件（任务全停 / 页面已不可见时自停，
+   * 防某条状态变化路径漏调校准），再沿进度事件同款渲染路径轻推一次：
+   * tasksVersion++ 作废 visibleTasks 缓存、tasks 整体赋值触发列表重绘
+   * （r386 实证路径），卡面随之按当前时刻重算 hlsDisplaySpeed。不改任务
+   * 数据、不发 AppStorage（分段计数未变，syncSegmentButton 无需跟随） */
+  private onStallTick(): void {
+    if (!this.homeTabShown ||
+      !this.tasks.some((t: DownloadTaskInfo) => t.status === TaskStatus.DOWNLOADING)) {
+      this.syncStallTickTimer();
+      return;
+    }
+    this.tasksVersion++;
+    this.tasks = this.tasks.slice();
   }
 
   /** 卡片副文案（不含速度——r455 起速度由 taskSpeedText 行尾单挂，见 taskCard） */
@@ -1163,14 +1421,17 @@ export struct HomeTab {
   }
 
   /**
-   * r401：失败任务重试分流。浏览器抓来的签名直链会过期——非 HLS、存了来源页
+   * r401：失败任务重试分流。浏览器抓来的签名直链会过期——存了来源页
    * （referer 是抓取页面地址、与直链不同）的失败任务，先经隐藏 Web 回原页面
    * 重抓新鲜直链：拿到 → updateTaskUrl 换链（改内存 + 落库）→ 再走原重试；
-   * 拿不到 → 停下并说明原因，绝不拿旧链接再失败一遍。其余失败任务（HLS、
-   * 手动链接等没有来源页可回的）原重试行为一字不动。
+   * 拿不到 → 停下并说明原因，绝不拿旧链接再失败一遍。其余失败任务（手动
+   * 链接等没有来源页可回的）原重试行为一字不动。
+   * r474：HLS 任务一并纳入（此前排除）——RegrabHost 按旧链类型对齐候选，
+   * m3u8 任务只认新鲜 m3u8；换链后 HLS 侧有 r154 清单刷新与指纹守卫兜底，
+   * 旧清单状态不会串进续传。
    */
   private retryFailedTask(task: DownloadTaskInfo): void {
-    if (task.isM3u8 || task.referer.length === 0 || task.referer === task.url) {
+    if (task.referer.length === 0 || task.referer === task.url) {
       this.engine.retryTask(task.id).catch((e: Error) => {
         logWarn(`重试失败: ${e.message}`);
       });
@@ -1753,10 +2014,11 @@ export struct HomeTab {
     }
   }
 
-  /** 打开新建下载编辑器（+ 号底弹窗点 URL/M3U8/FTP 后进来） */
-  private openEditor(mode: string): void {
+  /** 打开新建下载编辑器（+ 号底弹窗点 URL/M3U8/FTP/BT 后进来）。
+   * r491：presetUrl 给外部分享分流预填地址（直链确认/FTP），缺省行为不变 */
+  private openEditor(mode: string, presetUrl: string = ''): void {
     this.editorMode = mode;
-    this.editorUrl = '';
+    this.editorUrl = presetUrl;
     this.editorFileName = '';
     this.openEditorDialog();
   }
@@ -1808,8 +2070,13 @@ export struct HomeTab {
         promptAction.showToast({ message: '请输入 ftp:// 开头的地址' });
         return;
       }
+    } else if (url.toLowerCase().startsWith('magnet:?')) {
+      // r469：BT 已整个撤除，磁力链接明确拦下（与深链/网页内磁力的 M-69
+      // “当前版本不支持”口径一致）
+      promptAction.showToast({ message: '不支持磁力链接' });
+      return;
     } else if (!url.startsWith('http://') && !url.startsWith('https://')) {
-      promptAction.showToast({ message: '请输入 http(s) 开头的链接' });
+      promptAction.showToast({ message: '请输入 http(s) 链接' });
       return;
     }
     if (this.editorMode !== 'm3u8' && this.editorMode !== 'ftp' && isTwitterStatusUrl(url)) {
@@ -1856,20 +2123,34 @@ export struct HomeTab {
 
   // ---------------- r312：分享解析（抖音 / 小红书 / YouTube） ----------------
 
-  /** 打开分享解析输入弹窗；解析成功后弹窗自关，onDismiss 里接棒打开结果弹窗 */
-  private openShareParse(): void {
+  /** 打开分享解析输入弹窗；解析成功后弹窗自关，onDismiss 里接棒打开结果弹窗。
+   * r491：presetText 给外部分享分流预填分享原文（弹窗以它为准、不再读剪贴板）
+   * r512：推特恢复与其他三家一致的结果弹窗（r511 的直下分流撤销——用户：
+   * 「这个窗口还是在，但是只显示画质最高的，但是我可以选择」，弹窗默认只列
+   * 最高档、可展开选其它档，呈现细节在 ShareResultDialog 侧） */
+  private openShareParse(presetText: string = ''): void {
     this.shareResult = null;
     this.shareParseOk = false;
+    this.sharePrefillText = presetText;
     this.shareParseController?.close();
     this.shareParseController = new CustomDialogController({
       builder: ShareParseDialog({
+        initialText: this.sharePrefillText,
         registerWebExtractor: (fn: (url: string) => Promise<ShareParseResult>) => {
           this.shareWebExtractor = fn;
+        },
+        registerXhsWebExtractor: (fn: (url: string) => Promise<ShareParseResult>) => {
+          this.shareXhsWebExtractor = fn;
+        },
+        registerTwWebExtractor: (fn: (url: string) => Promise<ShareParseResult>) => {
+          this.shareTwWebExtractor = fn;
         },
         onParse: async (text: string): Promise<boolean> => {
           try {
             const r: ShareParseResult = await this.parseShareInput(text);
             this.shareResult = r;
+            // r512：四家（含推特）统一置 shareParseOk 开结果弹窗点选；
+            // 推特的「默认只显最高档、可展开」在弹窗侧按组标记呈现
             this.shareParseOk = true;
             return true;
           } catch (e) {
@@ -1889,12 +2170,17 @@ export struct HomeTab {
           }
         }
       }),
-      // r439：与新建下载同退回 r434 之前的居中弹窗（撤底页口径）
-      alignment: DialogAlignment.Center,
+      // r471：改贴底呈现——与 + 号「选择下载方式」底表（openAddSheet）同
+      // 口径：DialogAlignment.Bottom + width '100%'，其余选项逐项一致；
+      // r439 的居中口径撤销（用户：「这个页面不能做下一点嘛」）。键盘避让
+      // 走 CustomDialogControllerOptions 的默认 KeyboardAvoidMode.DEFAULT
+      // （自动避让），与底表一致、不另设。
+      alignment: DialogAlignment.Bottom,
       autoCancel: true,
       customStyle: false,
       backgroundColor: Color.Transparent,
       cornerRadius: 24,
+      width: '100%',
       maskColor: 'rgba(0, 0, 0, 0.22)',
       systemMaterial: Theme.materialOrFallback()
     });
@@ -1906,6 +2192,23 @@ export struct HomeTab {
    * 分享地址，再交给解析弹窗里的隐藏 Web 提取；小红书 / YouTube 仍走 ShareParser 的
    * HTTP 解析，与 r312 一字未变。抠不到链接时不在这里报错，交给 ShareParser.parse
    * 抛原来的「没有找到链接」提示。
+   * r498：小红书改两段式——短链落点已变成 rednote.com 的渲染页，纯 HTTP
+   * 抠不到笔记数据：先走 HTTP 首试（xhsHttpResult，命中即收工），未命中
+   * 再跟跳落点、交给隐藏 Web 渲染提取（与抖音共用弹窗里的 Web，两轨在
+   * 弹窗侧各自独立）。YouTube 仍走 ShareParser 的 HTTP 解析，未动。
+   * r506：推特改两段半式——syndication 先行（twitterSyndication，命中
+   * 即收工）；只对 tombstone / not-found 两类 miss 转隐藏 Web 渲染兜底
+   * （这类推文匿名通道不发数据、但在带登录态的浏览器里能播，真机实
+   * 证），其余 miss（限流 / 无媒体 / 结构变更等）按 syndication 原文案
+   * 收尾、不进 Web 轨（口径分开）。
+   * r508：链路变三段——syndication 与 Web 兜底之间插入 GraphQL 会话
+   * 路线（twitterGraphql，借浏览器里的 X 登录态调官方接口，敏感推文
+   * 在接口层能拿完整媒体）：命中即收工、TweetUnavailable 终局报错，
+   * 其余情况才继续落 Web 兜底。Web 轨本身（r507 的 gate 处理）不动。
+   * r510：链路变四段——GraphQL 之前再插 fxtwitter 第三方通道
+   * （twitterFxtwitter，与 + 老路同端点、免登录，用户拍板补敏感推文
+   * 这一类）：命中即收工、miss 继续 GraphQL。新顺序 syndication →
+   * fxtwitter → GraphQL → Web 兜底。
    */
   private async parseShareInput(text: string): Promise<ShareParseResult> {
     const url: string = ShareParser.extractShareUrl(text);
@@ -1920,6 +2223,55 @@ export struct HomeTab {
         throw new Error('抖音解析失败：页面解析不可用');
       }
       return await extractor(target.finalUrl);
+    }
+    if (url.length > 0 && ShareParser.detectPlatform(url) === 'xhs') {
+      // r498 两段式：HTTP 首试命中即收工；未命中跟跳落点后走 Web 渲染提取
+      const httpResult: ShareParseResult | null = await ShareParser.xhsHttpResult(url);
+      if (httpResult !== null) {
+        return httpResult;
+      }
+      const xhsFinal: string = await ShareParser.xhsShareTarget(url);
+      logInfo(`ShareParseWeb xhs resolve input=${url} final=${xhsFinal}`);
+      const xhsExtractor: ((url: string) => Promise<ShareParseResult>) | null = this.shareXhsWebExtractor;
+      if (xhsExtractor === null) {
+        throw new Error('小红书解析失败：页面解析不可用');
+      }
+      return await xhsExtractor(xhsFinal);
+    }
+    if (url.length > 0 && ShareParser.detectPlatform(url) === 'twitter') {
+      // r506 两段半式：syndication 命中即收工；墓碑 / 404 才转 Web 渲染兜底
+      const outcome: TwHttpOutcome = await ShareParser.twitterSyndication(url);
+      if (outcome.result !== null) {
+        return outcome.result;
+      }
+      if (outcome.miss === 'tombstone' || outcome.miss === 'not-found') {
+        // r510：先试 fxtwitter 第三方通道（与 + 老路同端点，用户手机网
+        // 络实证可通、免登录，敏感推文能拿完整候选）——命中即收工，
+        // miss 定性后继续下一段
+        const fx = await ShareParser.twitterFxtwitter(url);
+        if (fx.result !== null) {
+          return fx.result;
+        }
+        // r508：再走 GraphQL 会话路线（带浏览器里的 X 登录态调官方
+        // 接口，敏感推文能拿完整媒体）——命中即收工、TweetUnavailable
+        // 终局报错，都不进 Web 轨；其余（无会话 / 墓碑 / 接口错误 /
+        // 无媒体）继续落 Web 渲染兜底
+        const gql = await ShareParser.twitterGraphql(url);
+        if (gql.result !== null) {
+          return gql.result;
+        }
+        if (gql.terminalMessage.length > 0) {
+          throw new Error(gql.terminalMessage);
+        }
+        const twExtractor: ((url: string) => Promise<ShareParseResult>) | null = this.shareTwWebExtractor;
+        if (twExtractor === null) {
+          throw new Error(outcome.errorMessage);
+        }
+        const pageUrl: string = ShareParser.twitterPageUrl(url);
+        logInfo(`ShareParse tw web fallback reason=${outcome.miss} url=${pageUrl}`);
+        return await twExtractor(pageUrl);
+      }
+      throw new Error(outcome.errorMessage);
     }
     return await ShareParser.parse(text);
   }
@@ -1977,19 +2329,92 @@ export struct HomeTab {
   }
 
   /**
+   * r512：「全部下载」的派发下标集合。默认全量（其余三家逐字不变）；推特
+   * 分组结果（platform 为「推特」且有候选带组标记）只取默认集合——每个
+   * 视频组取 twTop 最高档（组内无 twTop 时取组首兜底，组装序即降序）、
+   * 图片全部。选档落 pick / n / skipped-variants 三行日志，口径与 r511
+   * 直下时一致，能看出下了哪几档、跳过了几个低档位。
+   */
+  private shareDownloadAllIndices(r: ShareParseResult): number[] {
+    const all: number[] = [];
+    for (let i: number = 0; i < r.candidates.length; i++) {
+      all.push(i);
+    }
+    let grouped: boolean = false;
+    if (r.platform === '推特') {
+      for (const c of r.candidates) {
+        if (c.twGroup >= 0) {
+          grouped = true;
+          break;
+        }
+      }
+    }
+    if (!grouped) {
+      return all;
+    }
+    const groupsWithTop: Set<number> = new Set<number>();
+    let videoTotal: number = 0;
+    for (const c of r.candidates) {
+      if (c.kind === 'video') {
+        videoTotal++;
+        if (c.twTop) {
+          groupsWithTop.add(c.twGroup);
+        }
+      }
+    }
+    const picked: number[] = [];
+    const groupPicked: Set<number> = new Set<number>();
+    let pickedVideo: number = 0;
+    for (let i: number = 0; i < r.candidates.length; i++) {
+      const c: ShareCandidate = r.candidates[i];
+      if (c.kind !== 'video') {
+        picked.push(i);
+        continue;
+      }
+      if (c.twTop) {
+        picked.push(i);
+        pickedVideo++;
+        groupPicked.add(c.twGroup);
+      } else if (!groupsWithTop.has(c.twGroup) && !groupPicked.has(c.twGroup)) {
+        picked.push(i);
+        pickedVideo++;
+        groupPicked.add(c.twGroup);
+      }
+    }
+    for (const i of picked) {
+      const c: ShareCandidate = r.candidates[i];
+      logInfo(`ShareParse tw download-all pick label=${c.label} file=${c.fileName}`);
+    }
+    logInfo(`ShareParse tw download-all n=${picked.length}`);
+    const skippedVariants: number = videoTotal - pickedVideo;
+    if (skippedVariants > 0) {
+      logInfo(`ShareParse tw download-all skipped-variants=${skippedVariants}`);
+    }
+    return picked;
+  }
+
+  /**
    * r322：同步派发全部候选。一轮里把每个候选的建任务都发起（不再逐个 await——
    * 以前是建完一条才建下一条，任务在列表里一条条慢慢冒）；任务建好后各自 startTask，
    * 实际下载并发由引擎按「同时任务数」设置排队（acquireSlot），弹窗不参与。
    * 汇总 toast 仍等后台建任务全部落定后按成功数弹，文案与条件不变。
    * r334：汇总改按三态数——真新建的才算「已添加 N 个」；有跳过时落一行去重
    * 汇总日志，部分跳过在 toast 里带出个数，全部跳过时明说「全部已存在」。
+   * r512：推特分组结果（候选带 twGroup / twTop 组标记）例外——「全部下载」
+   * 只派发默认集合（每个视频组只取最高档、图片全部），未展开的低档位不下
+   * （个别档走弹窗逐行下载）；选档兜底与 r511 同口径：组内无 twTop 标记时
+   * 取组首（组装序即降序）。其余平台仍全量派发，逐字不变。
    */
   private dispatchAllShareCandidates(r: ShareParseResult): boolean[] {
     const flags: boolean[] = [];
     const jobs: Promise<string>[] = [];
+    const indices: number[] = this.shareDownloadAllIndices(r);
     for (let i: number = 0; i < r.candidates.length; i++) {
+      flags.push(false);
+    }
+    for (const i of indices) {
       jobs.push(this.downloadShareCandidate(i, true));
-      flags.push(true);
+      flags[i] = true;
     }
     Promise.all(jobs).then((sts: string[]) => {
       let okCount: number = 0;
@@ -2002,7 +2427,8 @@ export struct HomeTab {
         }
       }
       if (skipCount > 0) {
-        logInfo(`ShareParse 已存在跳过 n=${skipCount} total=${r.candidates.length}`);
+        // r512：total 按实际派发数（推特分组时是默认集合大小，其余平台恒等于候选总数）
+        logInfo(`ShareParse 已存在跳过 n=${skipCount} total=${indices.length}`);
       }
       if (okCount > 0 && skipCount > 0) {
         promptAction.showToast({ message: `已添加 ${okCount} 个下载，${skipCount} 个已存在跳过` });
@@ -2164,10 +2590,18 @@ export struct HomeTab {
     return typeof v === 'number' ? v : 0;
   }
 
-  /** r270：长按菜单的条目数（算弹窗高度用）：已完成且文件存在 6 项，已完成但文件没了 3 项，其余状态 4 项 */
+  /** r270：长按菜单的条目数（算弹窗高度用）：已完成且文件存在 6 项，已完成但文件没了 3 项，其余状态 4 项。
+   * r491：下载中 +限速 = 5；已暂停/排队/失败 +限速 +定时 = 6；已取消维持 4（原估算） */
   private taskMenuItemCount(task: DownloadTaskInfo): number {
     if (task.status === TaskStatus.COMPLETED) {
       return this.canShareTask(task) ? 6 : 3;
+    }
+    if (task.status === TaskStatus.DOWNLOADING) {
+      return 5;
+    }
+    if (task.status === TaskStatus.PAUSED || task.status === TaskStatus.QUEUED ||
+      task.status === TaskStatus.FAILED) {
+      return 6;
     }
     return 4;
   }
@@ -2256,6 +2690,61 @@ export struct HomeTab {
     this.menuController.open();
   }
 
+  /** r491：长按菜单「限速」——输入弹窗（与详情页共用 SpeedLimitDialog） */
+  private openSpeedLimitDialog(task: DownloadTaskInfo): void {
+    this.speedLimitController?.close();
+    this.speedLimitController = new CustomDialogController({
+      builder: SpeedLimitDialog({
+        currentKBps: task.speedLimitKBps,
+        isHls: task.isM3u8,
+        onConfirm: (kbps: number) => {
+          this.speedLimitController?.close();
+          this.engine.setTaskSpeedLimit(task.id, kbps).then(() => {
+            promptAction.showToast({ message: kbps > 0 ? `已限速 ${kbps} KB/s` : '已取消限速' });
+          }).catch((e: Error) => {
+            logWarn(`设置限速失败: ${e.message}`);
+          });
+        },
+        onDismiss: () => {
+        }
+      }),
+      alignment: DialogAlignment.Center,
+      autoCancel: true,
+      customStyle: false,
+      backgroundColor: Color.Transparent,
+      cornerRadius: 24,
+      maskColor: 'rgba(0, 0, 0, 0.22)',
+      systemMaterial: Theme.materialOrFallback()
+    });
+    this.speedLimitController.open();
+  }
+
+  /** r491：长按菜单「定时开始」——系统日期时间选择器（showTime 带时间），
+   * 选定且在未来才落库；过去时间直接提示重选 */
+  private openSchedulePicker(task: DownloadTaskInfo): void {
+    const now: Date = new Date();
+    DatePickerDialog.show({
+      start: now,
+      selected: new Date(now.getTime() + 60 * 60 * 1000),
+      showTime: true,
+      useMilitaryTime: true,
+      onDateAccept: (value: Date) => {
+        const at: number = value.getTime();
+        if (at <= Date.now()) {
+          promptAction.showToast({ message: '所选时间已过，请选一个未来的时间' });
+          return;
+        }
+        this.engine.setTaskSchedule(task.id, at).then((ok: boolean) => {
+          promptAction.showToast({
+            message: ok ? `已定时：${formatScheduleTime(at)} 开始下载` : '该任务当前状态不能设定时'
+          });
+        }).catch((e: Error) => {
+          logWarn(`设定时失败: ${e.message}`);
+        });
+      }
+    });
+  }
+
   @Builder
   private taskMenuContent() {
     if (this.menuTask) {
@@ -2310,6 +2799,42 @@ export struct HomeTab {
             this.togglePause(this.menuTask!);
           })
         Divider().strokeWidth(0.5).color('rgba(128,128,128,0.18)').margin({ left: 24, right: 24 })
+      }
+      if (this.menuTask!.status === TaskStatus.DOWNLOADING || this.menuTask!.status === TaskStatus.PAUSED ||
+        this.menuTask!.status === TaskStatus.QUEUED || this.menuTask!.status === TaskStatus.FAILED) {
+        Button(this.menuTask!.speedLimitKBps > 0 ? `限速（${this.menuTask!.speedLimitKBps} KB/s）` : '限速')
+          .width('100%').height(48).fontSize(16).fontColor(Theme.text())
+          .backgroundColor(Color.Transparent).onClick(() => {
+            const t: DownloadTaskInfo = this.menuTask!;
+            this.menuController?.close();
+            this.openSpeedLimitDialog(t);
+          })
+        Divider().strokeWidth(0.5).color('rgba(128,128,128,0.18)').margin({ left: 24, right: 24 })
+      }
+      if (this.menuTask!.status === TaskStatus.PAUSED || this.menuTask!.status === TaskStatus.QUEUED ||
+        this.menuTask!.status === TaskStatus.FAILED) {
+        if (this.menuTask!.scheduledAt > Date.now()) {
+          Button(`取消定时（${formatScheduleTime(this.menuTask!.scheduledAt)}）`)
+            .width('100%').height(48).fontSize(16).fontColor(Theme.text())
+            .backgroundColor(Color.Transparent).onClick(() => {
+              const t: DownloadTaskInfo = this.menuTask!;
+              this.menuController?.close();
+              this.engine.clearTaskSchedule(t.id).then(() => {
+                promptAction.showToast({ message: '已取消定时' });
+              }).catch((e: Error) => {
+                logWarn(`取消定时失败: ${e.message}`);
+              });
+            })
+          Divider().strokeWidth(0.5).color('rgba(128,128,128,0.18)').margin({ left: 24, right: 24 })
+        } else {
+          Button('定时开始').width('100%').height(48).fontSize(16).fontColor(Theme.text())
+            .backgroundColor(Color.Transparent).onClick(() => {
+              const t: DownloadTaskInfo = this.menuTask!;
+              this.menuController?.close();
+              this.openSchedulePicker(t);
+            })
+          Divider().strokeWidth(0.5).color('rgba(128,128,128,0.18)').margin({ left: 24, right: 24 })
+        }
       }
       Button('详细信息').width('100%').height(48).fontSize(16).fontColor(Theme.text())
         .backgroundColor(Color.Transparent).onClick(() => {
@@ -2429,7 +2954,7 @@ export struct HomeTab {
       })
       Row({ space: 12 }) {
         SymbolGlyph($r('sys.symbol.play_circle')).fontSize(20).fontColor([Theme.text()])
-        Text('抖音/小红书/YouTube解析').fontSize(16).fontColor(Theme.text()).layoutWeight(1)
+        Text('抖音/小红书/YouTube/推特解析').fontSize(16).fontColor(Theme.text()).layoutWeight(1)
         SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(14).fontColor([Theme.muted()])
       }.padding(16).width('100%')
       .backgroundColor(Theme.glass()).borderRadius(12)
@@ -2701,7 +3226,11 @@ export struct HomeTab {
             // 几个文字删除」——状态靠右侧 ▶/⏸ 钮已明示）；其余状态（等待
             // 中 / 已完成 / 失败 / 已取消）逐字不变。行无 space、副文案带
             // layoutWeight，撤掉后自动合拢不留空位
-            if (task.status !== TaskStatus.DOWNLOADING && task.status !== TaskStatus.PAUSED) {
+            // r491：带未到期定时标记的任务优先显示「定时 M/d HH:mm」（与
+            // 「等待中」区分，蓝色以便扫一眼认出）；定时被消费/取消后自动回落
+            if (task.scheduledAt > Date.now()) {
+              Text(`定时 ${formatScheduleTime(task.scheduledAt)}`).fontSize(12).fontColor('#007AFF')
+            } else if (task.status !== TaskStatus.DOWNLOADING && task.status !== TaskStatus.PAUSED) {
               Text(statusText(task.status)).fontSize(12).fontColor(Theme.muted())
             }
             // r459：HLS 下载中这一行字号降 11.5（meta 与行尾速度同步降，
@@ -3060,17 +3589,32 @@ export struct HomeTab {
       // 注）——整钮撤挂与多选隐藏同一机制，显隐走 200ms 透明度转场
       // （进出对称，与 r446 操作条的转场同款写法）
       if (!this.multiSelect && !this.fabBarHidden) {
-        Button() {
+        // r476：宿主由 Button 换 Toggle(ToggleType.Button) 挂真沉浸光感
+        // （官方 demo 配方，字段注见 fabToggleOn / currentFabMaterial 声明处）。支持时背景置透明
+        // 交材质接管、systemMaterial 放在 backgroundColor 之后（demo 口径）；
+        // 不支持时降级回原蓝盘外观（#007AFF 底 + 蓝阴影，材质的 applyShadow
+        // 生效时本来也优先于通用 shadow，保留此行只为降级态）。尺寸 / 圆角 /
+        // margin / translate / animation / transition 与改前逐字一致，握姿
+        // 翻转与同步显隐两条链路不受影响；点击动作移入 onChange：先把
+        // fabToggleOn 复位 false（demo 口径），仅 isOn 为真时开底表，防复位
+        // 回声二次触发。r479：isOn 改 $$ 双向绑定 + selectedColor 透明，
+        // 防选中蓝残留（字段注见 fabToggleOn 声明处）
+        Toggle({ type: ToggleType.Button, isOn: $$this.fabToggleOn }) {
           SymbolGlyph($r('sys.symbol.plus')).fontSize(30).fontWeight(FontWeight.Bold).fontColor([Color.White])
         }.width(56).height(56).borderRadius(28)
-          .backgroundColor('#007AFF')
+          .backgroundColor(this.fabMaterialSupported ? Color.Transparent : '#007AFF')
+          .systemMaterial(this.currentFabMaterial())
+          .selectedColor(Color.Transparent)
           .shadow({ radius: 16, color: 'rgba(0, 122, 255, 0.4)', offsetY: 4 })
           .margin({ right: 16, bottom: 104 })
           .translate({ x: this.fabShiftX })
           .animation({ duration: 250, curve: Curve.EaseInOut })
           .transition(TransitionEffect.OPACITY.animation({ duration: 200, curve: Curve.EaseInOut }))
-          .onClick(() => {
-            this.openAddSheet();
+          .onChange((isOn: boolean) => {
+            this.fabToggleOn = false;
+            if (isOn) {
+              this.openAddSheet();
+            }
           })
       }
 

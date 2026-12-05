@@ -86,6 +86,9 @@ export class SettingsStore {
    * ERR_CONNECTION_REFUSED（-102）。默认关，打开后在设置里改，重开页面生效。
    */
   secureDns: boolean = false;
+  /** r472：↓ 回程是否带回网页内历史链（开=恢复后侧滑逐级退链、退完回首页；
+   *  关=恢复只回当前页、侧滑直接回首页，即 r470 行为）。r473：默认关（用户定版） */
+  browserReturnChain: boolean = false;
 
   // ---- 下载 ----
   /** 最大并行线程数（单个任务内的分段并发数，1-8） */
@@ -188,6 +191,12 @@ export class SettingsStore {
    * 只影响按钮与弹窗的玻璃厚度（底色不透明度、描边、以及底部页签栏的系统材质档），不影响功能。
    */
   materialStrength: string = 'thick';
+
+  // ---- 下载后处理（r491） ----
+  /** 下载完成后按文件类型把新文件移入下载目录下的分类子文件夹（视频/图片/音频/文档/压缩包/其他） */
+  categorizeByType: boolean = false;
+  /** 下载完成后自动解压 .zip 到同名文件夹（仅 ZIP；失败保留原包、不标任务失败） */
+  autoUnzipZip: boolean = false;
 
   // ---- 其他 ----
   /** 启动时检测剪贴板里的链接并提示下载 */
@@ -322,6 +331,7 @@ export class SettingsStore {
       this.browserRealUa = (await p.get('browser_real_ua', false)) as boolean;
     }
     this.secureDns = (await p.get('secure_dns', false)) as boolean;
+    this.browserReturnChain = (await p.get('browser_return_chain', false)) as boolean;
     try {
       const uaText: string = (await p.get('site_ua_modes', '{}')) as string;
       const uaObj = JSON.parse(uaText) as Record<string, string>;
@@ -399,6 +409,8 @@ export class SettingsStore {
     const strength: string = (await p.get('material_strength', 'thick')) as string;
     // 旧版本存过 'ultra'，归到“厚”
     this.materialStrength = strength === 'ultra' ? 'thick' : strength;
+    this.categorizeByType = (await p.get('categorize_by_type', false)) as boolean;
+    this.autoUnzipZip = (await p.get('auto_unzip_zip', false)) as boolean;
     this.clipboardCheck = (await p.get('clipboard_check', true)) as boolean;
     this.checkUpdatesOnStart = (await p.get('check_updates_on_start', false)) as boolean;
     this.driveAccessToken = (await p.get('drive_access_token', '')) as string;
@@ -481,6 +493,7 @@ export class SettingsStore {
     await this.putChanged(p, 'cloudflare_fix', this.cloudflareFix);
     await this.putChanged(p, 'browser_real_ua', this.browserRealUa);
     await this.putChanged(p, 'secure_dns', this.secureDns);
+    await this.putChanged(p, 'browser_return_chain', this.browserReturnChain);
     await p.put('site_ua_modes', JSON.stringify(this.siteUaModes));
     await this.putChanged(p, 'max_threads', this.maxThreads);
     await this.putChanged(p, 'max_parallel_tasks', this.maxParallelTasks);
@@ -523,6 +536,8 @@ export class SettingsStore {
     await this.putChanged(p, 'follow_light_sensor', this.followLightSensor);
     await this.putChanged(p, 'accent_color', this.accentColor);
     await this.putChanged(p, 'material_strength', this.materialStrength);
+    await this.putChanged(p, 'categorize_by_type', this.categorizeByType);
+    await this.putChanged(p, 'auto_unzip_zip', this.autoUnzipZip);
     await this.putChanged(p, 'clipboard_check', this.clipboardCheck);
     await this.putChanged(p, 'check_updates_on_start', this.checkUpdatesOnStart);
     await this.putChanged(p, 'drive_access_token', this.driveAccessToken);

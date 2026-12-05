@@ -14,6 +14,8 @@ export class PageScrollers {
   static about: Scroller = new Scroller();
   /** 运行日志页 List 的控制器 */
   static logs: Scroller = new Scroller();
+  /** 开源许可页 Scroll 的控制器 */
+  static licenses: Scroller = new Scroller();
   /** 快捷方式页 List 的控制器 */
   static shortcuts: Scroller = new Scroller();
   /** 主题预览页（无滚动容器，仅供宿主绑定） */

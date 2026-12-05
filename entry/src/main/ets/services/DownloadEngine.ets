@@ -24,6 +24,7 @@ import { HlsDownloader } from './HlsDownloader';
 import { SettingsStore } from './SettingsStore';
 import { SpeedLimiter } from './SpeedLimiter';
 import { DownloadNotifier } from './DownloadNotifier';
+import { categoryOfFile, ensureDir, extOfFile, findUnsafeZipEntry, parentDirOf, uniqueDirPath, uniqueFilePath, unzipZipTo } from './FilePostProcess';
 import { BackgroundRunner } from './BackgroundRunner';
 import { MediaHelper } from './MediaHelper';
 import { MediaConverter } from './MediaConverter';
@@ -77,6 +78,17 @@ export class DownloadEngine {
   private resumeRequested: Set<string> = new Set<string>();
   /** r432：“网页无媒体”终局失败的任务 id（内存集合；落库的 errorMessage 是跨重启的同一标记） */
   private pageNoMediaTasks: Set<string> = new Set<string>();
+  // r465：直链 Aria2 下载的运行代次取消键（任务id → “任务id#代次”），与
+  // HlsDownloader.runKeys 同款：tryAria2DirectVideo 每轮开跑先换新键登记，
+  // pauseTask/cancelTask/deleteTask 按当前键调 bridge.cancelDownload 掐断
+  // 在途直链下载（此前直链没传 cancelKey，点暂停只是界面翻状态、后台照下
+  // 到底）。条目不主动删——键带代次全局唯一，残留条目指向的键永远不会再
+  // 有下载登记，无运行在跑时按它取消也只是 native 侧空操作（同 HLS 口径）。
+  private directRunKeys: Map<string, string> = new Map<string, string>();
+  private directRunCounter: number = 0;
+  /** r491：定时开始检查的定时器（init 后常驻，30 秒一轮）与防重入标记 */
+  private scheduleTimer: number = -1;
+  private scheduleChecking: boolean = false;
   private progressListeners: Array<(e: ProgressEvent) => void> = [];
   private statusListeners: Array<(task: DownloadTaskInfo) => void> = [];
   private removeListeners: Array<(taskId: string) => void> = [];
@@ -159,6 +171,14 @@ export class DownloadEngine {
     // r342：任务表就位后载入持久化的速度历史（详情页图表用），顺带剪掉任务已不存在的条目
     this.ensureSpeedHistoryLoaded();
     logInfo(`DownloadEngine 初始化完成，载入 ${tasks.length} 个任务`);
+    // r491：定时开始——启动先补跑一轮已到期的（应用没运行时错过的），再挂
+    // 30 秒轮询；检查方法内部先清标记再启动，每个任务只会被补跑一次
+    this.checkScheduledTasks();
+    if (this.scheduleTimer < 0) {
+      this.scheduleTimer = setInterval(() => {
+        this.checkScheduledTasks();
+      }, 30000);
+    }
   }
 
   /** 任务列表（返回副本：页面拿到的对象不能反写引擎状态） */
@@ -755,6 +775,14 @@ export class DownloadEngine {
     }
     this.pauseFlags.delete(taskId);
     this.cancelFlags.delete(taskId);
+    // r491：任务一旦真正开始（手动点开始、定时到期、自动续传都算），定时标记
+    // 即消费掉，防到期检查把在跑/已跑完的任务再拉一次；单任务限速同步登记
+    // 给限速器（aria2 直链另经桥的 max-download-limit 下发，见 tryAria2DirectVideo）。
+    if (task.scheduledAt > 0) {
+      task.scheduledAt = 0;
+      await this.persistTask(task);
+    }
+    SpeedLimiter.getInstance().setTaskLimit(task.id, task.speedLimitKBps);
     // r231：手动开始（含用户点“继续”）就清掉“因 WebView 暂停”的标记，避免之后
     // 用户手动暂停的任务被回到前台时误续传。
     task.pausedByWebView = false;
@@ -809,6 +837,7 @@ export class DownloadEngine {
       // 都不再拉起；任务若已被删，startTask 查不到任务会直接返回，不会复活）
       const resumeAfterDrain: boolean = this.resumeRequested.delete(taskId) &&
         task.status === TaskStatus.PAUSED;
+      task.sessionWaiting = false; // r473：本轮退出统一清会话等待标记（取消/删除等不走 onTask* 的出口也覆盖）
       this.running.delete(taskId);
       // 任务真正停下来了才清标志：删任务/取消时设的标志要活到 worker 退出为止（见 deleteTask）
       this.pauseFlags.delete(taskId);
@@ -828,6 +857,8 @@ export class DownloadEngine {
    * 跑一次下载，并处理两类可自动恢复的错误：
    * - 远端文件变了（REMOTE_CHANGED）：重置分段重下一次；
    * - 服务器不支持 Range（RANGE_UNSUPPORTED）：降级单次整文件下载。
+   * 另有一类「不是失败」的出口在此拦截：WEBVIEW_UNAVAILABLE（真后台，
+   * 暂停等回前台续传）——不落 FAILED、不耗重试次数。
    */
   private async runTaskWithRecovery(task: DownloadTaskInfo): Promise<void> {
     try {
@@ -886,6 +917,33 @@ export class DownloadEngine {
   }
 
   /**
+   * r465：按任务当前运行代次的取消键中断在途的直链 Aria2 下载（fire-and-forget，
+   * 与 HlsDownloader.cancelAria2Run 同口径）。桥缓存未就绪时动态 import 后再发；
+   * 没有键（任务没在跑直链）或桥不可用时静默跳过——pauseFlags 仍会在引擎
+   * 收尾对账时兜底，只是回到旧节奏。
+   */
+  private cancelDirectAria2Run(taskId: string): void {
+    const key: string | undefined = this.directRunKeys.get(taskId);
+    if (!key) {
+      return;
+    }
+    const cached: typeof import('./Aria2Bridge') | null | undefined = DownloadEngine.aria2Bridge;
+    if (cached) {
+      cached.cancelDownload(key);
+      return;
+    }
+    if (cached === null) {
+      return;
+    }
+    import('./Aria2Bridge').then((bridge: typeof import('./Aria2Bridge')): void => {
+      DownloadEngine.aria2Bridge = bridge;
+      bridge.cancelDownload(key);
+    }).catch((): void => {
+      // 桥加载失败也不影响暂停标志兜底
+    });
+  }
+
+  /**
    * r247：MP4 直链先试 Aria2（抓取列表里的 MP4 直链就是完整视频，542MB，带 flbk=1 的那条；
    * 奇妙下载用 Aria2 实测能下通）。只对直链视频文件（mp4/mov/mkv/webm/m4v）生效，
    * 成功返回 true（任务已完成）；任何失败都返回 false（删掉残留文件），调用方落回
@@ -896,6 +954,19 @@ export class DownloadEngine {
    * 兜底语义不变：尝试失败返回 false，原有分段/单次流程照旧接手。其余协议
    * （magnet 等）不进本函数、直接落回原有流程。flbk 试探仍只对视频（见下方候选）。
    */
+  /**
+   * r473：会话等待标记落到任务上（桥的 onSessionWait 回调接点）：底层单
+   * 会话串行，等锁期间卡面显示「等待中」而非假的 0 速度。只在变化时
+   * emitStatus 刷新卡面；清除由各收尾路径（暂停/完成/失败/取消/finally）做。
+   */
+  private setSessionWaiting(task: DownloadTaskInfo, waiting: boolean): void {
+    if (task.sessionWaiting === waiting) {
+      return;
+    }
+    task.sessionWaiting = waiting;
+    this.emitStatus(task);
+  }
+
   private async tryAria2DirectVideo(task: DownloadTaskInfo): Promise<boolean> {
     const lowerUrl: string = task.url.toLowerCase();
     if (!lowerUrl.startsWith('http://') && !lowerUrl.startsWith('https://') &&
@@ -939,6 +1010,12 @@ export class DownloadEngine {
     } else {
       candidates = [task.url];
     }
+    // r465：本轮直链下载先登记新的取消键（任务id#代次），候选循环内各次
+    // 尝试共用此键，暂停/取消/删除按它一键掐断在途下载；下一轮（续传/重试）
+    // 进到这里会换新键，已被取消的旧键不会复用到新一轮、也不会误伤它。
+    this.directRunCounter++;
+    const runKey: string = `${task.id}#${this.directRunCounter}`;
+    this.directRunKeys.set(task.id, runKey);
     let aria2Ok: boolean = false;
     for (const cand of candidates) {
       // r340：日志脱敏——FTP 地址里嵌着密码，先过 maskUrlPassword 再截断打印
@@ -954,10 +1031,25 @@ export class DownloadEngine {
               task.totalSize = total;
             }
             this.emitProgress(task, false);
-          });
+          }, runKey,
+          (waiting: boolean): void => {
+            // r473：等会话期间卡面显示「等待中」（见 setSessionWaiting）
+            this.setSessionWaiting(task, waiting);
+          },
+          // r491：单任务限速（KB/s）经 max-download-limit 下发；未设置传
+          // undefined，桥内选项串逐字不变。全局上限仍由 max-overall-* 同时管。
+          task.speedLimitKBps > 0 ? task.speedLimitKBps : undefined);
         aria2Ok = true;
         break;
       } catch (e) {
+        // r465：被取消键掐断（暂停/取消/删除）不是失败——不删半成品文件
+        // （续传要用）、不再试下一个候选、也不落回原有流程；直接报“已处理”，
+        // 由 startTask 的尾巴按暂停/取消的既有对账收尾（暂停走 onTaskPaused、
+        // 取消保持 CANCELED、删除不复活）。
+        if (bridge.isAria2Cancelled(e as Error)) {
+          logInfo(`Aria2 直链下载已被取消，交引擎尾巴对账: ${task.fileName}`);
+          return true;
+        }
         logWarn(`Aria2 下载失败: ${(e as Error).message}`);
         try {
           fs.unlinkSync(task.filePath);
@@ -966,6 +1058,10 @@ export class DownloadEngine {
         }
       }
     }
+    // r473：候选循环结束 = 本轮 aria2 阶段结束（被取消的已在 catch 里提前
+    // 返回、走收尾对账）：无论成功还是落回兜底流程，等待标记到此为止——
+    // 兜底的 ArkTS 分段/单次是真并行，不能带着「等待中」继续跑。
+    this.setSessionWaiting(task, false);
     if (!aria2Ok) {
       logWarn(`Aria2 下载失败，落回原有流程`);
       return false;
@@ -1024,6 +1120,10 @@ export class DownloadEngine {
         onProgress: (t: DownloadTaskInfo, done: number, total: number): void => {
           this.emitProgress(t, false);
         },
+        onSessionWait: (t: DownloadTaskInfo, waiting: boolean): void => {
+          // r473：HLS 等会话期间卡面显示「等待中」（HlsDownloader 已按轮聚合）
+          this.setSessionWaiting(t, waiting);
+        },
         onComplete: (t: DownloadTaskInfo): void => {
           // 完成收尾统一由 startTask 的尾巴做（这里再收一次会重复落库/重复通知）
         },
@@ -1070,6 +1170,9 @@ export class DownloadEngine {
     this.pauseFlags.add(taskId);
     // m3u8 也要通知 HLS 下载器停下
     HlsDownloader.getInstance().pause(taskId);
+    // r465：直链任务同步掐断在途的 Aria2 下载（约 1 秒断流，不再后台下完）；
+    // HLS 任务没有直链键，此调用自动跳过
+    this.cancelDirectAria2Run(taskId);
     // r392：状态即时翻 PAUSED 并通知界面——不再等 worker 把在途分片排空
     // （慢 CDN 上一批要二十多秒，按钮看起来像没反应）。在途分片仍由下载器
     // 自己停下；startTask 的尾巴负责最后对账（见 onTaskPaused，日志在那边打，
@@ -1097,6 +1200,185 @@ export class DownloadEngine {
     });
   }
 
+  // ---------------- r491：单任务限速 / 定时开始 / 完成后处理 ----------------
+
+  /**
+   * r491：设置单任务限速（KB/s，0 = 取消单任务限速、跟随全局）。
+   * 立即落库；任务正在下载时，SpeedLimiter 路径即时生效，aria2 直链路径在
+   * 本任务下次启动时经 max-download-limit 生效（在途会话的选项改不了）。
+   */
+  async setTaskSpeedLimit(taskId: string, kbps: number): Promise<void> {
+    const task: DownloadTaskInfo | undefined = this.tasks.get(taskId);
+    if (!task) {
+      return;
+    }
+    task.speedLimitKBps = Math.max(0, Math.floor(kbps));
+    SpeedLimiter.getInstance().setTaskLimit(task.id, task.speedLimitKBps);
+    await this.persistTask(task);
+    this.emitStatus(task);
+    logInfo(`单任务限速已设置: ${task.fileName} → ${task.speedLimitKBps > 0 ? `${task.speedLimitKBps} KB/s` : '不限'}`);
+  }
+
+  /**
+   * r491：给任务设定时开始（毫秒时间戳）。只接受未在下载的任务：
+   * 排队中的先按 pauseTask 的排队口径停进 PAUSED；失败的转 PAUSED（顺带挡掉
+   * 自动重试——其回调只认 FAILED 态）。到点由 checkScheduledTasks 拉起。
+   */
+  async setTaskSchedule(taskId: string, atMs: number): Promise<boolean> {
+    const task: DownloadTaskInfo | undefined = this.tasks.get(taskId);
+    if (!task) {
+      return false;
+    }
+    if (task.status === TaskStatus.DOWNLOADING || task.status === TaskStatus.COMPLETED ||
+      task.status === TaskStatus.CANCELED) {
+      return false;
+    }
+    task.scheduledAt = atMs;
+    if (task.status === TaskStatus.QUEUED) {
+      this.pauseFlags.add(taskId);
+      task.status = TaskStatus.PAUSED;
+      task.errorMessage = '';
+      await this.persistTask(task);
+      this.emitStatus(task);
+      this.wakeWaiters();
+    } else {
+      if (task.status === TaskStatus.FAILED) {
+        task.status = TaskStatus.PAUSED;
+      }
+      await this.persistTask(task);
+      this.emitStatus(task);
+    }
+    logInfo(`已设定时开始: ${task.fileName} → ${new Date(atMs).toLocaleString()}`);
+    return true;
+  }
+
+  /** r491：取消定时开始（任务保持已暂停，用户可手动开始） */
+  async clearTaskSchedule(taskId: string): Promise<void> {
+    const task: DownloadTaskInfo | undefined = this.tasks.get(taskId);
+    if (!task || task.scheduledAt <= 0) {
+      return;
+    }
+    task.scheduledAt = 0;
+    await this.persistTask(task);
+    this.emitStatus(task);
+    logInfo(`已取消定时开始: ${task.fileName}`);
+  }
+
+  /**
+   * r491：到期检查（init 补跑 + 30 秒轮询共用）。逐个任务先清标记落库、再启动、
+   * 再发一条“定时下载已开始”通知——先清后启保证每个任务只被拉起一次，
+   * 哪怕 startTask 内部因仅 Wi-Fi 等原因没跑起来，也不会每 30 秒重复打扰。
+   */
+  private checkScheduledTasks(): void {
+    if (this.scheduleChecking) {
+      return;
+    }
+    this.scheduleChecking = true;
+    const now: number = Date.now();
+    const due: DownloadTaskInfo[] = [];
+    this.tasks.forEach((task: DownloadTaskInfo) => {
+      if (task.scheduledAt > 0 && task.scheduledAt <= now && task.status === TaskStatus.PAUSED) {
+        due.push(task);
+      }
+    });
+    const run: () => Promise<void> = async (): Promise<void> => {
+      try {
+        for (const task of due) {
+          task.scheduledAt = 0;
+          await this.persistTask(task);
+          this.emitStatus(task);
+          logInfo(`定时开始到期，自动启动: ${task.fileName}`);
+          DownloadNotifier.getInstance().notifyScheduledStart(task.id, task.fileName).catch(() => {
+            // 忽略：通知发不出不影响下载本身
+          });
+          this.startTask(task.id).catch(() => {
+            // 忽略：失败原因已由 startTask 内部记录
+          });
+        }
+      } finally {
+        this.scheduleChecking = false;
+      }
+    };
+    run().catch(() => {
+      this.scheduleChecking = false;
+    });
+  }
+
+  /**
+   * r491：下载完成后的文件后处理（完成链末尾调用，在自动移入公共目录之后、
+   * 相册登记之前——登记用的是归位后的最终路径）：
+   * 1. 「按类型分类」开着：把文件移入其所在目录下的分类子文件夹（同目录
+   *    rename，重名加序号不覆盖；失败留原地记日志，任务保持已完成）；
+   * 2. 「自动解压 ZIP」开着且文件是 .zip：在（分类后的）同目录解压到同名
+   *    文件夹——即先归位到「压缩包」再就地解压，解压文件夹与原包同处。
+   *    解压前先校验条目防路径穿越；失败保留原包、任务不标失败、只记日志。
+   */
+  private async postProcessCompletedFile(task: DownloadTaskInfo): Promise<void> {
+    const settings: SettingsStore = SettingsStore.getInstance();
+    if (!settings.categorizeByType && !settings.autoUnzipZip) {
+      return;
+    }
+    if (!this.tasks.has(task.id)) {
+      return;
+    }
+    let exists: boolean = false;
+    try {
+      exists = fs.accessSync(task.filePath);
+    } catch (e) {
+      exists = false;
+    }
+    if (!exists) {
+      logWarn(`完成后处理跳过（文件不存在）: ${task.filePath}`);
+      return;
+    }
+    // 1. 分类归位
+    if (settings.categorizeByType) {
+      const parent: string = parentDirOf(task.filePath);
+      if (parent.length > 0) {
+        const category: string = categoryOfFile(task.fileName);
+        const targetDir: string = `${parent}/${category}`;
+        if (ensureDir(targetDir)) {
+          const dest: string = uniqueFilePath(targetDir, task.fileName);
+          try {
+            fs.renameSync(task.filePath, dest);
+            if (dest !== task.filePath) {
+              task.filePath = dest;
+              await this.persistTask(task);
+              this.emitStatus(task);
+              logInfo(`已按类型分类: ${task.fileName} → ${category}/`);
+            }
+          } catch (e) {
+            logWarn(`按类型分类移动失败（文件留在原地）: ${task.fileName}: ${(e as Error).message}`);
+          }
+        } else {
+          logWarn(`按类型分类失败（建不出分类目录）: ${targetDir}`);
+        }
+      }
+    }
+    // 2. 自动解压 ZIP（在归位后的位置就地解压）
+    if (settings.autoUnzipZip && extOfFile(task.fileName) === 'zip') {
+      const parent: string = parentDirOf(task.filePath);
+      if (parent.length === 0) {
+        return;
+      }
+      const unsafe: string = await findUnsafeZipEntry(task.filePath);
+      if (unsafe.length > 0) {
+        logWarn(`自动解压已拒绝（路径穿越防护）: ${task.fileName}: ${unsafe}`);
+        return;
+      }
+      const folderName: string = task.fileName.substring(0, task.fileName.length - 4);
+      const destDir: string = uniqueDirPath(parent, folderName.length > 0 ? folderName : '未命名压缩包');
+      if (!ensureDir(destDir)) {
+        logWarn(`自动解压失败（建不出目标文件夹）: ${destDir}`);
+        return;
+      }
+      const err: string = await unzipZipTo(task.filePath, destDir);
+      if (err.length > 0) {
+        logWarn(`自动解压失败（原包保留、任务仍为已完成）: ${task.fileName}: ${err}`);
+      }
+    }
+  }
+
   /** 取消一个任务（删文件） */
   async cancelTask(taskId: string): Promise<void> {
     const task: DownloadTaskInfo | undefined = this.tasks.get(taskId);
@@ -1108,7 +1390,10 @@ export class DownloadEngine {
     this.cancelFlags.add(taskId);
     this.pauseFlags.add(taskId);
     HlsDownloader.getInstance().cancel(taskId);
+    // r465：直链任务同步掐断在途的 Aria2 下载（同 pauseTask 口径）
+    this.cancelDirectAria2Run(taskId);
     this.wakeWaiters();
+    task.sessionWaiting = false; // r473：收尾清会话等待标记
     task.status = TaskStatus.CANCELED;
     await this.persistTask(task);
     this.emitStatus(task);
@@ -1140,6 +1425,8 @@ export class DownloadEngine {
       this.cancelFlags.add(taskId);
       this.pauseFlags.add(taskId);
       HlsDownloader.getInstance().cancel(taskId);
+      // r465：直链任务同步掐断在途的 Aria2 下载，别让它对着已删文件白下
+      this.cancelDirectAria2Run(taskId);
       this.wakeWaiters();
     }
     this.tasks.delete(taskId);
@@ -1352,6 +1639,7 @@ export class DownloadEngine {
 
   /** 一个任务被暂停：置为已暂停并落库，不算完成 */
   private async onTaskPaused(task: DownloadTaskInfo): Promise<void> {
+    task.sessionWaiting = false; // r473：收尾清会话等待标记
     task.status = TaskStatus.PAUSED;
     task.speed = 0;
     task.errorMessage = '';
@@ -1362,6 +1650,7 @@ export class DownloadEngine {
   }
 
   private async onTaskCompleted(task: DownloadTaskInfo): Promise<void> {
+    task.sessionWaiting = false; // r473：收尾清会话等待标记
     task.status = TaskStatus.COMPLETED;
     task.speed = 0;
     // 完成时已下载就是总量：分段/单次路径都可能留下一个中间值，写死总量再落库，列表不再显示 0 B。
@@ -1382,6 +1671,10 @@ export class DownloadEngine {
     // r223：移完再把 mp4 登记进相册（只写下载目录相册看不见）；登记失败不影响下载收尾。
     this.autoTranscodeToMp4(task).then(() => {
       return this.autoMoveToPublicDir(task);
+    }).then(() => {
+      // r491：按类型分类 / 自动解压 ZIP（两开关都关时内部直接返回）；
+      // 放在相册登记之前，登记用归位后的最终路径
+      return this.postProcessCompletedFile(task);
     }).then(() => {
       if (this.context && task.fileName.toLowerCase().endsWith('.mp4')) {
         return MediaHelper.registerVideoInGallery(
@@ -1556,6 +1849,7 @@ export class DownloadEngine {
   }
 
   private async onTaskFailed(task: DownloadTaskInfo, error: string): Promise<void> {
+    task.sessionWaiting = false; // r473：收尾清会话等待标记
     if (this.pauseFlags.has(task.id) || this.cancelFlags.has(task.id)) {
       task.status = TaskStatus.PAUSED;
       task.errorMessage = '';

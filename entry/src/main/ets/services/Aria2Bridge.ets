@@ -14,7 +14,7 @@ import fs from '@ohos.file.fs';
 import util from '@ohos.util';
 import aria2 from 'libentry.so';
 import { SettingsStore } from './SettingsStore';
-import { logWarn } from '../utils/Logger';
+import { logInfo, logWarn } from '../utils/Logger';
 
 /** 把请求头 Record 转成 "Key: Value\r\n..." 串（native 侧按行拆）。 */
 function headersToString(headers: Record<string, string>): string {
@@ -31,14 +31,67 @@ function headersToString(headers: Record<string, string>): string {
 /** Aria2 下载进度回调：completed 已下载字节，total 总字节（未知为 0）。 */
 export type Aria2ProgressCallback = (completed: number, total: number) => void;
 
+/** r473：会话等待回调：true = 本调用在等会话（已有 aria2 调用在途、native
+ * 互斥还没轮到它），false = 本调用首次进度到达（已拿到会话、开始出数据）。 */
+export type Aria2SessionWaitCallback = (waiting: boolean) => void;
+
+/** r473：aria2 调用在途计数（download 系经 downloadOrThrow、downloadBatch
+ * 各自进出，本模块是全应用唯一的 aria2 调用路径）：native 单会话互斥
+ * （g_aria2Mutex），计数 >0 时新调用必然在等锁，据此判等待——近似口径，
+ * 与 native 的 FIFO 顺序一致即可，不追求精确到拿锁瞬间。 */
+let aria2CallsInFlight: number = 0;
+
+/** r473：一次 aria2 调用的占用记账（见 aria2CallsInFlight）。 */
+interface Aria2SessionTrack {
+  /** 本调用首次进度到达时调（只第一次有效）：曾报等待的在此翻回不等待 */
+  firstProgress: () => void;
+  /** 调用结束时调（resolve/reject 都要走）：释放占用计数 */
+  leave: () => void;
+}
+
+function aria2SessionEnter(onSessionWait?: Aria2SessionWaitCallback): Aria2SessionTrack {
+  const waiting: boolean = aria2CallsInFlight > 0;
+  aria2CallsInFlight++;
+  let flipped: boolean = false;
+  if (waiting && onSessionWait) {
+    onSessionWait(true);
+  }
+  return {
+    firstProgress: (): void => {
+      if (waiting && !flipped) {
+        flipped = true;
+        if (onSessionWait) {
+          onSessionWait(false);
+        }
+      }
+    },
+    leave: (): void => {
+      aria2CallsInFlight--;
+    }
+  };
+}
+
 /** Aria2 下载单个文件到 outPath（outPath 父目录须已存在）。成功 resolve，失败 reject。
  *  r253：可选 onProgress，下载进行中约每 200ms 报一次进度。
  *  r456：可选 cancelKey——本轮下载的取消键，cancelDownload(同键) 可中断它；
- *  被取消时 reject 的 Error message 含 ARIA2_CANCELLED 标记（见 isAria2Cancelled）。 */
+ *  被取消时 reject 的 Error message 含 ARIA2_CANCELLED 标记（见 isAria2Cancelled）。
+ *  r491：可选 perTaskLimitKBps——单任务限速（KB/s，>0 才生效），覆盖会话选项里
+ *  的 max-download-limit 一行（aria2 的 K 后缀即 KiB/s，与设置页 KB/s 同口径）；
+ *  不传/0 时选项串逐字不变。全局 max-overall-download-limit 不受影响、仍同时生效。 */
 export async function download(url: string, outPath: string,
   headers: Record<string, string>, range?: string,
-  onProgress?: Aria2ProgressCallback, cancelKey?: string): Promise<void> {
-  await downloadOrThrow(url, outPath, headers, range, onProgress, cancelKey);
+  onProgress?: Aria2ProgressCallback, cancelKey?: string,
+  onSessionWait?: Aria2SessionWaitCallback, perTaskLimitKBps?: number): Promise<void> {
+  await downloadOrThrow(url, outPath, headers, range, onProgress, cancelKey, onSessionWait,
+    perTaskLimitKBps);
+}
+
+/** r491：把会话选项串里的 max-download-limit 行换成单任务限速值（KB/s → aria2 的 NK） */
+function optionsWithPerTaskLimit(base: string, perTaskLimitKBps: number): string {
+  const lines: string[] = base.split('\n')
+    .filter((l: string): boolean => !l.startsWith('max-download-limit='));
+  lines.push(`max-download-limit=${perTaskLimitKBps}K`);
+  return lines.join('\n');
 }
 
 /** r463：批量下载的一项（与 HLS 一批分片一一对应，下标即批内序号）。 */
@@ -79,7 +132,8 @@ interface Aria2BatchResultJson {
  * 旧 .so 没有此导出时抛错，调用方据此退回逐片单下路径。
  */
 export async function downloadBatch(items: Aria2BatchItem[],
-  onProgress?: Aria2BatchProgressCallback, cancelKey?: string): Promise<Aria2BatchItemResult[]> {
+  onProgress?: Aria2BatchProgressCallback, cancelKey?: string,
+  onSessionWait?: Aria2SessionWaitCallback): Promise<Aria2BatchItemResult[]> {
   if (items.length === 0) {
     return [];
   }
@@ -87,6 +141,15 @@ export async function downloadBatch(items: Aria2BatchItem[],
   if (typeof fn !== 'function') {
     throw new Error('Aria2 批量下载不可用（native 无此导出）');
   }
+  // r473：占用记账（与 download 系共用计数，见 aria2SessionEnter）。
+  const track: Aria2SessionTrack = aria2SessionEnter(onSessionWait);
+  const wrappedProgress: Aria2BatchProgressCallback =
+    (index: number, completed: number, total: number): void => {
+      track.firstProgress();
+      if (onProgress) {
+        onProgress(index, completed, total);
+      }
+    };
   const urls: string[] = items.map((it: Aria2BatchItem): string => it.url);
   const outs: string[] = items.map((it: Aria2BatchItem): string => it.outPath);
   const headersArr: string[] = items.map((it: Aria2BatchItem): string => headersToString(it.headers));
@@ -96,10 +159,12 @@ export async function downloadBatch(items: Aria2BatchItem[],
     json = await (fn as (urls: string[], outs: string[], headers: string[], ranges: string[],
       options: string, onProgress?: Aria2BatchProgressCallback,
       cancelKey?: string) => Promise<string>)(urls, outs, headersArr, ranges,
-      SettingsStore.getInstance().aria2OptionsString(), onProgress, cancelKey ?? '');
+      SettingsStore.getInstance().aria2OptionsString(), wrappedProgress, cancelKey ?? '');
   } catch (e) {
     dumpAria2LogTail(items[0].outPath);
     throw e instanceof Error ? e : new Error(`${e}`);
+  } finally {
+    track.leave();
   }
   const parsed: Aria2BatchResultJson[] = JSON.parse(json) as Aria2BatchResultJson[];
   const out: Aria2BatchItemResult[] = items.map((): Aria2BatchItemResult =>
@@ -179,14 +244,33 @@ function dumpAria2LogTail(outPath: string): void {
 /** 调 native 下载；失败时先把 aria2 日志尾部记进运行日志、删掉日志文件，再把原错抛回。 */
 async function downloadOrThrow(url: string, outPath: string,
   headers: Record<string, string>, range?: string,
-  onProgress?: Aria2ProgressCallback, cancelKey?: string): Promise<void> {
+  onProgress?: Aria2ProgressCallback, cancelKey?: string,
+  onSessionWait?: Aria2SessionWaitCallback, perTaskLimitKBps?: number): Promise<void> {
+  // r473：占用记账——本调用在途期间计数在册（fetchArrayBuffer/fetchBytes
+  // 也经此路，一并计入占用，但它们不带等待回调、不报等待）。
+  const track: Aria2SessionTrack = aria2SessionEnter(onSessionWait);
+  // 进度统一过一层包装：首次进度先翻等待标记，再透传给调用方原回调
+  // （原回调为空也要挂包装，否则等待无从翻回）。
+  const wrappedProgress: Aria2ProgressCallback =
+    (completed: number, total: number): void => {
+      track.firstProgress();
+      if (onProgress) {
+        onProgress(completed, total);
+      }
+    };
   try {
+    // r491：单任务限速只改 max-download-limit 一行，其余选项与全局口径逐字一致
+    const baseOptions: string = SettingsStore.getInstance().aria2OptionsString();
+    const options: string = (perTaskLimitKBps !== undefined && perTaskLimitKBps > 0)
+      ? optionsWithPerTaskLimit(baseOptions, perTaskLimitKBps) : baseOptions;
     await aria2.downloadAria2(url, outPath, headersToString(headers), range ?? '',
-      SettingsStore.getInstance().aria2OptionsString(), onProgress, cancelKey ?? '');
+      options, wrappedProgress, cancelKey ?? '');
   } catch (e) {
     dumpAria2LogTail(outPath);
     // ArkTS 不允许 throw 任意类型：是 Error 就原样抛，否则包成 Error（HlsDownloader 同款写法）。
     throw e instanceof Error ? e : new Error(`${e}`);
+  } finally {
+    track.leave();
   }
 }
 

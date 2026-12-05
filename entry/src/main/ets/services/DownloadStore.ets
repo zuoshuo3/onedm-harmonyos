@@ -26,7 +26,8 @@ const CREATE_TASK_TABLE: string =
   'm3u8_key_hex TEXT, m3u8_iv_hex TEXT, fail_count INTEGER, referer TEXT, ' +
   'cookies TEXT, additional_headers TEXT, playlist_text TEXT, transcode_error TEXT, ' +
   'etag TEXT, last_modified TEXT, hls_done_segments INTEGER, ' +
-  'hls_playlist_key TEXT, hls_bytes_done INTEGER, hls_total_segments INTEGER)';
+  'hls_playlist_key TEXT, hls_bytes_done INTEGER, hls_total_segments INTEGER, ' +
+  'speed_limit_kb INTEGER, scheduled_at INTEGER)';
 
 const CREATE_SEGMENT_TABLE: string =
   'CREATE TABLE IF NOT EXISTS segments (' +
@@ -43,19 +44,22 @@ const CREATE_SEGMENT_INDEX: string =
  * 列表查询用 LITE 列表（不含它），前 21 列下标完全一致，映射代码只差一个开关。
  * r392：hls_total_segments 追加在两个列表的末尾（全量下标 25 / LITE 下标 24），
  * 既有下标一个不动；映射时按列名取下标读它（见 taskFromRow）。
+ * r491：speed_limit_kb / scheduled_at 同法追加在两份列表最末（在
+ * hls_total_segments 之后），映射同样按列名读，老库缺列按未设置处理。
  */
 const TASK_COLUMNS: string[] = ['id', 'url', 'file_name', 'file_path', 'total_size',
   'downloaded_size', 'status', 'speed', 'created_at', 'error_message',
   'is_m3u8', 'is_m3u8_encrypted', 'm3u8_key_hex', 'm3u8_iv_hex', 'fail_count', 'referer',
   'cookies', 'additional_headers', 'transcode_error', 'etag', 'last_modified',
   'hls_done_segments', 'hls_playlist_key', 'hls_bytes_done', 'playlist_text',
-  'hls_total_segments'];
+  'hls_total_segments', 'speed_limit_kb', 'scheduled_at'];
 
 const TASK_COLUMNS_LITE: string[] = ['id', 'url', 'file_name', 'file_path', 'total_size',
   'downloaded_size', 'status', 'speed', 'created_at', 'error_message',
   'is_m3u8', 'is_m3u8_encrypted', 'm3u8_key_hex', 'm3u8_iv_hex', 'fail_count', 'referer',
   'cookies', 'additional_headers', 'transcode_error', 'etag', 'last_modified',
-  'hls_done_segments', 'hls_playlist_key', 'hls_bytes_done', 'hls_total_segments'];
+  'hls_done_segments', 'hls_playlist_key', 'hls_bytes_done', 'hls_total_segments',
+  'speed_limit_kb', 'scheduled_at'];
 
 export class DownloadStore {
   private static instance: DownloadStore | null = null;
@@ -84,7 +88,7 @@ export class DownloadStore {
     const addedColumns: string[] = ['referer TEXT', 'cookies TEXT', 'additional_headers TEXT',
       'playlist_text TEXT', 'transcode_error TEXT', 'etag TEXT', 'last_modified TEXT',
       'hls_done_segments INTEGER', 'hls_playlist_key TEXT', 'hls_bytes_done INTEGER',
-      'hls_total_segments INTEGER'];
+      'hls_total_segments INTEGER', 'speed_limit_kb INTEGER', 'scheduled_at INTEGER'];
     for (const col of addedColumns) {
       try {
         await this.rdbStore.executeSql(`ALTER TABLE downloads ADD COLUMN ${col}`);
@@ -132,7 +136,9 @@ export class DownloadStore {
       hls_done_segments: task.hlsDoneSegments,
       hls_playlist_key: task.hlsPlaylistKey,
       hls_bytes_done: task.hlsBytesDone,
-      hls_total_segments: task.hlsTotalSegments
+      hls_total_segments: task.hlsTotalSegments,
+      speed_limit_kb: task.speedLimitKBps,
+      scheduled_at: task.scheduledAt
     };
     // 清单正文只在确实持有它时才写，避免用空串覆盖库里已有的值
     if (includePlaylist) {
@@ -333,6 +339,15 @@ export class DownloadStore {
     const totalSegCol: number = resultSet.getColumnIndex('hls_total_segments');
     if (totalSegCol >= 0) {
       task.hlsTotalSegments = resultSet.getLong(totalSegCol);
+    }
+    // r491：单任务限速 / 定时开始同样按列名读（老库未补列时保持默认 0 = 未设置）
+    const speedLimitCol: number = resultSet.getColumnIndex('speed_limit_kb');
+    if (speedLimitCol >= 0) {
+      task.speedLimitKBps = resultSet.getLong(speedLimitCol);
+    }
+    const scheduledCol: number = resultSet.getColumnIndex('scheduled_at');
+    if (scheduledCol >= 0) {
+      task.scheduledAt = resultSet.getLong(scheduledCol);
     }
     if (withPlaylist) {
       task.playlistText = resultSet.getString(24) ?? '';

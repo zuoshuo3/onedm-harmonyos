@@ -50,6 +50,19 @@
           },
           {
             "actions": [
+              "ohos.want.action.sendData"
+            ],
+            "entities": [
+              "entity.system.default"
+            ],
+            "uris": [
+              {
+                "type": "text/plain"
+              }
+            ]
+          },
+          {
+            "actions": [
               "ohos.want.action.viewData"
             ],
             "entities": [

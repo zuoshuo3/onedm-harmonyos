@@ -16,8 +16,8 @@
  */
 import webview from '@ohos.web.webview';
 import util from '@ohos.util';
-import { logWarn } from '../utils/Logger';
-import { ERR_WEBVIEW_UNAVAILABLE, isWebViewUnavailableError } from '../utils/HttpClient';
+import { logInfo, logWarn } from '../utils/Logger';
+import { isWebViewUnavailableError, ERR_WEBVIEW_UNAVAILABLE } from '../utils/HttpClient';
 
 interface PendingFetch {
   resolve: (buf: ArrayBuffer) => void;
@@ -54,13 +54,12 @@ export class WebViewFetcher {
    */
   static fetchArrayBuffer(url: string, headers?: Record<string, string>,
     onProgress?: (received: number) => void): Promise<ArrayBuffer> {
+    const c: webview.WebviewController | null = WebViewFetcher.webController;
+    if (!c) {
+      return Promise.reject(new Error('WebView 未就绪'));
+    }
     return new Promise<ArrayBuffer>((resolve: (buf: ArrayBuffer) => void,
       reject: (err: Error) => void) => {
-      const c: webview.WebviewController | null = WebViewFetcher.webController;
-      if (!c) {
-        reject(new Error('WebView 未就绪'));
-        return;
-      }
       const id: number = WebViewFetcher.nextId++;
       const headersJson: string = headers ? JSON.stringify(headers) : '{}';
       const timer: number = setTimeout(() => {
@@ -79,7 +78,7 @@ export class WebViewFetcher {
           if (p) {
             WebViewFetcher.pending.delete(id);
             clearTimeout(p.timer);
-            // r231：应用切到后台时控制器已和 Web 组件分离，runJavaScript 抛 Init error，
+            // r231：控制器已和 Web 组件分离（runJavaScript 抛 Init error）时
             // 统一打上标记，让上层暂停任务、回到前台自动续传，而不是当成普通失败。
             p.reject(isWebViewUnavailableError(e.message) ?
               new Error(`${ERR_WEBVIEW_UNAVAILABLE}: 应用在后台，浏览器组件已分离`) : e);
