@@ -323,12 +323,107 @@ void ParseOptions(const std::string &options,
 // r463：单文件与批量共用的会话/选项组装（原来只写在 aria2_download 里，批量
 // 入口共用同一套，避免两处漂移）。以下函数都假设调用方已持 g_aria2Mutex。
 
+// ---------------------------------------------------------------------------
+// r515：TLS 指纹整形（凑 Chrome 的 ClientHello）。
+//
+// 勘察结论（动手前已核）：libaria2.a 是预编译静态库（aria2 1.37.0-ohos 分支，
+// OpenSSL 3.0.16 静态链入），aria2 源码不在工程内、无法重编——它对外没有任何
+// TLS 整形配置面（无 cipher/groups/sigalg 的 aria2 选项）。唯一的配置面是
+// OpenSSL 自己的：OpenSSL 3.x 在初始化时自动加载 OPENSSL_CONF 指向的配置，
+// 其中 ssl_conf 的 system_default 段会在每次 SSL_CTX_new 时自动应用
+// （CipherString/Ciphersuites/Curves/SignatureAlgorithms/MinProtocol）。
+// 所以做法是：首次 libraryInit 之前，把下面这份 openssl.cnf 写进下载目录并
+// setenv OPENSSL_CONF 指过去。时序前提：进程内 OpenSSL 的首次初始化必须发生
+// 在 env 已设好之后——本进程里 FFmpeg 的 OpenSSL 只在下载完成后的转封装才用，
+// 首次初始化实际总是 aria2 的 libraryInit，前提成立。
+//
+// 本机实测（OpenSSL 3.0.13 回环 s_client/s_server -trace）已证这份配置能让
+// ClientHello 的套件顺序（4865,4866,4867,49195,49199,49196,49200,52393,
+// 52392,49171,49172,156,157,47,53）、签名算法顺序、supported_versions
+// {772,771}、群组 {X25519,P-256,P-384} 与目标逐项一致。但要如实记两笔：
+// ① aria2 的 LibsslTLSContext 在 SSL_CTX_new 之后还会显式调
+//    SSL_CTX_set_cipher_list("HIGH:!aNULL:!eNULL")（.a 里字符串与符号俱在），
+//    TLS1.2 套件的“出示顺序”会被它盖掉——配置里写 CipherString 主要是给
+//    同进程 FFmpeg 的 TLS 上下文和“万一 aria2 那次调用只作用于服务端”留的；
+//    TLS1.3 套件、群组、签名算法、最低协议 aria2 不碰，配置说了算。
+// ② 扩展集合与顺序是 OpenSSL 固定的，GREASE/ECH/证书压缩 OpenSSL 3.0 没有，
+//    所以 JA3 不可能与 Chrome 完全一致——这家 CDN 的指纹校验有多严，
+//    只能靠真机 200/403 判（见 r515 交付报告的验证步骤）。
+
+/** 整形结论（给 ArkTS 打日志判读用）；只在首次 init 前由 ApplyTlsShapingBeforeInit 写一次。 */
+std::string g_tlsShapingInfo;
+
+/** 随包内嵌的 openssl.cnf 正文（内容与本机回环实测过的那份逐字一致）。 */
+const char kOpensslCnfBody[] =
+  "openssl_conf = openssl_init\n"
+  "\n"
+  "[openssl_init]\n"
+  "ssl_conf = ssl_sect\n"
+  "\n"
+  "[ssl_sect]\n"
+  "system_default = system_default_sect\n"
+  "\n"
+  "[system_default_sect]\n"
+  "MinProtocol = TLSv1.2\n"
+  "CipherString = ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:"
+  "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:"
+  "ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:"
+  "ECDHE-RSA-AES128-SHA:ECDHE-RSA-AES256-SHA:AES128-GCM-SHA256:"
+  "AES256-GCM-SHA384:AES128-SHA:AES256-SHA\n"
+  "Ciphersuites = TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:"
+  "TLS_CHACHA20_POLY1305_SHA256\n"
+  "Curves = X25519:P-256:P-384\n"
+  "SignatureAlgorithms = ECDSA+SHA256:RSA-PSS+SHA256:RSA+SHA256:"
+  "ECDSA+SHA384:RSA-PSS+SHA384:RSA+SHA384:RSA-PSS+SHA512:RSA+SHA512\n";
+
+/**
+ * libraryInit 之前把 openssl.cnf 落盘并 setenv OPENSSL_CONF。只做一次；
+ * 任何一步失败都只记结论、照常初始化——整形是增益项，绝不能反过来把下载弄坏。
+ * 调用方已持 g_aria2Mutex（与 EnsureAria2Init 同口径）。
+ */
+void ApplyTlsShapingBeforeInit(const std::string &dirHint) {
+  static bool done = false;
+  if (done) {
+    return;
+  }
+  done = true;
+  const char *existing = getenv("OPENSSL_CONF");
+  if (existing && existing[0]) {
+    g_tlsShapingInfo = "TLS 指纹整形: 环境已有 OPENSSL_CONF，跳过整形";
+    return;
+  }
+  if (dirHint.empty()) {
+    g_tlsShapingInfo = "TLS 指纹整形: 无可用目录，未启用";
+    return;
+  }
+  const std::string cnfPath = dirHint + "/openssl.cnf";
+  FILE *f = fopen(cnfPath.c_str(), "wb");
+  if (!f) {
+    g_tlsShapingInfo = "TLS 指纹整形: openssl.cnf 写入失败，未启用";
+    return;
+  }
+  const size_t len = strlen(kOpensslCnfBody);
+  const bool wrote = fwrite(kOpensslCnfBody, 1, len, f) == len;
+  fclose(f);
+  if (!wrote) {
+    g_tlsShapingInfo = "TLS 指纹整形: openssl.cnf 写不完整，未启用";
+    return;
+  }
+  setenv("OPENSSL_CONF", cnfPath.c_str(), 1);
+  g_tlsShapingInfo = "TLS 指纹整形: 已在 Aria2 初始化前设置 OPENSSL_CONF=" + cnfPath +
+    "（目标 TLS1.3 套件 4865/4866/4867、群组 X25519/P-256/P-384、签名算法 Chrome 顺序、"
+    "最低 TLS1.2；TLS1.2 套件顺序会被 aria2 内置列表覆盖、扩展集与 GREASE 等凑不出，详见 r515 报告）";
+}
+
 // 进程内只初始化一次（r250 的规矩，见 aria2_download 里的说明）。
 // 成功（含已初始化过）返回 true；失败把原因写入 errbuf 并返回 false。
-bool EnsureAria2Init(char *errbuf, size_t errbufSize) {
+// r515：dirHint 是本轮下载的落点目录，TLS 整形把 openssl.cnf 写在那里，
+// 必须赶在 libraryInit 之前（见 ApplyTlsShapingBeforeInit）。
+bool EnsureAria2Init(const std::string &dirHint, char *errbuf, size_t errbufSize) {
   if (g_aria2Initialized) {
     return true;
   }
+  ApplyTlsShapingBeforeInit(dirHint);
   if (aria2::libraryInit() != 0) {
     if (errbuf && errbufSize > 0) {
       snprintf(errbuf, errbufSize, "Aria2 初始化失败");
@@ -455,6 +550,27 @@ std::string BuildFailureMessage(const std::string &logPath, const char *url,
 
 } // namespace
 
+// OpenSSL 的版本串接口（libcrypto 导出符号，本 TU 不引 OpenSSL 头文件，直接声明）。
+extern "C" const char *OpenSSL_version(int type);
+
+/**
+ * r515：TLS 指纹整形结论串（声明见 aria2_bridge.h）。初始化完成后附上进程内
+ * OpenSSL 版本，便于真机对照“配置到底喂给了哪套 OpenSSL”。
+ * composed 是函数内静态串：调用方（ArkTS 的一次性日志）只读一次，不跨线程并发调。
+ */
+const char *aria2_tls_shaping_info(void) {
+  static std::string composed;
+  composed = g_tlsShapingInfo;
+  if (g_aria2Initialized) {
+    const char *ver = OpenSSL_version(0);
+    if (ver && ver[0]) {
+      composed += " | 进程内 OpenSSL: ";
+      composed += ver;
+    }
+  }
+  return composed.c_str();
+}
+
 int aria2_download(const char *url, const char *outPath, const char *headers,
                    const char *range, const char *options, const char *cancelKey,
                    Aria2ProgressCallback progressCb, void *progressUserData,
@@ -472,7 +588,8 @@ int aria2_download(const char *url, const char *outPath, const char *headers,
   const std::shared_ptr<CancelSlot> &cancelSlot = cancelGuard.slot;
   std::lock_guard<std::mutex> lock(g_aria2Mutex);
 
-  // 落点先拆目录 + 文件名（纯字符串操作），诊断日志放同一目录用。
+  // 落点先拆目录 + 文件名（纯字符串操作）：r515 的 TLS 整形要把 openssl.cnf
+  // 写进这个目录、赶在 libraryInit 之前，所以提前到初始化之前拆。
   std::string dir;
   std::string base;
   SplitPath(outPath, dir, base);
@@ -486,7 +603,7 @@ int aria2_download(const char *url, const char *outPath, const char *headers,
   // r463：初始化逻辑抽进 EnsureAria2Init 与批量入口共用。
   {
     char initErr[64] = {0};
-    if (!EnsureAria2Init(initErr, sizeof(initErr))) {
+    if (!EnsureAria2Init(dir, initErr, sizeof(initErr))) {
       if (errbuf && errbuf_size > 0) {
         snprintf(errbuf, errbuf_size, "%s", initErr);
       }
@@ -662,14 +779,15 @@ int aria2_download_batch(const Aria2BatchItem *items, int count, const char *opt
   const std::shared_ptr<CancelSlot> &cancelSlot = cancelGuard.slot;
   std::lock_guard<std::mutex> lock(g_aria2Mutex);
 
-  // 诊断日志路径从第一项的 outPath 拆目录（纯字符串操作）。
+  // r515：TLS 整形的 openssl.cnf 落点目录从第一项的 outPath 拆（纯字符串操作，
+  // 提前到初始化之前；下面的诊断日志路径复用同一份拆分结果）。
   std::string firstDir;
   std::string firstBase;
   SplitPath(items[0].outPath ? items[0].outPath : "", firstDir, firstBase);
 
   {
     char initErr[64] = {0};
-    if (!EnsureAria2Init(initErr, sizeof(initErr))) {
+    if (!EnsureAria2Init(firstDir, initErr, sizeof(initErr))) {
       for (int i = 0; i < count; i++) {
         results[i].rc = -2;
         snprintf(results[i].error, sizeof(results[i].error), "%s", initErr);

@@ -699,6 +699,24 @@ function subtitleExtOf(url: string): string {
   return m ? `.${m[1].toLowerCase()}` : '';
 }
 
+/** r524：故事板型 VTT 判据——命中返回文件名（去查询串后的 basename），未命中返回 ''。
+ *  这类文件是播放器进度条预览的故事板（与 preview.jpg 精灵图配套，内容是图片
+ *  切片引用，不是对白字幕），下下来无用、普通链还永远失败。判据用通用命名
+ *  约定：扩展名 .vtt 且主名为 preview 或含 storyboard/thumb。 */
+function storyboardVttName(url: string): string {
+  const path: string = url.split('?')[0].split('#')[0];
+  const slash: number = path.lastIndexOf('/');
+  const base: string = slash >= 0 ? path.substring(slash + 1) : path;
+  if (!/\.vtt$/i.test(base)) {
+    return '';
+  }
+  const stem: string = base.substring(0, base.length - 4).toLowerCase();
+  if (stem === 'preview' || stem.includes('storyboard') || stem.includes('thumb')) {
+    return base;
+  }
+  return '';
+}
+
 /** 是否为 HLS 初始化分片：init-*.mp4 / init.mp4（fMP4 清单的初始化分片，只含编码器信息，几 KB），
  *  不是能播的视频，抓取结果里不要出现它。 */
 function isHlsInitSegment(link: GrabbedLink): boolean {
@@ -4669,6 +4687,13 @@ export struct BrowserLite {
         const selectedUrls: Set<string> = new Set(links.map((l: GrabbedLink) => l.url));
         for (const sub of this.foundMediaLinks) {
           if (!isSubtitleLink(sub) || selectedUrls.has(sub.url)) {
+            continue;
+          }
+          // r524：故事板型 VTT 不是对白字幕，自动随片不建任务（只拦自动路径；
+          // 抓取弹窗里用户手动勾选的候选不经此处、照旧不拦）。
+          const storyboardName: string = storyboardVttName(sub.url);
+          if (storyboardName.length > 0) {
+            logInfo(`字幕随片下载：跳过预览故事板（非对白字幕）：${storyboardName}`);
             continue;
           }
           const ext: string = subtitleExtOf(sub.url);

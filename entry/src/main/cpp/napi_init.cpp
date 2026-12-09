@@ -523,6 +523,16 @@ napi_value CancelAria2Download(napi_env env, napi_callback_info info) {
   return undefined;
 }
 
+/** r515：TLS 指纹整形结论串 getTlsShapingInfo()，同步调用、返回字符串。
+ *  native 侧在首次 Aria2 初始化前写好结论（OPENSSL_CONF 是否设上、目标参数、
+ *  OpenSSL 版本），ArkTS 在首次 Aria2 调用后取来打一行日志判读。 */
+napi_value GetTlsShapingInfo(napi_env env, napi_callback_info /* info */) {
+  napi_value result = nullptr;
+  const char *info = aria2_tls_shaping_info();
+  napi_create_string_utf8(env, info ? info : "", NAPI_AUTO_LENGTH, &result);
+  return result;
+}
+
 /** r157：设置 native 里程碑追踪文件路径（同步调用，不返回 Promise）。 */
 napi_value SetTracePath(napi_env env, napi_callback_info info) {
   size_t argc = 1;
@@ -548,6 +558,7 @@ napi_value Init(napi_env env, napi_value exports) {
     {"downloadAria2", nullptr, DownloadAria2, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"downloadAria2Batch", nullptr, DownloadAria2Batch, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"cancelAria2Download", nullptr, CancelAria2Download, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"getTlsShapingInfo", nullptr, GetTlsShapingInfo, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"setTracePath", nullptr, SetTracePath, nullptr, nullptr, nullptr, napi_default, nullptr},
   };
   napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);

@@ -12,6 +12,8 @@ export const downloadAria2: (url: string, outPath: string, headers: string, rang
   cancelKey?: string) => Promise<void>;
 /** r456：按取消键中断在途 Aria2 下载（同步、立即返回；没有同键下载在跑时是空操作）。 */
 export const cancelAria2Download: (cancelKey: string) => void;
+/** r515：TLS 指纹整形结论串（同步）：OPENSSL_CONF 是否已在 Aria2 初始化前设好、目标参数、进程内 OpenSSL 版本。 */
+export const getTlsShapingInfo: () => string;
 /** r463：Aria2 单会话批量下载（HLS 分片用）：四个等长字符串数组（url/输出路径/请求头串/Range）下标对齐，
  *  resolve 的是逐项结果 JSON 数组字符串：[{"i":0,"ok":true,"bytes":123,"cancelled":false,"err":""}, ...]；
  *  onProgress 多带项下标 (index, completed, total)；cancelKey 语义同 downloadAria2。 */

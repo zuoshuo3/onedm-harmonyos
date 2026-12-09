@@ -31,7 +31,8 @@ import util from '@ohos.util';
 import { BusinessError } from '@ohos.base';
 import { logInfo, logWarn } from '../utils/Logger';
 import { WebViewFetcher } from './WebViewFetcher';
-import { isWebViewUnavailableError, ERR_WEBVIEW_UNAVAILABLE } from '../utils/HttpClient';
+import { SniffHost } from './SniffHost';
+import { isWebViewUnavailableError, makeWebViewUnavailableError } from '../utils/HttpClient';
 
 interface CdpTarget {
   url: string;
@@ -60,6 +61,11 @@ export class CdpFetcher {
   private static debuggingEnabled: boolean = false;
   private static ws: webSocket.WebSocket | null = null;
   private static wsConnected: boolean = false;
+  /** r519：当前这条 WS 连的是宿主页（true）还是浏览器页（false）——两种目标
+   * 不能共用一条连接，模式不同时先断开再连目标页（引擎串行，切换时无在途取流）。 */
+  private static connectedToHost: boolean = false;
+  /** r519：因切换目标主动关连接时置位，close 回调据此跳过 failAllPending。 */
+  private static intentionalClose: boolean = false;
   private static connecting: Promise<boolean> | null = null;
   private static nextMsgId: number = 1;
   private static pendingCommands: Map<number, PendingCommand> = new Map<number, PendingCommand>();
@@ -90,18 +96,38 @@ export class CdpFetcher {
     return CdpFetcher.debuggingEnabled && WebViewFetcher.hasWebController();
   }
 
+  /** r519：调试已开且宿主 Web 在，宿主 CDP 级才值得试。 */
+  static isHostAvailable(): boolean {
+    return CdpFetcher.debuggingEnabled && SniffHost.hasController();
+  }
+
   /** 用 CDP 拉二进制（.ts 分片/密钥）。 */
   static async fetchArrayBuffer(url: string, referer: string): Promise<ArrayBuffer> {
+    return await CdpFetcher.fetchArrayBufferMode(url, referer, false);
+  }
+
+  /**
+   * r519：用 CDP 在宿主页上下文里拉二进制（清单宿主链的 CDP 级）——目标锁定
+   * 宿主页（#odh518 标记）、触发 JS 在宿主控制器上跑，其余与浏览器页模式
+   * 同口径（嵌套页 Referer、隐藏 <video> 媒体加载触发、getResponseBody 读体）。
+   */
+  static async fetchArrayBufferViaHost(url: string, referer: string): Promise<ArrayBuffer> {
+    return await CdpFetcher.fetchArrayBufferMode(url, referer, true);
+  }
+
+  private static async fetchArrayBufferMode(url: string, referer: string,
+    hostMode: boolean): Promise<ArrayBuffer> {
     if (!CdpFetcher.debuggingEnabled) {
       throw new Error('CDP 调试未开启');
     }
-    const c: webview.WebviewController | null = WebViewFetcher.getWebController();
+    const c: webview.WebviewController | null = hostMode ?
+      SniffHost.getController() : WebViewFetcher.getWebController();
     if (!c) {
-      throw new Error('WebView 未就绪');
+      throw new Error(hostMode ? '宿主 Web 未挂载' : 'WebView 未就绪');
     }
-    const ok: boolean = await CdpFetcher.ensureConnected(referer);
+    const ok: boolean = await CdpFetcher.ensureConnected(referer, hostMode);
     if (!ok) {
-      throw new Error('CDP 连接失败');
+      throw new Error(hostMode ? 'CDP（宿主）连接失败' : 'CDP 连接失败');
     }
     // r245：找播放器嵌套页地址当 Referer。CDN 按 Referer 做防盗链：播放器发请求时
     // Referer 是嵌套页地址，我方之前带的是主页面地址，所以连 <video> 媒体加载也被 403
@@ -147,13 +173,14 @@ export class CdpFetcher {
         c.runJavaScript(js).then(() => {
           logInfo(`CDP 已触发媒体加载: ${url.substring(0, 80)}`);
         }).catch((e: Error) => {
+          // r519：分离类错误按应用真实前后台打标记（真后台才 WEBVIEW_UNAVAILABLE）
           CdpFetcher.failPending(url, isWebViewUnavailableError(e.message) ?
-            new Error(`${ERR_WEBVIEW_UNAVAILABLE}: 应用在后台，浏览器组件已分离`) : e);
+            makeWebViewUnavailableError(WebViewFetcher.isAppForeground()) : e);
         });
       } catch (e) {
         const msg: string = (e as Error).message;
         CdpFetcher.failPending(url, isWebViewUnavailableError(msg) ?
-          new Error(`${ERR_WEBVIEW_UNAVAILABLE}: 应用在后台，浏览器组件已分离`) : (e as Error));
+          makeWebViewUnavailableError(WebViewFetcher.isAppForeground()) : (e as Error));
       }
     });
   }
@@ -164,10 +191,17 @@ export class CdpFetcher {
     return new util.TextDecoder().decodeToString(new Uint8Array(buf));
   }
 
+  /** r519：用 CDP 在宿主页上下文里拉文本（.m3u8 清单，清单宿主链的 CDP 级）。 */
+  static async fetchTextViaHost(url: string, referer: string): Promise<string> {
+    const buf: ArrayBuffer = await CdpFetcher.fetchArrayBufferViaHost(url, referer);
+    return new util.TextDecoder().decodeToString(new Uint8Array(buf));
+  }
+
   /**
    * 找播放器嵌套页（iframe）的地址：页面里 src 含 embed 的那个 iframe。
    * 找不到返回 ''。runJavaScript 的返回值是 JSON 编码的字符串（带引号、转义），按
    * NavWebFetcher 的做法解码；不用 JSON.parse（ArkTS 禁 unknown）。
+   * r519：控制器由调用方给（浏览器页或宿主页），在哪个页面触发就在哪个页面找。
    */
   private static async findEmbedReferer(c: webview.WebviewController): Promise<string> {
     const js: string = '(function(){try{' +
@@ -225,28 +259,57 @@ export class CdpFetcher {
     });
   }
 
-  /** 已连就复用；正在连就等那一次；否则新连一次。 */
-  private static async ensureConnected(referer: string): Promise<boolean> {
-    if (CdpFetcher.wsConnected && CdpFetcher.ws) {
+  /**
+   * 已连就复用；正在连就等那一次；否则新连一次。
+   * r519：连接分浏览器页/宿主页两种目标——已连的连接目标模式与本次不同时，
+   * 先断开再连新目标（两种页面不能共用一条 WS）。有在途取流/命令时不切换，
+   * 本级按连接失败处理（引擎串行，正常不会撞上）。
+   */
+  private static async ensureConnected(referer: string, hostMode: boolean): Promise<boolean> {
+    if (CdpFetcher.wsConnected && CdpFetcher.ws &&
+      CdpFetcher.connectedToHost === hostMode) {
       return true;
     }
     if (CdpFetcher.connecting) {
-      return await CdpFetcher.connecting;
+      const waited: boolean = await CdpFetcher.connecting;
+      if (waited && CdpFetcher.connectedToHost === hostMode) {
+        return true;
+      }
+      // 等到的连接是另一种目标：继续往下断开重连
     }
-    CdpFetcher.connecting = CdpFetcher.connect(referer);
+    if (CdpFetcher.wsConnected && CdpFetcher.ws) {
+      if (CdpFetcher.pendingFetches.size > 0 || CdpFetcher.pendingCommands.size > 0) {
+        logWarn('CDP：切换目标时仍有在途取流，本级先按连接失败处理');
+        return false;
+      }
+      logInfo(`CDP：切换连接目标（${CdpFetcher.connectedToHost ? '宿主页' : '浏览器页'} → ${hostMode ? '宿主页' : '浏览器页'}）`);
+      CdpFetcher.intentionalClose = true;
+      const old: webSocket.WebSocket = CdpFetcher.ws;
+      CdpFetcher.ws = null;
+      CdpFetcher.wsConnected = false;
+      CdpFetcher.connectedToHost = false;
+      try {
+        await old.close();
+      } catch (e) {
+        // 关不掉也继续重连
+      }
+      CdpFetcher.intentionalClose = false;
+    }
+    CdpFetcher.connecting = CdpFetcher.connect(referer, hostMode);
     const ok: boolean = await CdpFetcher.connecting;
     CdpFetcher.connecting = null;
     return ok;
   }
 
   /** 列目标、挑页面、连 WebSocket、开 Network 域。 */
-  private static async connect(referer: string): Promise<boolean> {
+  private static async connect(referer: string, hostMode: boolean): Promise<boolean> {
     try {
       const targets: CdpTarget[] = await CdpFetcher.listTargets();
       logInfo(`CDP 目标列表: ${targets.length} 个页面`);
-      const target: CdpTarget | null = CdpFetcher.pickTarget(targets, referer);
+      const target: CdpTarget | null = hostMode ?
+        CdpFetcher.pickHostTarget(targets) : CdpFetcher.pickTarget(targets, referer);
       if (!target) {
-        logWarn('CDP：没有可用的页面目标');
+        logWarn(hostMode ? 'CDP（宿主）：目标列表里没有宿主页' : 'CDP：没有可用的页面目标');
         return false;
       }
       logInfo(`CDP 选目标: ${target.url.substring(0, 100)}`);
@@ -274,11 +337,16 @@ export class CdpFetcher {
       ws.on('close', () => {
         CdpFetcher.wsConnected = false;
         CdpFetcher.ws = null;
-        CdpFetcher.failAllPending(new Error('CDP 连接已断开'));
+        CdpFetcher.connectedToHost = false;
+        // r519：切换目标时的主动关闭不算断线，别把（本应为空的）等待者误杀
+        if (!CdpFetcher.intentionalClose) {
+          CdpFetcher.failAllPending(new Error('CDP 连接已断开'));
+        }
       });
       ws.on('error', () => {
         CdpFetcher.wsConnected = false;
         CdpFetcher.ws = null;
+        CdpFetcher.connectedToHost = false;
         CdpFetcher.failAllPending(new Error('CDP 连接出错'));
       });
       // r240：等 WebSocket 真正打开（open 事件）再发命令。connect() 的 Promise 可能在
@@ -305,6 +373,7 @@ export class CdpFetcher {
       logInfo('CDP WebSocket 已打开');
       CdpFetcher.ws = ws;
       CdpFetcher.wsConnected = true;
+      CdpFetcher.connectedToHost = hostMode;
       await CdpFetcher.sendCommand('Network.enable', '');
       logInfo(`CDP 已连接: ${target.url.substring(0, 100)}`);
       return true;
@@ -312,6 +381,7 @@ export class CdpFetcher {
       logWarn(`CDP 连接失败: ${(e as Error).message}`);
       CdpFetcher.wsConnected = false;
       CdpFetcher.ws = null;
+      CdpFetcher.connectedToHost = false;
       return false;
     }
   }
@@ -358,6 +428,8 @@ export class CdpFetcher {
   /**
    * 挑目标：优先 URL 里含 Referer 域名的页面（就是主 WebView 正在看的视频页，
    * 页面 fetch 的 Referer 才对）；没有就取第一个页面。
+   * r519：带 #odh518 标记的是宿主页，浏览器页模式一律跳过——宿主页与浏览器
+   * 页可能同开一个视频页（URL 只差片段），按域名匹配会误连宿主。
    */
   private static pickTarget(targets: CdpTarget[], referer: string): CdpTarget | null {
     if (targets.length === 0) {
@@ -370,12 +442,45 @@ export class CdpFetcher {
     }
     if (host.length > 0) {
       for (let i: number = 0; i < targets.length; i++) {
+        if (targets[i].url.indexOf(SniffHost.URL_MARK) >= 0) {
+          continue;
+        }
         if (targets[i].url.indexOf(host) >= 0) {
           return targets[i];
         }
       }
     }
-    return targets[0];
+    for (let i: number = 0; i < targets.length; i++) {
+      if (targets[i].url.indexOf(SniffHost.URL_MARK) < 0) {
+        return targets[i];
+      }
+    }
+    return null;
+  }
+
+  /**
+   * r519：挑宿主目标——先认 URL 里的 #odh518 片段标记；没有标记时退而认
+   * 「与宿主当前页 URL 去片段后相同」的那个目标；都没有返回 null（本级失败，
+   * 不许误连用户的浏览器页）。
+   */
+  private static pickHostTarget(targets: CdpTarget[]): CdpTarget | null {
+    for (let i: number = 0; i < targets.length; i++) {
+      if (targets[i].url.indexOf(SniffHost.URL_MARK) >= 0) {
+        logInfo('CDP（宿主）：目标已锁定（URL 片段标记）');
+        return targets[i];
+      }
+    }
+    const cur: string = SniffHost.currentUrl();
+    if (cur.length > 0) {
+      const bare: string = CdpFetcher.stripQuery(cur);
+      for (let i: number = 0; i < targets.length; i++) {
+        if (CdpFetcher.stripQuery(targets[i].url) === bare) {
+          logInfo('CDP（宿主）：目标已锁定（当前页 URL 对照）');
+          return targets[i];
+        }
+      }
+    }
+    return null;
   }
 
   /** 发一条 CDP 命令，等结果（整条 JSON 消息原样回给调用方，由调用方提字段）。 */

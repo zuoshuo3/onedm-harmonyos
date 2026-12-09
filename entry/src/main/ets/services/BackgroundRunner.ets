@@ -46,6 +46,24 @@ export class BackgroundRunner {
       BackgroundRunner.running = true;
       logInfo('已申请后台数据传输常驻任务');
     } catch (e) {
+      // r524：申请失败先查实情——旁听会话的合并长时任务（dataTransfer +
+      // audioPlayback）在持时，本侧再申请必撞 9800005，但数据传输保活其实
+      // 已被合并任务覆盖：查到在持任务含 dataTransfer 即视为已申请，
+      // 置标志、不报警、不弹 Toast（合并任务的释放/降级由保活侧负责）。
+      let covered: boolean = false;
+      try {
+        const infos: backgroundTaskManager.ContinuousTaskInfo[] =
+          await backgroundTaskManager.getAllContinuousTasks(context);
+        covered = infos.some((info: backgroundTaskManager.ContinuousTaskInfo) =>
+          info.backgroundModes.includes('dataTransfer'));
+      } catch (qe) {
+        covered = false;
+      }
+      if (covered) {
+        BackgroundRunner.running = true;
+        logInfo('后台常驻：已有合并长时任务覆盖数据传输（旁听保活在持），视为已申请');
+        return;
+      }
       // 申请失败必须让用户看见（之前只写日志，失败了也看不出来，后台一退就停下载）
       const msg: string = (e as Error).message;
       logWarn(`申请后台常驻任务失败: ${msg}`);
@@ -57,6 +75,22 @@ export class BackgroundRunner {
   static async stop(context: common.Context): Promise<void> {
     if (!BackgroundRunner.running) {
       return;
+    }
+    // r524（已知边界窗口收口）：无 id 形式会把本应用全部长时任务一并停掉——
+    // 若在持任务模式含 audioPlayback，说明旁听会话的合并任务正靠它保活：
+    // 暂缓释放、标志保留，待会话结束由保活侧降级/释放后，下一次 stop 再收口。
+    // 查询失败不拦原有释放口径。
+    try {
+      const infos: backgroundTaskManager.ContinuousTaskInfo[] =
+        await backgroundTaskManager.getAllContinuousTasks(context);
+      const sniffHeld: boolean = infos.some((info: backgroundTaskManager.ContinuousTaskInfo) =>
+        info.backgroundModes.includes('audioPlayback'));
+      if (sniffHeld) {
+        logInfo('暂缓释放后台常驻任务：旁听合并任务（audioPlayback）在持，会话结束时由保活侧处理');
+        return;
+      }
+    } catch (qe) {
+      // 查询失败照旧释放
     }
     try {
       await backgroundTaskManager.stopBackgroundRunning(context);

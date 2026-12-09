@@ -37,3 +37,14 @@ target_link_libraries(entry PUBLIC
   z
   m
 )
+
+# r530：uTLS 指纹探针桥（独立库 libutlsprobe.so，源文件为新增的
+# utls_probe_bridge.cpp；运行时 dlopen 同包 entry/libs 里的 libfetcher.so，
+# 与 libentry.so 无链接关系。仅追加登记，既有条目未动）
+add_library(utlsprobe SHARED
+  utls_probe_bridge.cpp
+)
+
+target_link_libraries(utlsprobe PUBLIC
+  libace_napi.z.so
+)

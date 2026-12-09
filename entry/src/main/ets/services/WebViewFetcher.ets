@@ -17,7 +17,59 @@
 import webview from '@ohos.web.webview';
 import util from '@ohos.util';
 import { logInfo, logWarn } from '../utils/Logger';
-import { isWebViewUnavailableError, ERR_WEBVIEW_UNAVAILABLE } from '../utils/HttpClient';
+import { isWebViewUnavailableError, makeWebViewUnavailableError } from '../utils/HttpClient';
+import { SniffHost } from './SniffHost';
+
+/**
+ * r519：宿主页专用的拉流函数定义。浏览器页的 window.__onedmWebFetch 来自
+ * BrowserLite 注入的 SNIFF_SCRIPT（宿主页没有那套注入），这里给宿主页单独
+ * 备一份同口径定义：原生 fetch、credentials 用 same-origin、带头拉失败时
+ * 裸拉一次、ArrayBuffer 转 base64 按 32KB 一截经 JSInterface 推回——与
+ * SNIFF_SCRIPT 里的原版逐项一致，只是宿主页没有被包装过的 fetch，
+ * window.fetch 即原生。宿主 Web 组件注册了同名 JSInterface 桥
+ * （components/SniffHostWeb.ets），回调仍进本类的 onWebFetchChunk。
+ */
+const HOST_FETCH_SCRIPT: string = `(function () {
+  if (typeof window.__onedmWebFetch === 'function') return;
+  window.__onedmWebFetch = function (id, url, headersJson) {
+    var headers = {};
+    try { headers = JSON.parse(headersJson); } catch (e) {}
+    var doFetch = window.__onedmOrigFetch || window.fetch;
+    function tryFetch(hdrs) {
+      return doFetch(url, { headers: hdrs, credentials: 'same-origin' });
+    }
+    tryFetch(headers)
+      .catch(function (e) {
+        return tryFetch({});
+      })
+      .then(function (r) {
+        if (!r.ok) { throw new Error('HTTP ' + r.status); }
+        return r.arrayBuffer();
+      })
+      .then(function (buf) {
+        var bytes = new Uint8Array(buf);
+        var CHUNK = 32768;
+        if (bytes.length === 0) {
+          try { JSInterface.onWebFetchChunk(id, '', true); } catch (e) {}
+          return;
+        }
+        for (var i = 0; i < bytes.length; i += CHUNK) {
+          var end = Math.min(i + CHUNK, bytes.length);
+          var slice = bytes.subarray(i, end);
+          var binary = '';
+          var APPLY = 0x8000;
+          for (var k = 0; k < slice.length; k += APPLY) {
+            binary += String.fromCharCode.apply(null, slice.subarray(k, Math.min(k + APPLY, slice.length)));
+          }
+          var b64 = btoa(binary);
+          try { JSInterface.onWebFetchChunk(id, b64, end >= bytes.length); } catch (e) {}
+        }
+      })
+      .catch(function (e) {
+        try { JSInterface.onWebFetchError(id, (e && e.message) ? e.message : String(e)); } catch (e2) {}
+      });
+  };
+})();`;
 
 interface PendingFetch {
   resolve: (buf: ArrayBuffer) => void;
@@ -42,6 +94,132 @@ export class WebViewFetcher {
     return WebViewFetcher.webController !== null;
   }
 
+  // ---- r515：回前台续传竞态的等待机制 ----
+  // 现象（2026-12-05 10:36 真机日志）：EntryAbility.onForeground 一响，
+  // DownloadEngine 立刻续传被暂停的任务，但 BrowserLite 的 Web 组件重新挂载
+  // （onControllerAttached）滞后于它——浏览器上下文链整批瞬间以
+  // WEBVIEW_UNAVAILABLE 失败、任务随即又被暂停。控制器引用非空 ≠ 可用：
+  // 分离期间 runJavaScript 抛 Init error（见 fetchArrayBuffer 的 r231 注）。
+  // 解法：通道入口先 probeAttached 探活；前台但未就绪时有界等待（500ms 一探），
+  // 等到再开拉。真后台（appForeground=false）不等待、立即按原口径失败暂停。
+  /** 应用是否在前台（EntryAbility 的 onForeground/onBackground 喂进来；进程启动默认前台）。 */
+  private static appForeground: boolean = true;
+  /** 最近一次“等满上限仍未就绪”的时刻：给整批分片的逐片入口做备忘，别逐片重复等满。 */
+  private static lastWaitGaveUpAt: number = 0;
+  /** 正在进行的一次等待（并发入口共用同一次等待，别重复打日志/重复探测）。 */
+  private static waitInFlight: Promise<boolean> | null = null;
+  private static readonly WAIT_POLL_MS: number = 500;
+  private static readonly WAIT_GIVEUP_MEMO_MS: number = 20000;
+  private static readonly PROBE_TIMEOUT_MS: number = 1500;
+
+  static setAppForeground(f: boolean): void {
+    WebViewFetcher.appForeground = f;
+  }
+
+  static isAppForeground(): boolean {
+    return WebViewFetcher.appForeground;
+  }
+
+  // ---- r523：浏览器页「在不在」的同步信号 ----
+  // probeAttached 是异步探针且判读宽松（非「不可用类」错误一律算在场），
+  // 页面刚被弹出的瞬间组件销毁还没落定，探针会回阳性——r522 真机：任务
+  // 启动后 1 秒内回首页，清单独链分流误判浏览器页还在，掉进已销毁的
+  // 浏览器页白等 30 秒。导航栈状态是同步事实：MainTabs 的
+  // BrowserDestination 在目标页 onShown 时置 true、onHidden /
+  // aboutToDisappear 时置 false，fetchPlaylistText 的场景分流先看它、
+  // 再看探针。默认 false：从没打开过浏览器就是不在（走宿主链正是对的）。
+  private static browserPagePresent: boolean = false;
+
+  static setBrowserPagePresent(f: boolean): void {
+    WebViewFetcher.browserPagePresent = f;
+  }
+
+  static isBrowserPagePresent(): boolean {
+    return WebViewFetcher.browserPagePresent;
+  }
+
+  private static sleepMs(ms: number): Promise<void> {
+    return new Promise<void>((resolve: () => void) => {
+      setTimeout(resolve, ms);
+    });
+  }
+
+  /**
+   * 探针：控制器在、且还关联着 Web 组件才算就绪。用一次无副作用的
+   * runJavaScript('0') 探活：分离时它以 Init error 拒绝（r231）；超时未回
+   * 也算未就绪；其余任何响应（成功或无关错误）说明控制器已经能干活。
+   */
+  static probeAttached(): Promise<boolean> {
+    const c: webview.WebviewController | null = WebViewFetcher.webController;
+    if (!c) {
+      return Promise.resolve(false);
+    }
+    let probe: Promise<boolean>;
+    try {
+      probe = c.runJavaScript('0').then(
+        (): boolean => true,
+        (e: Error): boolean => !isWebViewUnavailableError(e.message ?? ''));
+    } catch (e) {
+      return Promise.resolve(!isWebViewUnavailableError((e as Error).message ?? ''));
+    }
+    const timeout: Promise<boolean> = new Promise<boolean>((resolve: (v: boolean) => void) => {
+      setTimeout(() => resolve(false), WebViewFetcher.PROBE_TIMEOUT_MS);
+    });
+    return Promise.race([probe, timeout]);
+  }
+
+  /**
+   * 等 WebView 就绪（回前台后重新挂载）。已就绪立即返回 true；
+   * 应用在后台直接返回 false（不拖慢后台暂停口径）；前台未就绪才进等待循环，
+   * 每 500ms 探一次、上限 maxWaitMs；等待中切后台立即放弃。
+   * 等满过一次后 WAIT_GIVEUP_MEMO_MS 内直接返回 false（备忘，避免整批逐片重复等满）。
+   */
+  static async waitUntilReady(maxWaitMs: number): Promise<boolean> {
+    const inFlight: Promise<boolean> | null = WebViewFetcher.waitInFlight;
+    if (inFlight) {
+      return inFlight;
+    }
+    const p: Promise<boolean> = WebViewFetcher.doWaitUntilReady(maxWaitMs);
+    WebViewFetcher.waitInFlight = p;
+    try {
+      return await p;
+    } finally {
+      if (WebViewFetcher.waitInFlight === p) {
+        WebViewFetcher.waitInFlight = null;
+      }
+    }
+  }
+
+  private static async doWaitUntilReady(maxWaitMs: number): Promise<boolean> {
+    if (await WebViewFetcher.probeAttached()) {
+      WebViewFetcher.lastWaitGaveUpAt = 0;
+      return true;
+    }
+    if (!WebViewFetcher.appForeground) {
+      return false;
+    }
+    if (Date.now() - WebViewFetcher.lastWaitGaveUpAt < WebViewFetcher.WAIT_GIVEUP_MEMO_MS) {
+      return false;
+    }
+    logInfo(`等待 WebView 重新挂载（上限 ${Math.round(maxWaitMs / 1000)} 秒）`);
+    const deadline: number = Date.now() + maxWaitMs;
+    while (Date.now() < deadline) {
+      await WebViewFetcher.sleepMs(WebViewFetcher.WAIT_POLL_MS);
+      if (!WebViewFetcher.appForeground) {
+        logWarn('等待 WebView 挂载期间应用切到后台，停止等待（按原口径暂停）');
+        return false;
+      }
+      if (await WebViewFetcher.probeAttached()) {
+        WebViewFetcher.lastWaitGaveUpAt = 0;
+        logInfo('WebView 已重新挂载，继续下载');
+        return true;
+      }
+    }
+    WebViewFetcher.lastWaitGaveUpAt = Date.now();
+    logWarn('等待 WebView 重新挂载超时，仍不可用');
+    return false;
+  }
+
   /** r229：WebViewDownloader 用浏览器下载机制拉 HLS 分片，需要拿到 controller。 */
   static getWebController(): webview.WebviewController | null {
     return WebViewFetcher.webController;
@@ -58,6 +236,52 @@ export class WebViewFetcher {
     if (!c) {
       return Promise.reject(new Error('WebView 未就绪'));
     }
+    return WebViewFetcher.fetchWithController(c, url, headers, onProgress);
+  }
+
+  /** 用 WebView 的 fetch 拉文本（m3u8 清单）。 */
+  static async fetchText(url: string, headers?: Record<string, string>): Promise<string> {
+    const buf: ArrayBuffer = await WebViewFetcher.fetchArrayBuffer(url, headers);
+    return new util.TextDecoder().decodeToString(new Uint8Array(buf));
+  }
+
+  /**
+   * r519：用宿主 Web 的 fetch 拉文本（清单宿主链的一级）。宿主页没有浏览器页
+   * 的 SNIFF_SCRIPT 注入，先探 window.__onedmWebFetch 在不在，不在就把
+   * HOST_FETCH_SCRIPT 注入一次再拉。宿主控制器未挂载/页面未就绪时以普通
+   * 错误失败（不打 WEBVIEW_UNAVAILABLE——人在前台、不是后台分离）。
+   * 调用前宿主须已载入任务来源页（页面上下文决定 Referer/Cookie 语义，
+   * 与抓取时浏览器页拉到正文的那次同条件）。
+   */
+  static async fetchTextViaHost(url: string, headers?: Record<string, string>): Promise<string> {
+    const c: webview.WebviewController | null = SniffHost.getController();
+    if (!c) {
+      throw new Error('宿主 Web 未挂载');
+    }
+    await WebViewFetcher.ensureHostFetchHelper(c);
+    const buf: ArrayBuffer = await WebViewFetcher.fetchWithController(c, url, headers, undefined);
+    return new util.TextDecoder().decodeToString(new Uint8Array(buf));
+  }
+
+  /** 宿主页里没有 __onedmWebFetch 就注入 HOST_FETCH_SCRIPT（幂等，脚本自带守卫）。 */
+  private static async ensureHostFetchHelper(c: webview.WebviewController): Promise<void> {
+    let has: string = '';
+    try {
+      has = await c.runJavaScript('(typeof window.__onedmWebFetch === \'function\')');
+    } catch (e) {
+      throw new Error(`宿主页面不可用: ${(e as Error).message}`);
+    }
+    if (has.indexOf('true') >= 0) {
+      return;
+    }
+    await c.runJavaScript(HOST_FETCH_SCRIPT);
+    logInfo('WebView 拉流（宿主）：已向宿主页注入拉流函数');
+  }
+
+  /** 在指定控制器（浏览器页或宿主页）的页面上下文里跑 __onedmWebFetch 拉二进制。 */
+  private static fetchWithController(c: webview.WebviewController, url: string,
+    headers?: Record<string, string>,
+    onProgress?: (received: number) => void): Promise<ArrayBuffer> {
     return new Promise<ArrayBuffer>((resolve: (buf: ArrayBuffer) => void,
       reject: (err: Error) => void) => {
       const id: number = WebViewFetcher.nextId++;
@@ -78,10 +302,12 @@ export class WebViewFetcher {
           if (p) {
             WebViewFetcher.pending.delete(id);
             clearTimeout(p.timer);
-            // r231：控制器已和 Web 组件分离（runJavaScript 抛 Init error）时
-            // 统一打上标记，让上层暂停任务、回到前台自动续传，而不是当成普通失败。
+            // r231/r519：控制器已和 Web 组件分离（runJavaScript 抛 Init error）时
+            // 统一打标记——但标记按应用真实前后台分（makeWebViewUnavailableError）：
+            // 真后台才是 WEBVIEW_UNAVAILABLE（上层暂停、回前台续传）；前台切页
+            // 弹出浏览器页造成的是 WEBVIEW_DETACHED（普通失败，不误报后台）。
             p.reject(isWebViewUnavailableError(e.message) ?
-              new Error(`${ERR_WEBVIEW_UNAVAILABLE}: 应用在后台，浏览器组件已分离`) : e);
+              makeWebViewUnavailableError(WebViewFetcher.appForeground) : e);
           }
         });
       } catch (e) {
@@ -91,16 +317,10 @@ export class WebViewFetcher {
           clearTimeout(p.timer);
           const msg: string = (e as Error).message;
           p.reject(isWebViewUnavailableError(msg) ?
-            new Error(`${ERR_WEBVIEW_UNAVAILABLE}: 应用在后台，浏览器组件已分离`) : (e as Error));
+            makeWebViewUnavailableError(WebViewFetcher.appForeground) : (e as Error));
         }
       }
     });
-  }
-
-  /** 用 WebView 的 fetch 拉文本（m3u8 清单）。 */
-  static async fetchText(url: string, headers?: Record<string, string>): Promise<string> {
-    const buf: ArrayBuffer = await WebViewFetcher.fetchArrayBuffer(url, headers);
-    return new util.TextDecoder().decodeToString(new Uint8Array(buf));
   }
 
   /** JS 桥回调：收到一截 base64 分片；isLast 为 true 时拼起来解码并兑现。 */

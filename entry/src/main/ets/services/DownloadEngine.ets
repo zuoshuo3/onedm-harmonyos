@@ -20,7 +20,8 @@ import fs from '@ohos.file.fs';
 import connection from '@ohos.net.connection';
 import { DownloadTaskInfo, ProgressEvent, SegmentInfo, SegmentStatus, TaskStatus } from '../models/DownloadTask';
 import { DownloadStore } from './DownloadStore';
-import { HlsDownloader } from './HlsDownloader';
+import { HlsDownloader, ERR_HOST_BUSY } from './HlsDownloader';
+import { SniffBackgroundKeepAlive } from './SniffBackgroundKeepAlive';
 import { SettingsStore } from './SettingsStore';
 import { SpeedLimiter } from './SpeedLimiter';
 import { DownloadNotifier } from './DownloadNotifier';
@@ -86,6 +87,11 @@ export class DownloadEngine {
   // 有下载登记，无运行在跑时按它取消也只是 native 侧空操作（同 HLS 口径）。
   private directRunKeys: Map<string, string> = new Map<string, string>();
   private directRunCounter: number = 0;
+  /** r521：宿主占用等待的代次（任务id → 已连续等待次数）。兼作退避计数与
+   * 延后重跑定时器的防伪令牌：等待期间用户暂停/手动开始/任务真失败都会
+   * 让代次失效（删除或递增），定时器到点先对代次再重跑，防复活错任务。
+   * 任务真正跑完一轮（runOnce 正常返回）或落真失败时清零。 */
+  private hostBusyWaits: Map<string, number> = new Map<string, number>();
   /** r491：定时开始检查的定时器（init 后常驻，30 秒一轮）与防重入标记 */
   private scheduleTimer: number = -1;
   private scheduleChecking: boolean = false;
@@ -134,6 +140,9 @@ export class DownloadEngine {
       return;
     }
     this.context = context;
+    // r522：旁听后台保活（AVSession + AUDIO_PLAYBACK 长时任务）需要应用
+    // 上下文——与 BackgroundRunner 共用引擎这一个，在此一并绑定给保活服务
+    SniffBackgroundKeepAlive.bindContext(context);
     this.store = DownloadStore.getInstance();
     await this.store.init(context);
     // 列表不读清单正文（省内存），HLS 任务启动前再按 id 补读
@@ -857,12 +866,15 @@ export class DownloadEngine {
    * 跑一次下载，并处理两类可自动恢复的错误：
    * - 远端文件变了（REMOTE_CHANGED）：重置分段重下一次；
    * - 服务器不支持 Range（RANGE_UNSUPPORTED）：降级单次整文件下载。
-   * 另有一类「不是失败」的出口在此拦截：WEBVIEW_UNAVAILABLE（真后台，
-   * 暂停等回前台续传）——不落 FAILED、不耗重试次数。
+   * 另有两类「不是失败」的出口在此拦截：WEBVIEW_UNAVAILABLE（真后台，
+   * 暂停等回前台续传）与 HOST_BUSY（r521：宿主被旁听会话占用，暂停 +
+   * 退避延后重跑）——都不落 FAILED、不耗重试次数。
    */
   private async runTaskWithRecovery(task: DownloadTaskInfo): Promise<void> {
     try {
       await this.runOnce(task);
+      // r521：真跑完一轮，宿主占用等待的连续计数清零（下次再让行从头退避）
+      this.hostBusyWaits.delete(task.id);
       return;
     } catch (e) {
       // r216：别直接取 (e as Error).message——非 Error 对象或 message 是对象时，
@@ -891,6 +903,32 @@ export class DownloadEngine {
         logWarn(`应用在后台，WebView 不可用，已暂停（回到前台自动继续）: ${task.fileName}`);
         task.pausedByWebView = true;
         await this.onTaskPaused(task);
+        return;
+      }
+      // r521：宿主被另一个任务的旁听会话占用、清单宿主链让行——不是失败、
+      // 是等待：不落 FAILED、不耗 failCount，置暂停后按自动重试同款退避
+      // （基数取设置 retryIntervalSec、指数退避、上限 5 分钟）延后重跑；
+      // 会话结束宿主空出后，某一轮重跑自然能取到清单续下。判定只认
+      // HlsDownloader 抛的 ERR_HOST_BUSY 前缀；与上面的 WEBVIEW_UNAVAILABLE
+      // 严格分开——不设 pausedByWebView、回前台续传逻辑不会误拉它，它的
+      // 重跑只由这里的定时器按代次对账触发。
+      if (msg.startsWith(ERR_HOST_BUSY)) {
+        const gen: number = (this.hostBusyWaits.get(task.id) ?? 0) + 1;
+        this.hostBusyWaits.set(task.id, gen);
+        const wSettings: SettingsStore = SettingsStore.getInstance();
+        const wBaseSec: number = Math.max(5, wSettings.retryIntervalSec);
+        const wBackoff: number = Math.min(300, wBaseSec * Math.pow(2, Math.min(gen - 1, 4)));
+        logInfo(`宿主占用，等待中（不计失败）: ${task.fileName}，${wBackoff} 秒后重试（第 ${gen} 次等待）`);
+        await this.onTaskPaused(task);
+        setTimeout(() => {
+          const t: DownloadTaskInfo | undefined = this.tasks.get(task.id);
+          // 代次对得上（等待期间没被用户暂停/手动开始/删除）才重跑
+          if (t && t.status === TaskStatus.PAUSED && this.hostBusyWaits.get(task.id) === gen) {
+            this.startTask(task.id).catch((err: Error) => {
+              logWarn(`宿主等待重跑启动失败: ${err.message}`);
+            });
+          }
+        }, wBackoff * 1000);
         return;
       }
       if (msg.startsWith(ERR_RANGE_UNSUPPORTED) && task.segments.length > 0) {
@@ -1154,6 +1192,8 @@ export class DownloadEngine {
     }
     // r392：新的暂停操作作废之前记下的“收尾后继续”意图（最后一次操作为准）
     this.resumeRequested.delete(taskId);
+    // r521：用户手动暂停作废宿主占用等待的延后重跑（代次删除，定时器失效）
+    this.hostBusyWaits.delete(taskId);
     if (task.status === TaskStatus.QUEUED) {
       // 排队中：直接置暂停并叫醒排队循环
       this.pauseFlags.add(taskId);
@@ -1444,6 +1484,9 @@ export class DownloadEngine {
     this.speedHistoryAnchors.delete(taskId);
     this.flushSpeedHistory();
     SpeedLimiter.getInstance().clear(taskId);
+    // r535：HLS 的 browserOnly 落盘标记随任务删除一并清理（标记文件由
+    // HlsDownloader 自管，这里只调它的清理入口）
+    HlsDownloader.getInstance().clearPersistedBrowserOnlyMark(task);
     DownloadNotifier.getInstance().cancel(taskId).catch(() => {
       // 忽略
     });
@@ -1850,6 +1893,7 @@ export class DownloadEngine {
 
   private async onTaskFailed(task: DownloadTaskInfo, error: string): Promise<void> {
     task.sessionWaiting = false; // r473：收尾清会话等待标记
+    this.hostBusyWaits.delete(task.id); // r521：落真失败，宿主等待代次一并清掉
     if (this.pauseFlags.has(task.id) || this.cancelFlags.has(task.id)) {
       task.status = TaskStatus.PAUSED;
       task.errorMessage = '';

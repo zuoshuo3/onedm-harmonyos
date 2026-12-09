@@ -32,9 +32,34 @@ export const ERR_REMOTE_CHANGED: string = 'REMOTE_CHANGED';
  */
 export const ERR_WEBVIEW_UNAVAILABLE: string = 'WEBVIEW_UNAVAILABLE';
 
+/**
+ * r519：前台但浏览器页不在（用户回了首页/切了页签，BrowserLite 已弹出、其 Web
+ * 组件被销毁）时的 WebView 不可用标记。与 WEBVIEW_UNAVAILABLE 严格区分：
+ * 引擎只对 WEBVIEW_UNAVAILABLE 按「应用在后台」暂停任务；把前台切页误打成
+ * 后台标记，任务就会被误暂停、日志还误报「应用在后台」（2026-12-05 12:43
+ * 真机：用户在应用内按回首页，fetchPlaylistText 整链被误判后台而死）。
+ */
+export const ERR_WEBVIEW_DETACHED: string = 'WEBVIEW_DETACHED';
+
+/**
+ * r519：WebView 不可用错误的统一构造——按应用真实前后台状态决定标记：
+ * 真后台 → WEBVIEW_UNAVAILABLE（原口径：引擎暂停、回前台自动续传）；
+ * 前台但浏览器组件不可用 → WEBVIEW_DETACHED（普通失败，调用方走兜底/宿主链，
+ * 不许误报后台、不许按后台暂停）。appForeground 由调用方从
+ * WebViewFetcher.isAppForeground() 取（EntryAbility 的 onForeground/
+ * onBackground 喂的进程级状态，不再绑浏览器页控制器是否挂载）。
+ */
+export function makeWebViewUnavailableError(appForeground: boolean): Error {
+  if (appForeground) {
+    return new Error(`${ERR_WEBVIEW_DETACHED}: 浏览器页未打开，浏览器组件不可用（应用在前台）`);
+  }
+  return new Error(`${ERR_WEBVIEW_UNAVAILABLE}: 应用在后台，浏览器组件已分离`);
+}
+
 /** 是否是“WebView 不可用”错误（ArkWeb 控制器未关联 Web 组件，或已带上标记）。 */
 export function isWebViewUnavailableError(msg: string): boolean {
   return msg.startsWith(ERR_WEBVIEW_UNAVAILABLE) ||
+    msg.startsWith(ERR_WEBVIEW_DETACHED) ||
     msg.indexOf('must be associated with a Web component') >= 0;
 }
 

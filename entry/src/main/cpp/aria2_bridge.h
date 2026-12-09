@@ -117,6 +117,14 @@ int aria2_download_batch(const Aria2BatchItem *items, int count, const char *opt
                          const char *cancelKey, Aria2BatchProgressCallback progressCb,
                          void *progressUserData, Aria2BatchResult *results);
 
+/**
+ * r515：TLS 指纹整形的结论串（OPENSSL_CONF 是否已在 libraryInit 前设好、配置文件
+ * 落点、目标参数摘要、进程内 OpenSSL 版本）。供 ArkTS 侧在首次 Aria2 调用后
+ * 打一行日志判读。初始化还没发生时返回已拼好的部分（可能为空串）。
+ * 返回的是内部静态串，只读、不要释放。
+ */
+const char *aria2_tls_shaping_info(void);
+
 #ifdef __cplusplus
 }
 #endif

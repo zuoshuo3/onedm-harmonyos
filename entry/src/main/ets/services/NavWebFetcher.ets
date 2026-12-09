@@ -16,7 +16,8 @@
  */
 import webview from '@ohos.web.webview';
 import { logInfo, logWarn } from '../utils/Logger';
-import { isWebViewUnavailableError, ERR_WEBVIEW_UNAVAILABLE } from '../utils/HttpClient';
+import { isWebViewUnavailableError, makeWebViewUnavailableError } from '../utils/HttpClient';
+import { WebViewFetcher } from './WebViewFetcher';
 
 export class NavWebFetcher {
   /** 隐藏 WebView 的控制器（BrowserLite 里那个 1x1 透明 Web 挂上后才有）。 */
@@ -39,6 +40,32 @@ export class NavWebFetcher {
     return NavWebFetcher.controller !== null;
   }
 
+  private static readonly PROBE_TIMEOUT_MS: number = 1500;
+
+  /**
+   * r523：探针——取流 Web 控制器在、且还关联着 Web 组件才算可用。
+   * 与 WebViewFetcher.probeAttached 同手法（runJavaScript('0') 探活，
+   * 1500ms 竞速超时算不可用）。hasController() 只看引用非空：组件已随
+   * 浏览器页弹出销毁后引用仍在（本类从无清零点），引用非空 ≠ 能干活。
+   */
+  static probeAttached(): Promise<boolean> {
+    const c: webview.WebviewController | null = NavWebFetcher.controller;
+    if (!c) {
+      return Promise.resolve(false);
+    }
+    let probe: Promise<boolean>;
+    try {
+      probe = c.runJavaScript('0').then(
+        (): boolean => true,
+        (e: Error): boolean => !isWebViewUnavailableError(e.message ?? ''));
+    } catch (e) {
+      return Promise.resolve(!isWebViewUnavailableError((e as Error).message ?? ''));
+    }
+    const timeout: Promise<boolean> = new Promise<boolean>((resolve: (v: boolean) => void) => {
+      setTimeout(() => resolve(false), NavWebFetcher.PROBE_TIMEOUT_MS);
+    });
+    return Promise.race([probe, timeout]);
+  }
 
   /**
    * 隐藏 Web 的 onErrorReceive 调这里：导航本身失败（断网/DNS/SSL 等），记下错误码与说明，
@@ -145,8 +172,9 @@ export class NavWebFetcher {
         });
     } catch (e) {
       const msg: string = (e as Error).message;
+      // r519：分离类错误按应用真实前后台打标记（真后台才 WEBVIEW_UNAVAILABLE）
       reject(isWebViewUnavailableError(msg) ?
-        new Error(`${ERR_WEBVIEW_UNAVAILABLE}: 应用在后台，浏览器组件已分离`) :
+        makeWebViewUnavailableError(WebViewFetcher.isAppForeground()) :
         new Error(`读清单正文失败: ${msg}`));
     }
   }
@@ -154,8 +182,27 @@ export class NavWebFetcher {
   /**
    * 导航拉文本（.m3u8 清单）：loadUrl 带 Referer，onPageEnd 后读 innerText。
    * 不走 fetch（无 CORS），不走 startDownload（带 Referer）。超时 30 秒。
+   * r523：进门先探活——控制器已分离时 loadUrl 会被静默吞掉、onPageEnd/
+   * onError 永不来，只能干等满 30 秒超时（r522 真机实证，且超时是普通
+   * 错误、无分离标记，上层无从重评场景）。探针阴性立刻按应用前后台
+   * 口径快速失败（前台 = WEBVIEW_DETACHED），调用方据此触发场景重评、
+   * 本轮改走宿主链。健康控制器探针毫秒级返回，不给正常路径加可感延时。
    */
-  static fetchText(url: string, referer: string): Promise<string> {
+  static async fetchText(url: string, referer: string): Promise<string> {
+    if (!NavWebFetcher.controller) {
+      throw new Error('取流 WebView 未就绪');
+    }
+    if (NavWebFetcher.pendingTextResolve) {
+      throw new Error('取流 WebView 正忙');
+    }
+    if (!(await NavWebFetcher.probeAttached())) {
+      throw makeWebViewUnavailableError(WebViewFetcher.isAppForeground());
+    }
+    return NavWebFetcher.fetchTextNow(url, referer);
+  }
+
+  /** fetchText 的原实现（判空/正忙检查与挂起登记逐字不变，进门探活在外层）。 */
+  private static fetchTextNow(url: string, referer: string): Promise<string> {
     return new Promise<string>((resolve: (text: string) => void,
       reject: (err: Error) => void) => {
       const c: webview.WebviewController | null = NavWebFetcher.controller;
@@ -193,7 +240,7 @@ export class NavWebFetcher {
         NavWebFetcher.pendingTextUrl = '';
         clearTimeout(NavWebFetcher.pendingTextTimer);
         reject(isWebViewUnavailableError(msg) ?
-          new Error(`${ERR_WEBVIEW_UNAVAILABLE}: 应用在后台，浏览器组件已分离`) :
+          makeWebViewUnavailableError(WebViewFetcher.isAppForeground()) :
           new Error(`导航失败: ${msg}`));
       }
     });

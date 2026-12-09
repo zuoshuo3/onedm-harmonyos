@@ -344,6 +344,8 @@ export default class EntryAbility extends UIAbility {
   }
 
   onForeground(): void {
+    // r515：先记前台状态，浏览器上下文通道的“等 WebView 重新挂载”靠它区分前台竞态与真后台
+    WebViewFetcher.setAppForeground(true);
     // 回到前台时重新应用沉浸式（主题可能在后台被光感改过）
     Immersive.applyCurrent(this.context);
     // r231：回到前台时自动续传“因应用切后台、WebView 不可用而暂停”的任务
@@ -351,6 +353,8 @@ export default class EntryAbility extends UIAbility {
   }
 
   onBackground(): void {
+    // r515：记后台状态（同 onForeground 的 r515 注）
+    WebViewFetcher.setAppForeground(false);
     // 退到后台时再确认一次常驻任务（有下载在跑就保住进程）
     DownloadEngine.getInstance().refreshBackgroundState();
     logInfo('EntryAbility onBackground');

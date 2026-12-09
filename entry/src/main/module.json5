@@ -85,7 +85,8 @@
           }
         ],
         "backgroundModes": [
-          "dataTransfer"
+          "dataTransfer",
+          "audioPlayback"
         ],
         "srcEntry": "./ets/entryability/EntryAbility.ets",
         "startWindowBackground": "$color:start_window_background",

@@ -15,6 +15,15 @@
  * 用法：download(url, targetPath) 返回 Promise，完成后 targetPath 就是下好的文件。
  * 只用于 HLS 分片（HlsDownloader 调）；其他下载路径不动。
  *
+ * r516（2026-12-05 真机实测驱动）：前台下载只到约 2.1MB 就无声卡死的根因之一
+ * 在这里——iframe 导航对浏览器可直接显示的内容类型（jd60 分片伪装的
+ * .css/.svg/.webp/.xml/.json）根本不产生下载，只是把内容显示在隐藏 iframe
+ * 里，onBeforeDownload 永不触发，承诺只能等满 90 秒超时（10:50 日志：同批
+ * 6 片只有 .woff 的一片秒完，其余 5 片整齐 +90s 报超时）。本轮加“未触发
+ * 看门狗”：触发后 30 秒内没被 onBeforeDownload 认领就快速失败，让上层链
+ * 立刻推进到下一级，别整批干等。另修同 URL 并发复用只链 resolve 没链
+ * reject 的真无限挂：原下载失败时后挂的调用方承诺永不结算。
+ *
  * 注意：delegate 是挂在 WebViewController 上的全局回调，onBeforeDownload 会收到
  * 应用里所有的浏览器下载（包括用户在页面上点的下载链接）。不是本服务发起的 URL，
  * 按默认下载目录 + 建议文件名起一个（不拦截、不丢弃），避免改掉用户正常下载的行为。
@@ -23,7 +32,7 @@ import webview from '@ohos.web.webview';
 import fs from '@ohos.file.fs';
 import { WebViewFetcher } from './WebViewFetcher';
 import { logInfo, logWarn } from '../utils/Logger';
-import { isWebViewUnavailableError, ERR_WEBVIEW_UNAVAILABLE } from '../utils/HttpClient';
+import { isWebViewUnavailableError, makeWebViewUnavailableError } from '../utils/HttpClient';
 
 interface PendingDownload {
   url: string;
@@ -35,6 +44,10 @@ interface PendingDownload {
   onProgress?: (received: number) => void;
   /** 页面里给这次下载建的隐藏 iframe id（下载结束/失败/超时后删掉）。 */
   frameId: string;
+  /** r516：onBeforeDownload 已认领（下载真的开始了）。 */
+  started: boolean;
+  /** r516：未触发看门狗的定时器 id（认领/结算时清掉）。 */
+  watchdog: number;
 }
 
 export class WebViewDownloader {
@@ -45,6 +58,9 @@ export class WebViewDownloader {
   /** 非本服务发起的下载默认落到这里（第一次 HLS 下载时从目标路径的目录定下来）。 */
   private static defaultDir: string = '';
   private static readonly TIMEOUT_MS: number = 90000;
+  /** r516：触发后多久没被 onBeforeDownload 认领就算“未触发”（真实下载的
+   * 认领发生在响应头到达时，实测 1 秒量级；30 秒留足慢源站余量）。 */
+  private static readonly TRIGGER_WATCHDOG_MS: number = 30000;
   /** 隐藏 iframe id 序号（分片并发下，每个下载用独立 iframe）。 */
   private static frameSeq: number = 0;
 
@@ -63,6 +79,10 @@ export class WebViewDownloader {
         const url: string = item.getUrl();
         const p: PendingDownload | undefined = WebViewDownloader.pending.get(url);
         if (p) {
+          // r516：被认领 = 下载真的开始了，撤未触发看门狗并留一行可判读日志
+          p.started = true;
+          clearTimeout(p.watchdog);
+          logInfo(`WebView 下载已触发: ${url.substring(0, 100)}`);
           // 本服务发起的 HLS 分片：写到指定路径
           try {
             item.start(p.targetPath);
@@ -117,6 +137,7 @@ export class WebViewDownloader {
         }
         WebViewDownloader.pending.delete(url);
         clearTimeout(p.timer);
+        clearTimeout(p.watchdog);
         WebViewDownloader.removeFrame(p.frameId);
         logInfo(`WebView 下载完成: ${url} -> ${p.targetPath}`);
         p.resolve(p.targetPath);
@@ -148,6 +169,7 @@ export class WebViewDownloader {
     }
     WebViewDownloader.pending.delete(url);
     clearTimeout(p.timer);
+    clearTimeout(p.watchdog);
     WebViewDownloader.removeFrame(p.frameId);
     p.reject(err);
   }
@@ -206,15 +228,33 @@ export class WebViewDownloader {
           prevResolve(path);
           resolve(path);
         };
+        // r516：reject 也必须链上——旧版只链 resolve，原下载失败时后挂的
+        // 调用方承诺永不结算（真无限挂：双任务同下同一视频即可触发）。
+        const prevReject: (err: Error) => void = existing.reject;
+        existing.reject = (err: Error): void => {
+          prevReject(err);
+          reject(err);
+        };
         return;
       }
       const timer: number = setTimeout(() => {
         WebViewDownloader.failPending(url, new Error('WebView 下载超时'));
       }, WebViewDownloader.TIMEOUT_MS);
+      // r516：未触发看门狗——iframe 导航若没产生下载（内容被浏览器直接
+      // 显示，如伪装成 .css/.webp 的分片），onBeforeDownload 永不触发，
+      // 别等满 90 秒：30 秒未被认领就快速失败，让上层链立刻推进。
+      const watchdog: number = setTimeout(() => {
+        const p: PendingDownload | undefined = WebViewDownloader.pending.get(url);
+        if (p && !p.started) {
+          WebViewDownloader.failPending(url,
+            new Error('WebView 下载未触发（30 秒内页面未产生下载，内容可能被直接显示）'));
+        }
+      }, WebViewDownloader.TRIGGER_WATCHDOG_MS);
       // r236：每个下载用独立隐藏 iframe（分片是并发下的，共用一个会被后设的 src 取消导航）。
       const frameId: string = `__onedm_dl_${Date.now()}_${WebViewDownloader.frameSeq++}`;
       WebViewDownloader.pending.set(url, {
-        url, targetPath, resolve, reject, timer, received: 0, onProgress, frameId
+        url, targetPath, resolve, reject, timer, received: 0, onProgress, frameId,
+        started: false, watchdog
       });
       // r236：不用 c.startDownload(url)（不带页面 Referer，CDN 按防盗链直接 403，
       // WebDownloadErrorCode.SERVER_FORBIDDEN=36，用户 10:22 日志已证实），也不用编程式
@@ -236,7 +276,7 @@ export class WebViewDownloader {
             } catch (e2) {
               const msg2: string = (e2 as Error).message;
               WebViewDownloader.failPending(url, isWebViewUnavailableError(msg2) ?
-                new Error(`${ERR_WEBVIEW_UNAVAILABLE}: 应用在后台，浏览器组件已分离`) :
+                makeWebViewUnavailableError(WebViewFetcher.isAppForeground()) :
                 new Error(`开始下载失败: ${msg2}`));
             }
           }
@@ -246,7 +286,7 @@ export class WebViewDownloader {
           } catch (e2) {
             const msg2: string = (e2 as Error).message;
             WebViewDownloader.failPending(url, isWebViewUnavailableError(msg2) ?
-              new Error(`${ERR_WEBVIEW_UNAVAILABLE}: 应用在后台，浏览器组件已分离`) :
+              makeWebViewUnavailableError(WebViewFetcher.isAppForeground()) :
               new Error(`开始下载失败: ${msg2}`));
           }
         });
@@ -255,7 +295,7 @@ export class WebViewDownloader {
         // 统一打上标记，让上层暂停任务、回到前台自动续传，而不是当成普通失败。
         const msg: string = (e as Error).message;
         WebViewDownloader.failPending(url, isWebViewUnavailableError(msg) ?
-          new Error(`${ERR_WEBVIEW_UNAVAILABLE}: 应用在后台，浏览器组件已分离`) :
+          makeWebViewUnavailableError(WebViewFetcher.isAppForeground()) :
           new Error(`开始下载失败: ${msg}`));
       }
     });

@@ -72,7 +72,9 @@ import { TabScrollers, FILES_BAR_BOTTOM_HEIGHT, HOME_BAR_BOTTOM_HEIGHT } from '.
 import { PageScrollers } from '../services/PageScrollers';
 import { Immersive } from '../services/Immersive';
 import { NavStore } from '../services/NavStore';
+import { WebViewFetcher } from '../services/WebViewFetcher';
 import { HomeTab } from '../components/HomeTab';
+import { SniffHostWeb } from '../components/SniffHostWeb';
 import { FilesTab } from '../components/FilesTab';
 import { BrowseTab } from '../components/BrowseTab';
 import { Settings } from '../pages/Settings';
@@ -1569,23 +1571,32 @@ struct MainTabs {
   }
 
   build() {
-    // r288 A6：HdsNavigation 宿主（栈模式），打开的页面都是 HdsNavDestination。
-    // r366：四页签宿主本身是栈底目标页 'Home'（NavStore 初始路径，内容见
-    // destinationBuilder 的 Home 分支与 homeTabsContent），根内容只剩占位
-    // （栈底目标页恒在，正常流程永不露出）；根标题栏恒隐藏——首页栏由
-    // Home 目标页自己的标题栏承担（材质作用域只认 NavDestination 标题栏，
-    // r365 定案），压栈目标页各自带栏 / 隐藏栏接管，恒单栏。
-    HdsNavigation(NavStore.stack) {
-      Column()
-        .width('100%')
-        .height('100%')
-        .backgroundColor(Theme.background())
+    // r518：根层 Stack 最下层挂旁听专用常驻宿主 Web（SniffHostWeb）——不随
+    // BrowserLite 目标页压栈/弹出销毁，旁听会话的播放器活在它里面，用户
+    // 回首页/切页签时不死。隐藏手法（366x400 真尺寸 + opacity 0 +
+    // HitTestMode.None）在组件内，与 NavWebFetcher 取流 Web 同款。
+    Stack() {
+      SniffHostWeb()
+      // r288 A6：HdsNavigation 宿主（栈模式），打开的页面都是 HdsNavDestination。
+      // r366：四页签宿主本身是栈底目标页 'Home'（NavStore 初始路径，内容见
+      // destinationBuilder 的 Home 分支与 homeTabsContent），根内容只剩占位
+      // （栈底目标页恒在，正常流程永不露出）；根标题栏恒隐藏——首页栏由
+      // Home 目标页自己的标题栏承担（材质作用域只认 NavDestination 标题栏，
+      // r365 定案），压栈目标页各自带栏 / 隐藏栏接管，恒单栏。
+      HdsNavigation(NavStore.stack) {
+        Column()
+          .width('100%')
+          .height('100%')
+          .backgroundColor(Theme.background())
+      }
+      .mode(NavigationMode.Stack)
+      .hideTitleBar(true)
+      .hideBackButton(true)
+      .navDestination(this.destinationBuilder)
+      .width('100%').height('100%')
     }
-    .mode(NavigationMode.Stack)
-    .hideTitleBar(true)
-    .hideBackButton(true)
-    .navDestination(this.destinationBuilder)
-    .width('100%').height('100%')
+    .width('100%')
+    .height('100%')
   }
 }
 
@@ -1609,6 +1620,12 @@ struct BrowserDestination {
   @State shownTick: number = 0;
   private backHandler: (() => boolean) | null = null;
 
+  /** r523：目标页销毁（被弹出）时同步灭掉「浏览器页在场」信号（与 onHidden
+   * 双保险，喂给 WebViewFetcher 的场景分流，见 onShown 处注释）。 */
+  aboutToDisappear(): void {
+    WebViewFetcher.setBrowserPagePresent(false);
+  }
+
   build() {
     HdsNavDestination() {
       BrowserLite({
@@ -1625,7 +1642,15 @@ struct BrowserDestination {
     }
     .hideTitleBar(true)
     .onShown(() => {
+      // r523：同步点亮「浏览器页在场」信号——HlsDownloader 的清单独链
+      // 场景分流先看它再看探针（页面刚被弹出时探针会回阳性，见
+      // WebViewFetcher 的 r523 注释）。
+      WebViewFetcher.setBrowserPagePresent(true);
       this.shownTick++;
+    })
+    .onHidden(() => {
+      // r523：目标页被盖住/被弹出即灭信号（与 aboutToDisappear 双保险）。
+      WebViewFetcher.setBrowserPagePresent(false);
     })
     .onBackPressed(() => {
       if (this.backHandler) {

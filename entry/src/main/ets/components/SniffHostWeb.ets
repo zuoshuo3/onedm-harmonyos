@@ -1,0 +1,107 @@
+/**
+ * r518：旁听专用常驻宿主 Web 组件。挂在 MainTabs 根层 Stack 里
+ * （HdsNavigation 的下层），不随 BrowserLite 目标页压栈/弹出销毁——旁听
+ * 会话把任务来源页载入这里跑播放器，用户回首页/切页签时播放器不死。
+ *
+ * 隐藏手法与 BrowserLite 内 NavWebFetcher 的取流 Web 完全同款（r238 真机
+ * 定案）：真尺寸 366x400（1x1 时渲染器起不来、导航落错误页）、opacity 0
+ * 全透明、HitTestMode.None 不挡任何触摸、左上角定位。另在本组件层再叠
+ * 一层：它位于根 Stack 的最下层，导航内容恒盖在它上面。
+ * 不抢焦点：Web 默认不主动请求焦点，且 HitTestMode.None 使其不可被点中。
+ *
+ * 设置口径对齐浏览器主 Web 的播放相关项：JS 开、DOM 存储/数据库开、
+ * mediaPlayGestureAccess(false)（手势外可自动播放，宿主无人去点）、
+ * 图片开。UA 在 controller 挂载后按浏览器同口径下发（站点 UA 规则之外
+ * 的默认 UA；返回空串 = 保持 ArkWeb 自带 UA，则不下发）。
+ */
+import webview from '@ohos.web.webview';
+import { SniffHost } from '../services/SniffHost';
+import { SettingsStore } from '../services/SettingsStore';
+import { WebViewFetcher } from '../services/WebViewFetcher';
+import { logInfo, logWarn } from '../utils/Logger';
+
+/**
+ * r519：宿主页的 JS 桥——只开拉流回调用的两个方法，转发进 WebViewFetcher
+ * 的静态回调（与浏览器页 JSInterface 的同名方法同一入口，按 id 对账，
+ * 两个页面的拉流不会串）。宿主页的 __onedmWebFetch 由 WebViewFetcher
+ * 的 HOST_FETCH_SCRIPT 注入，回调名与浏览器页一致（JSInterface）。
+ */
+class SniffHostJsBridge {
+  onWebFetchChunk(id: number, b64: string, isLast: boolean): void {
+    WebViewFetcher.onWebFetchChunk(id, b64, isLast);
+  }
+
+  onWebFetchError(id: number, msg: string): void {
+    WebViewFetcher.onWebFetchError(id, msg);
+  }
+}
+
+@Component
+export struct SniffHostWeb {
+  private controller: webview.WebviewController = new webview.WebviewController();
+  private jsBridge: SniffHostJsBridge = new SniffHostJsBridge();
+
+  aboutToAppear(): void {
+    // r519：与 SniffHost.setController 的「宿主 Web 已挂载」分开留痕——
+    // 12:43 真机日志窗口里两行都没见，先分清是组件没建还是控制器没挂。
+    logInfo('旁听：宿主组件已创建（等待控制器挂载）');
+  }
+
+  build() {
+    Web({ src: 'about:blank', controller: this.controller })
+      .width(366)
+      .height(400)
+      .opacity(0)
+      .hitTestBehavior(HitTestMode.None)
+      .position({ x: 0, y: 0 })
+      .javaScriptProxy({
+        object: this.jsBridge,
+        name: 'JSInterface',
+        methodList: ['onWebFetchChunk', 'onWebFetchError'],
+        controller: this.controller
+      })
+      .javaScriptAccess(true)
+      .domStorageAccess(true)
+      .databaseAccess(true)
+      .mediaPlayGestureAccess(false)
+      .imageAccess(true)
+      .onlineImageAccess(true)
+      .onControllerAttached(() => {
+        try {
+          const ua: string = SettingsStore.getInstance().getBrowserUserAgent(false);
+          if (ua.length > 0) {
+            this.controller.setCustomUserAgent(ua);
+          }
+        } catch (e) {
+          logWarn(`旁听：宿主 UA 设置失败: ${(e as Error).message}`);
+        }
+        SniffHost.setController(this.controller);
+      })
+      .onPageEnd((event: OnPageEndEvent) => {
+        try {
+          SniffHost.onPageEnd(event.url);
+        } catch (e) {
+          // 回调读不到也不阻塞
+        }
+      })
+      .onErrorReceive((event: OnErrorReceiveEvent) => {
+        try {
+          const url: string = event.request.getRequestUrl();
+          const code: number = event.error.getErrorCode();
+          const info: string = event.error.getErrorInfo();
+          SniffHost.onNavError(code, info, url);
+        } catch (e) {
+          // 读不到错误详情也不阻塞
+        }
+      })
+      .onHttpErrorReceive((event: OnHttpErrorReceiveEvent) => {
+        try {
+          const url: string = event.request.getRequestUrl();
+          const code: number = event.response.getResponseCode();
+          SniffHost.onHttpError(code, url);
+        } catch (e) {
+          // 读不到也不阻塞
+        }
+      })
+  }
+}

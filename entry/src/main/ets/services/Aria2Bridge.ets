@@ -71,6 +71,30 @@ function aria2SessionEnter(onSessionWait?: Aria2SessionWaitCallback): Aria2Sessi
   };
 }
 
+/** r515：TLS 指纹整形的 native 结论只打一次（在首次 Aria2 调用结束后取，
+ *  那时 native 已在 libraryInit 前写好结论串）。旧 .so 无此导出时静默跳过、
+ *  下次调用再试（typeof 检查很便宜）。 */
+let tlsShapingInfoLogged: boolean = false;
+
+function logTlsShapingInfoOnce(): void {
+  if (tlsShapingInfoLogged) {
+    return;
+  }
+  try {
+    const fn = (aria2 as Record<string, Object>)['getTlsShapingInfo'];
+    if (typeof fn !== 'function') {
+      return;
+    }
+    const info: string = (fn as () => string)();
+    if (info.length > 0) {
+      tlsShapingInfoLogged = true;
+      logInfo(info);
+    }
+  } catch (e) {
+    // 忽略：诊断信息拿不到不影响下载
+  }
+}
+
 /** Aria2 下载单个文件到 outPath（outPath 父目录须已存在）。成功 resolve，失败 reject。
  *  r253：可选 onProgress，下载进行中约每 200ms 报一次进度。
  *  r456：可选 cancelKey——本轮下载的取消键，cancelDownload(同键) 可中断它；
@@ -164,6 +188,7 @@ export async function downloadBatch(items: Aria2BatchItem[],
     dumpAria2LogTail(items[0].outPath);
     throw e instanceof Error ? e : new Error(`${e}`);
   } finally {
+    logTlsShapingInfoOnce();
     track.leave();
   }
   const parsed: Aria2BatchResultJson[] = JSON.parse(json) as Aria2BatchResultJson[];
@@ -270,6 +295,7 @@ async function downloadOrThrow(url: string, outPath: string,
     // ArkTS 不允许 throw 任意类型：是 Error 就原样抛，否则包成 Error（HlsDownloader 同款写法）。
     throw e instanceof Error ? e : new Error(`${e}`);
   } finally {
+    logTlsShapingInfoOnce();
     track.leave();
   }
 }

@@ -9,6 +9,93 @@
  * 用任务存的会话重拉一次清单（task.url），新地址替换旧地址再续下；重拉失败才退回旧清单。
  * 之前“用嗅探到的清单正文、永不重拉”是绕路：链接过期后重试的还是旧地址，死循环 403。
  *
+ * r513（用户定，2026-12-05 真机日志驱动）：带嗅探清单正文的任务规则反转——
+ * playlistText 非空时以正文为准，初次运行、续传、失败重试都不再重拉清单：
+ * 那次日志里正文已在手，重拉清单反而被只认浏览器会话的 CDN 403、导航取流
+ * 回空正文，任务被误判「播放列表为空」而死。没有正文的任务维持 r154 刷新
+ * 路径不变。带正文任务若首批分片在 Aria2 与原生两条通道都吃 403，剩余分片
+ * 整段切浏览器上下文通道（browserOnlyTasks），不再逐片试错。另：fetchPlaylistText
+ * 改为“空正文不算成功”，任一通道返回空正文都继续下一级通道，不再短路
+ * 整条兜底链后误报「播放列表为空」。
+ *
+ * r514（用户授权试做，2026-12-05）：在清单链与分片链各插一级「原生+会话头」，
+ * 验证「CDN 拒直连只是缺浏览器会话」这一假设。会话头 = 实时 Cookie（来源页域
+ * 与目标域都现取现合并；headersFor 只实时刷目标域，来源页域用的是入队时的
+ * 快照，会话轮换后就是旧的）+ 任务 Referer（来源页地址）+ 浏览器实际 UA。
+ * 清单链插在原生之后、导航取流之前；分片链插在 Aria2 失败后的兜底链里
+ * （WebView 优先路之后、原生重试之前），取到分片就打 sessionNativeTasks
+ * 标记，后续分片整批直走该通道、跳过 Aria2；该通道报错即摘标记、落回既有
+ * 链路（r513 行为不变）。这一级成了，这类任务就不再依赖 WebView，应用后台
+ * 也能下；若仍 403，下一个嫌疑是 TLS 指纹（原生栈与浏览器不同，应用层改不了）。
+ * Cookie 的值绝不进日志，只记条数与结果状态。
+ *
+ * r516（用户授权，2026-12-05）：两件事。①修 r513 浏览器通道「前台只到约
+ * 2.1MB 就无声卡死」：根因是 WebView 下载靠隐藏 iframe 导航触发，而 jd60
+ * 分片伪装的 .css/.svg/.webp/.xml/.json 都是浏览器可直接显示的类型——
+ * 导航只是把内容显示在 iframe 里、根本不产生下载，onBeforeDownload 永不
+ * 触发、承诺只能等满 90 秒超时（10:50 日志：同批 6 片只有 .woff 的一片
+ * 秒完，其余 5 片整齐 +90s 超时）；放大器是浏览器链逐片串行三级 90 秒
+ * 量级超时 + 整批等最慢一片结算、结算前不写盘。修法在 WebViewDownloader
+ * （未触发 30 秒看门狗 + 同 URL 复用补链 reject），链内各级加耗时日志，
+ * 不再有无声等待。②浏览器上下文链新增第一级「被动旁听抄分片」
+ * （CdpPassiveSniffer）：不发任何新请求，旁听播放器自己发出的分片响应
+ * 并用 CDP getResponseBody 抄体落盘，定点跳播扫掠逼播放器取全程；仅
+ * browserOnly 任务启用，失败干净降级到原有各级（WebView 下载 → CDP
+ * 合成 → WebView fetch），原有行为一概不变。
+ *
+ * r527（真机诊断，用户批准）：1DM+ 自发请求能过 surrit 门禁、原生请求却
+ * 403，差异待定位。探针本体在 CdpPassiveSniffer 会话内（捕获播放器真实
+ * 请求头后跑 P0–P5 单变量电池）；本文件只在 fetchSegmentViaPassiveSniff
+ * 建会话时，把现行「原生+会话头」口径（sessionHeadersFor）中的身份三件
+ * （User-Agent+Referer+Cookie）算好作 P0 基线随 startSession 交过去。
+ * 本文件其余行为零改动；诊断定位后探针可整体拆除。
+ *
+ * r532（用户选定串行版，2026-12-09）：r531 真机定论门禁判据＝TLS 指纹
+ * （P7 uTLS-Chrome 直拉 200、原生七画像全 403）后，把 r530 的指纹探针
+ * 通道扶正为正式下载级「uTLS 直拉」：browserOnly 任务在进入浏览器链
+ * （旁听等）之前，整批分片先逐片串行经 libfetcher.so（Chrome_152 指纹、
+ * 只带会话头三件）直拉落盘，落盘/进度/续传/合并与浏览器链完全同口径
+ * （本级只产 ArrayBuffer，下游一行不改）。本级累计 3 片失败即整级放弃、
+ * 回落既有浏览器链继续，不判死任务（jd60 那种 uTLS 也 403 的站靠此
+ * 回落）；BYTERANGE 分片不走本级（FetchToFile 不带 Range），同旁听口径
+ * 直接判死本级。并行版按用户决定不做。
+ *
+ * r533（用户拍板「上4路」，2026-12-09）：r532 串行版真机初验通过
+ * （首片 702ms、50 片速率 92.3 片/分、零失败）后，本级改为 4 路工人池：
+ * 对本批待拉分片维持最多 UTLS_CONCURRENCY 个在途 utlsFetchToFile，
+ * 任一落定立即补下一片；结果仍按分片序号回收进 settledBufs/settledErrs，
+ * 写盘/进度/限速/放弃回落口径与串行版逐项一致，唯一差异就是并发调度。
+ *
+ * r534（用户拍板「uTLS 提前」，2026-12-09）：r532 真机日志定性——任务
+ * 21:41:50 打标完成，uTLS 却直到 21:45:27 才上场：打标所在那一批的
+ * 兜底尾巴（fetchSegmentAfterAria2）先开了旁听会话、整批在旁听里干等
+ * 207 秒 0/4 收场，下一批进 fetchBatchSettled 的 browserOnly 分支才轮到
+ * uTLS。修法只是顺序重排，各通道本体不动：①已打标任务的分片在单片
+ * 路径（fetchSegment、fetchSegmentAfterAria2 尾巴）也先走 uTLS（与批量
+ * 池共用计数/判死小函数），不再直奔浏览器链；②旁听启动门——已打标
+ * 任务只有 uTLS 级已判死后，浏览器链/尾巴里的旁听级才许启动会话
+ * （判死标记本进程内不撤销，无复活热循环）；③已打标任务的清单获取
+ * （fetchPlaylistText 漏斗：主清单/变体/刷新）在现行链之前先试 uTLS
+ * （fetchPlaylistViaUtls，落盘读文本、头与分片同源），失败立即回落
+ * 现行链一字不改。未打标任务与普通任务的全部路径不变。
+ *
+ * r535（真机日志 onedm-log-20261209-222322 驱动，2026-12-09）：四件事。
+ * ①证书间歇失败兜底：Go 客户端自有 DNS 会落到无目标域证书的坏 CDN 边缘
+ * （surrit 边缘回金山云证书、x509 校验全灭），libfetcher 的 Fetch/
+ * FetchToFile 遇 x509 校验错误自动以跳过校验重试一次、结果文本加
+ * CERT_RELAXED 行；本文件在分片级/清单级解析该行、每任务首次放宽打一行
+ * 明示日志。②uTLS 死亡分级：只有带 HTTP 状态的失败（403 等门禁实答，
+ * UtlsSegmentError.status>0）才计入 3 片判死；无状态传输错误（证书已由
+ * Go 侧兜底、DNS/超时/连接类）只回落该片、不计判死——222322 日志里证书
+ * 错误与 403 同罪，uTLS 级 1 秒被判死、任务随即死于 WEBVIEW_DETACHED。
+ * ③立即打标：原生重试循环里 Aria2+原生双 403 且证据门过时当场打标跳出
+ * 循环（同批兄弟分片见已打标也直接跳出），不再先睡满退避 30+60+90 秒；
+ * 证据门不过（可能只是限速）才走原有慢速退避。④打标持久化：browserOnly
+ * 标记落盘到任务输出目录的 .hls_browser_only_marks.json（HlsDownloader
+ * 自管旁路文件——hlsDoneSegments 的载体是 DownloadStore 的任务记录，
+ * 红线文件不动），start() 起步恢复、下载完成/任务删除时清理，应用重启
+ * 后已打标任务直接按 r534 顺序起步。
+ *
  * 3.1.80 起：
  * - 输出文件每次开始都 TRUNC，并把 downloadedSize 归零：之前注释写着“先清空”但没截断，
  *   暂停后恢复会留下上次的尾巴，进度还会累加成 200%；
@@ -31,11 +118,13 @@ import { DownloadStore } from './DownloadStore';
 import { SettingsStore, DEFAULT_USER_AGENT } from './SettingsStore';
 import { SpeedLimiter } from './SpeedLimiter';
 import webview from '@ohos.web.webview';
-import { HttpClient } from '../utils/HttpClient';
+import { HttpClient, isWebViewUnavailableError } from '../utils/HttpClient';
 import { WebViewFetcher } from './WebViewFetcher';
 import { WebViewDownloader } from './WebViewDownloader';
-import { NavWebFetcher } from './NavWebFetcher';
+// r536：NavWebFetcher 的 import 已随导航取流级摘除一并去掉（本体保留未删）。
 import { CdpFetcher } from './CdpFetcher';
+import { CdpPassiveSniffer, PassiveSegmentInfo } from './CdpPassiveSniffer';
+import { SniffHost } from './SniffHost';
 import { resolveUrl } from '../utils/UrlUtils';
 import { logInfo, logWarn } from '../utils/Logger';
 
@@ -133,6 +222,13 @@ interface HlsAria2BatchResult {
   cancelled: boolean;
 }
 
+/** r514：「原生+会话头」一组的产物：拼好的请求头 + 其中 Cookie 的条数
+ * （只记条数打日志，Cookie 的值不进日志、不外传）。 */
+interface SessionHeaderSet {
+  headers: Record<string, string>;
+  cookieCount: number;
+}
+
 /** 一份解析好的播放列表：媒体分片 + fMP4 初始化分片（#EXT-X-MAP）。
  *  initUri 为空 = 传统 TS 流；非空 = fMP4 流，下载时先写初始化分片再写媒体分片。 */
 interface HlsPlaylist {
@@ -169,9 +265,51 @@ interface SessionWaitAgg {
   sealed: boolean;
 }
 
+/**
+ * r535：uTLS 直拉分片失败（死亡分级用）：status>0 表示拿到了 HTTP 状态
+ * （403 等——CDN 的实答，计入 3 片判死）；status=0 表示无状态传输错误
+ * （证书/DNS/超时/连接类——只回落该片、不计判死）。其余失败（BYTERANGE、
+ * 桥不可用、空文件）仍抛普通 Error：前两者在抛错点已直接判死本级、
+ * 不经计数；空文件是本地异常，按传输错误同等对待（不计判死）。
+ */
+class UtlsSegmentError extends Error {
+  status: number = 0;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+}
+
+/** r532：uTLS 直拉级按任务的进度记账（每 50 片一行速率日志 + 整片完成行用） */
+interface UtlsLevelProgress {
+  /** 本级启动时任务已完成的分片数（续传基线：整片完成判定 = base + done） */
+  base: number;
+  /** 本级已直拉成功的分片数（本进程累计，跨 start 轮次不清） */
+  done: number;
+  /** 本级首次启动时刻（速率分母） */
+  startMs: number;
+  /** 任务分片总数（启动时从分片表取；取不到为 0，完成判定自动失效） */
+  total: number;
+  /** 「整片完成」行已打过（跨轮次累计后防重复打） */
+  completedLogged: boolean;
+}
+
 const MAX_RETRY = 3;
 /** 并发上限（还要跟设置里的 maxThreads 取小一点，避免和分段下载抢带宽抢太狠） */
 const MAX_CONCURRENCY_HL: number = 6;
+/** r533：uTLS 直拉级并发路数（用户拍板 4 路；r532 串行版真机 92.3 片/分、零失败后提速） */
+const UTLS_CONCURRENCY: number = 4;
+
+/**
+ * r521：错误前缀——清单宿主链因「旁听会话进行中、宿主被占用」让行。
+ * 这不是下载失败、是等待：DownloadEngine.runTaskWithRecovery 只认这个
+ * 前缀，按「不落 FAILED、不耗 failCount、退避延后重跑」处理（与真后台的
+ * WEBVIEW_UNAVAILABLE 暂停口径严格分开）。r520 真机实证过旧口径的害处：
+ * 让行被混在「未取到正文」的普通失败里，等待方的自动重试被连烧 1/3、2/3，
+ * 会话还没结束任务先死了。
+ */
+export const ERR_HOST_BUSY: string = 'HOST_BUSY';
 
 export class HlsDownloader {
   private static instance: HlsDownloader | null = null;
@@ -201,6 +339,25 @@ export class HlsDownloader {
       HlsDownloader.aria2Bridge = null;
     }
     return HlsDownloader.aria2Bridge;
+  }
+
+  // r532：uTLS 桥接模块缓存（与 aria2Bridge 同口径：动态 import，
+  // .so 缺失/加载失败时为 null，不抛错）。
+  private static utlsBridge: typeof import('./UtlsProbeBridge') | null | undefined = undefined;
+
+  /** r532：懒加载 uTLS 桥接（动态 import；失败返回 null，uTLS 直拉级据此
+   * 按一片失败走完放弃口径，不拖垮浏览器链）。 */
+  private static async getUtls(): Promise<typeof import('./UtlsProbeBridge') | null> {
+    if (HlsDownloader.utlsBridge !== undefined) {
+      return HlsDownloader.utlsBridge;
+    }
+    try {
+      HlsDownloader.utlsBridge = await import('./UtlsProbeBridge');
+    } catch (e) {
+      logWarn(`uTLS 直拉：桥接加载失败，本级不可用: ${(e as Error).message}`);
+      HlsDownloader.utlsBridge = null;
+    }
+    return HlsDownloader.utlsBridge;
   }
 
   static getInstance(): HlsDownloader {
@@ -317,8 +474,170 @@ export class HlsDownloader {
     return out.join('; ');
   }
 
+  /**
+   * r514：拼「原生+会话头」一组的请求头。与 headersFor 的差别只在 Cookie 的
+   * 新鲜度：headersFor 是「任务存的（入队快照）+ 目标域实时」，来源页域的
+   * Cookie 一直用入队时那份——入队后用户又浏览过页面、站点重发过会话
+   * Cookie 时就是旧的，只认浏览器会话的 CDN 拿旧 Cookie 照样 403。这一组
+   * 把来源页域也换成实时值，合并顺序与 Grabber 入队时一致：任务存的打底
+   * → 来源页域实时 → 目标域实时（后者优先）。Referer 用任务的来源页地址
+   * （task.referer；任务上没有单独的 pageUrl 字段，就用它）；UA 明确钉在
+   * 浏览器实际 UA 上（HttpClient.webUserAgent，BrowserLite 从
+   * navigator.userAgent 抓回的那个；没抓到时用统一常量 DEFAULT_USER_AGENT，
+   * 即日志里那串 Pixel 8 UA 的来源）。Cookie 的值绝不进日志，只回条数。
+   */
+  private sessionHeadersFor(task: DownloadTaskInfo, url: string): SessionHeaderSet {
+    let cookies: string = task.cookies;
+    if (task.referer.length > 0) {
+      try {
+        const pageCookies: string = webview.WebCookieManager.fetchCookieSync(task.referer);
+        if (pageCookies.length > 0) {
+          cookies = HlsDownloader.mergeCookies(cookies, pageCookies);
+        }
+      } catch (e) {
+        // 取不到就用任务自带的 Cookie
+      }
+    }
+    try {
+      const urlCookies: string = webview.WebCookieManager.fetchCookieSync(url);
+      if (urlCookies.length > 0) {
+        cookies = HlsDownloader.mergeCookies(cookies, urlCookies);
+      }
+    } catch (e) {
+      // 取不到就用已合并的 Cookie
+    }
+    const headers: Record<string, string> =
+      HttpClient.buildDownloadHeaders(task.referer, cookies, task.additionalHeaders, url);
+    headers['User-Agent'] = HttpClient.webUserAgent.length > 0
+      ? HttpClient.webUserAgent : DEFAULT_USER_AGENT;
+    let cookieCount: number = 0;
+    const cookieHeader: string = headers['Cookie'] ?? '';
+    for (const part of cookieHeader.split(';')) {
+      if (part.indexOf('=') > 0) {
+        cookieCount++;
+      }
+    }
+    return { headers: headers, cookieCount: cookieCount };
+  }
+
+  /** r514：经「原生+会话头」拉清单正文（fetchPlaylistText 里 Aria2 与原生之后、
+   * 浏览器上下文链之前的一级）。附加了多少条 Cookie、成没成都打日志
+   * （失败原因自带 HTTP 状态），供真机判断假设成败。 */
+  private async fetchPlaylistViaSessionNative(playlistUrl: string, task: DownloadTaskInfo): Promise<string> {
+    const session: SessionHeaderSet = this.sessionHeadersFor(task, playlistUrl);
+    logInfo(`清单改走原生+会话头（已附加会话头：Cookie ${session.cookieCount} 条）: ${playlistUrl.substring(0, 100)}`);
+    const text: string = await HttpClient.fetchText(playlistUrl, session.headers);
+    logInfo(`清单原生+会话头拉取成功: 正文 ${text.length} 字节`);
+    return text;
+  }
+
+  /**
+   * r514：经「原生+会话头」拉一个分片（单次尝试，成败由调用方处置）。
+   * BYTERANGE 分片走 fetchRange、其余走带进度的整拉；进度累加与限速节流
+   * 与 fetchSegmentAfterAria2 的原生重试段同口径。失败时把本次已计入的
+   * 进度增量扣回（同原生重试段的做法）再抛错。
+   */
+  private async fetchSegmentViaSessionNative(task: DownloadTaskInfo, seg: HlsSegment,
+    onBytes?: (task: DownloadTaskInfo) => void): Promise<ArrayBuffer> {
+    const session: SessionHeaderSet = this.sessionHeadersFor(task, seg.uri);
+    let lastReceived: number = 0;
+    try {
+      let buf: ArrayBuffer;
+      if (seg.byteRange.length > 0) {
+        const parts: string[] = seg.byteRange.split('@');
+        const len: number = parseInt(parts[0], 10);
+        const off: number = parts.length > 1 ? parseInt(parts[1], 10) : 0;
+        if (isNaN(len) || isNaN(off) || len <= 0 || off < 0) {
+          throw new Error(`分片 BYTERANGE 非法: ${seg.byteRange}`);
+        }
+        buf = await HttpClient.fetchRange(seg.uri, off, off + len - 1, session.headers);
+        task.downloadedSize += buf.byteLength;
+        if (onBytes) {
+          onBytes(task);
+        }
+      } else {
+        buf = await HttpClient.fetchArrayBufferWithProgress(seg.uri, session.headers,
+          (received: number): void => {
+            const delta: number = received - lastReceived;
+            lastReceived = received;
+            if (delta > 0) {
+              task.downloadedSize += delta;
+              if (onBytes) {
+                onBytes(task);
+              }
+            }
+          });
+        if (buf.byteLength > lastReceived) {
+          task.downloadedSize += buf.byteLength - lastReceived;
+          if (onBytes) {
+            onBytes(task);
+          }
+        }
+      }
+      await SpeedLimiter.getInstance().throttle(task.id, task.url, buf.byteLength);
+      return buf;
+    } catch (e) {
+      task.downloadedSize = Math.max(0, task.downloadedSize - lastReceived);
+      throw e instanceof Error ? e : new Error(`${e}`);
+    }
+  }
+
   /** 走过一次 WebView 兜底的任务 id：CDN 拦原生是确定的，后面分片直接走 WebView，不再浪费时间原生重试。 */
   private webViewPreferredTasks: Set<string> = new Set<string>();
+  /** r513：带嗅探正文的任务、且已有分片在 Aria2 与原生两条通道都吃 403 后，
+   * 整段切到浏览器上下文的任务 id：后续批次/分片跳过 Aria2 批量与原生兜底、
+   * 直走浏览器上下文链（fetchSegmentViaBrowserChain）。只在内存里记，
+   * 与 webViewPreferredTasks 同寿命（进程内有效）。
+   * r535：标记另落盘持久化（见 browserOnlyPersisted），start() 起步恢复
+   * 进本集合——进程内语义不变，只是重启不再忘。 */
+  private browserOnlyTasks: Set<string> = new Set<string>();
+  /** r535：browserOnly 标记的落盘镜像：任务输出目录 → 该目录文件里记着
+   * 的任务 id 集合（文件 .hls_browser_only_marks.json，HlsDownloader
+   * 自管）。hlsDoneSegments 的载体是 DownloadStore 的任务记录（红线文件
+   * 不动），故标记走这条旁路；按目录分文件是因为本类无 context、只能
+   * 从 task.filePath 推目录（与 .hls_* 临时文件同口径）。 */
+  private browserOnlyPersisted: Map<string, Set<string>> = new Map<string, Set<string>>();
+  /** r535：已从磁盘载入过标记文件的目录（防每轮 start 重复读盘）。 */
+  private browserOnlyPersistLoaded: Set<string> = new Set<string>();
+  /** r535：已打过「证书放宽」明示日志的任务（每任务只打一次）。 */
+  private utlsCertRelaxedLogged: Set<string> = new Set<string>();
+  /** r523：本轮（本进程内）清单是经浏览器上下文链（浏览器页链或宿主链）
+   * 才取回的任务 id——fetchPlaylistText 在那两条链任一级取到正文时记账。
+   * 意义：Aria2/原生/原生+会话头拉清单已先全灭、只有浏览器上下文能取回，
+   * 这本身就是「该 CDN 只认浏览器会话」的证据，与嗅探正文同等效力，
+   * 作 fetchSegmentAfterAria2 打 browserOnly 标记的证据门之一（r522 真机：
+   * 没带嗅探正文、start 时现拉清单的任务旧门恒假，打标永不发生、尾部
+   * 旁听级被 browserOnly 门静默挡住）。只在内存里记，与 browserOnlyTasks
+   * 同寿命；任务下轮重跑时会重新拉清单、重新记账，不依赖落库。 */
+  private browserContextPlaylistTasks: Set<string> = new Set<string>();
+  /** r523：打标证据门未过、已记过一次「未打标」日志的任务 id（防逐片刷屏）。 */
+  private browserOnlyMarkDeniedLogged: Set<string> = new Set<string>();
+  /** r514：分片经「原生+会话头」取到过的任务 id：后续分片跳过 Aria2 批量/单片
+   * 首试、整批直走会话头原生通道（fetchSegmentViaSessionNative）。该通道报错
+   * （会话可能已失效）时当场摘标记、落回既有链路。只在内存里记，
+   * 与 browserOnlyTasks 同寿命（进程内有效）。 */
+  private sessionNativeTasks: Set<string> = new Set<string>();
+  /** r515：回前台续传时 WebView 重新挂载滞后于 onForeground，浏览器上下文
+   * 通道入口先等挂载（上限 12 秒，等待机制在 WebViewFetcher.waitUntilReady：
+   * 500ms 一探、真后台不等待、等满过短时间内不重复等满）。 */
+  private static readonly WEBVIEW_REMOUNT_WAIT_MS: number = 12000;
+  /** r516：旁听会话里等单片抄到的上限（扫掠按序推进，问到的片总在前沿附近）。 */
+  private static readonly PASSIVE_WAIT_MS: number = 180000;
+  /** r516：任务的完整分片表（start() 解析后登记；旁听建会话要全表与时长
+   * 做跳播扫掠，start() 退出时清）。 */
+  private playlistSegments: Map<string, HlsSegment[]> = new Map<string, HlsSegment[]>();
+  /** r516：旁听已被判死的任务（本进程内）：会话建不起来、扫掠覆盖不全或
+   * getResponseBody 不可用——后续分片直接跳过旁听级，不再逐片重试。 */
+  private passiveDeadTasks: Set<string> = new Set<string>();
+  /** r532：uTLS 直拉级已被判死的任务（本进程内）：累计 3 片失败、桥不可用
+   * 或 BYTERANGE 清单——后续批次直接跳过本级、整段走既有浏览器链。 */
+  private utlsDeadTasks: Set<string> = new Set<string>();
+  /** r532：uTLS 直拉级累计失败片数（按任务计；满 3 即判死本级）。 */
+  private utlsFailCounts: Map<string, number> = new Map<string, number>();
+  /** r532：uTLS 直拉级已打过「本级启动」日志的任务（防逐批刷屏）。 */
+  private utlsStartedTasks: Set<string> = new Set<string>();
+  /** r532：uTLS 直拉级按任务的进度记账（速率日志与整片完成行用）。 */
+  private utlsProgress: Map<string, UtlsLevelProgress> = new Map<string, UtlsLevelProgress>();
   /** 出现 403 之后进“慢速模式”的任务：并发降到 1、批间加延时，避免把 CDN 的限速/风控越惹越凶 */
   private slowTasks: Set<string> = new Set<string>();
   /** 每条任务只记一次“限速/风控”日志，别把日志刷满 */
@@ -358,6 +677,13 @@ export class HlsDownloader {
       m.indexOf('transfer closed') >= 0 || m.indexOf('connection closed') >= 0;
   }
 
+  /** r516：一轮 start 结束时收尾旁听（拆会话 + 清分片表登记）。各出口都调，
+   * 没有会话时是空操作。 */
+  private endPassive(taskId: string): void {
+    CdpPassiveSniffer.stopSession(taskId);
+    this.playlistSegments.delete(taskId);
+  }
+
   /** 执行一个 HLS 任务：解析 → 下载 → 解密 → 合并 */
   async start(task: DownloadTaskInfo, hooks: HlsHooks): Promise<void> {
     const store: DownloadStore = DownloadStore.getInstance();
@@ -367,6 +693,9 @@ export class HlsDownloader {
     this.runCounter++;
     this.runKeys.set(task.id, `${task.id}#${this.runCounter}`);
     this.resetFlags(task.id);
+    // r535：恢复落盘的 browserOnly 标记（应用重启后续传的已打标任务
+    // 直接按已打标顺序起步，不再重付发现/退避代价）
+    this.restoreBrowserOnlyMark(task);
     // r390：按用户决定去掉 r228 的 FFmpeg 整流预检——该路线在实际站点上必失败
     //（网络输入补完 extradata 后无法 seek 回开头，且另见 4XX/数据无效），每次
     // 起步/续传白耗约 20 秒；起步直接走分段流程（成品经本地重封装转 MP4，与原
@@ -378,33 +707,32 @@ export class HlsDownloader {
     try {
       let playlist: HlsPlaylist;
       let usedStoredBody: boolean = false;
-      if (task.playlistText.length > 0) {
-        // 嗅探时浏览器已经拉到清单正文：先用它解析（下面续传时会重拉一次拿新地址）
+      // r513：任务是否带嗅探捕获的清单正文（落库字段，引擎起任务前已按需加载）。
+      // 带正文的任务全程以正文为准：初次、续传、重试都不重拉清单。
+      const bodyTask: boolean = task.playlistText.length > 0;
+      if (bodyTask) {
+        // 嗅探时浏览器已经拉到清单正文：直接用它解析
         logInfo('HLS：使用嗅探到的清单正文解析');
         playlist = await this.parsePlaylistContent(task.playlistText, task.url, task);
         usedStoredBody = true;
       } else {
         playlist = await this.parsePlaylist(task.url, task);
       }
-      // r154（1DM 的做法）：续传时清单正文是旧的，分片地址可能已过期。
-      // 先用存的会话重拉一次清单拿新地址；分片数一致就是同一份内容、只是重新签名，
-      // 直接换新地址续下，并把新正文和新指纹写回任务。重拉失败就用旧清单继续。
+      // r154（1DM 的做法）原本在这里续传时重拉一次清单拿新地址；
+      // r513（用户定）起：带正文的任务以正文为准、续传不重拉——重拉会被
+      // 只认浏览器会话的 CDN 403 或回空正文，反而把任务误判成
+      // 「播放列表为空」（2026-12-05 真机日志）。无正文的任务本轮刚现拉过
+      // 清单、同样不需要在这里刷新；refreshPlaylist 只剩无正文任务在
+      // 分片 403 时的兜底（见下载循环），逻辑不变。
       if (task.hlsDoneSegments > 0 && usedStoredBody) {
-        const refreshed = await this.refreshPlaylist(task);
-        if (refreshed && refreshed.playlist.segments.length === playlist.segments.length) {
-          playlist = refreshed.playlist;
-          task.playlistText = refreshed.text;
-          task.hlsPlaylistKey = HlsDownloader.playlistKey(playlist);
-          await store.updateTask(task);
-          logInfo(`HLS 续传：清单已刷新，分片地址更新（${playlist.segments.length} 个分片），从第 ${task.hlsDoneSegments} 个续下`);
-        } else if (refreshed) {
-          logWarn(`HLS 续传：新清单分片数变了（${playlist.segments.length} → ${refreshed.playlist.segments.length}），放弃刷新、用旧清单`);
-        }
+        logInfo(`HLS 续传：复用嗅探清单正文，从第 ${task.hlsDoneSegments} 个分片续下（不重拉清单）`);
       }
       let segments: HlsSegment[] = playlist.segments;
       if (segments.length === 0) {
         throw new Error('播放列表中没有分片');
       }
+      // r516：登记全表，旁听建会话时取用（start() 各出口经 endPassive 清理）
+      this.playlistSegments.set(task.id, segments);
       // fMP4：成品是 MP4 不是 TS，文件名改叫 .mp4（建任务时清单还没拉到、不知道是 fMP4 的，在这里改）。
       if (playlist.initUri.length > 0 && task.filePath.toLowerCase().endsWith('.ts')) {
         // 改名也要查重：同名 .mp4 可能是别的任务或上一轮的残留，直接覆盖会把别人的文件写掉
@@ -468,6 +796,7 @@ export class HlsDownloader {
         task.hlsBytesDone = existingSize;
         await store.updateTask(task);
         logInfo(`HLS 分片已全部落盘（${existingSize} B），跳过下载直接收尾`);
+        this.endPassive(task.id);
         return;
       }
       if (task.hlsDoneSegments > 0 && !samePlaylist) {
@@ -546,6 +875,7 @@ export class HlsDownloader {
             // 暂停/取消：保持已经写下去的字节。进度对齐到“真实落盘字节”——
             // 预取但还没写下去的段不算，否则列表里的体积比文件大，续传时又对不上。
             task.downloadedSize = written;
+            this.endPassive(task.id);
             return;
           }
           const batch: HlsSegment[] = segments.slice(i, i + batchSize);
@@ -594,6 +924,12 @@ export class HlsDownloader {
               stopAfterBatch = true;
             }
           } catch (e) {
+            // r513：带嗅探正文的任务不重拉清单（正文为准）——按原错误失败，
+            // 引擎自动重试会重新走 start()、继续用同一份正文。
+            if (bodyTask) {
+              logWarn(`HLS：分片拉取失败（${(e as Error).message}）；任务带嗅探清单正文，不重拉清单`);
+              throw e instanceof Error ? e : new Error(`${e}`);
+            }
             // r154：分片 403 可能是地址过期了（不是限速），重拉一次清单拿新地址再试。
             // r216：auth_key 过期后有些站不回 403、而是掐断连接（partial file），同样重拉清单。
             // 只有分片数一致（同一份内容）才换地址；重拉失败或次数用完就按原错误失败。
@@ -666,6 +1002,7 @@ export class HlsDownloader {
             // 被取消分片和缺口后的分片都不算已下），引擎 startTask 的尾巴
             // 随后走 onTaskPaused 对账；点继续就是全新一轮 start 续下。
             task.downloadedSize = written;
+            this.endPassive(task.id);
             return;
           }
         }
@@ -683,9 +1020,14 @@ export class HlsDownloader {
       task.downloadedSize = finalSize;
       task.totalSize = finalSize;
       this.segmentProgress.delete(task.id);
+      this.endPassive(task.id);
+      // r535：任务已完成，落盘的 browserOnly 标记随之清理（防陈旧条目
+      // 在任务 id 意外复用时误导新任务；id 本身是时间戳+随机后缀）
+      this.clearPersistedBrowserOnlyMark(task);
       hooks.onComplete(task);
     } catch (e) {
       this.segmentProgress.delete(task.id);
+      this.endPassive(task.id);
       // r216：别直接取 (e as Error).message——有些错误不是 Error 实例、或 message 本身是对象，
       // 拼进日志就变成 “[object Object]”，真实原因全丢了。先转成可读字符串。
       let msg: string = HlsDownloader.errorText(e);
@@ -733,49 +1075,307 @@ export class HlsDownloader {
     return `${segs.length}_${h.toString(16)}`;
   }
 
-  /** 拉一个 m3u8 清单的正文：原生先拉（带任务存的会话），403 再走 WebView。 */
+  /** 拉一个 m3u8 清单的正文：Aria2 → 原生（带任务存的会话）→ 原生+会话头
+   * （r514，实时会话）→ 浏览器上下文链。
+   * r513：任一通道返回空正文都不算成功、继续下一级——旧版导航取流返回空串时
+   * 整条链被短路，parsePlaylistContent 拿到空串后把任务误报成「播放列表为空」
+   * （2026-12-05 真机日志）。全链走完仍拿不到正文时抛真实错误，不抛空正文。
+   * r519：浏览器上下文链按「人在哪」分流——前台但浏览器页不在（回首页/切
+   * 页签）走宿主链（fetchPlaylistViaHostChain，整链在常驻宿主上跑）；人在
+   * 浏览器页或真后台走原链不变。 */
+  /**
+   * r534：已打标任务的清单先试「uTLS 直拉」取正文（fetchPlaylistText 的
+   * 前置级）：桥 utlsFetchToFile 落盘到任务目录临时文件再读回解码，头用
+   * 任务会话头（sessionHeadersFor，与分片同源）。成功返回正文；任何失败
+   * （桥不可用/非 2xx/异常/空正文）只打一行回落日志、返回 ''，由
+   * fetchPlaylistText 落回现行链——本函数绝不抛错。成功/回落各一行
+   * 「清单（uTLS）」前缀日志。不设判死门：uTLS 分片级判死（如 BYTERANGE
+   * 任务）不代表清单拉不到，逐次一试的成本只是一次快速失败。
+   */
+  private async fetchPlaylistViaUtls(playlistUrl: string, task: DownloadTaskInfo): Promise<string> {
+    const dir: string = task.filePath.substring(0, task.filePath.lastIndexOf('/'));
+    const tmpPath: string = `${dir}/.hls_utls_playlist_${task.id}.tmp`;
+    let failReason: string = '';
+    try {
+      const bridge: typeof import('./UtlsProbeBridge') | null = await HlsDownloader.getUtls();
+      if (!bridge) {
+        failReason = '桥不可用';
+      } else {
+        const session: SessionHeaderSet = this.sessionHeadersFor(task, playlistUrl);
+        const ua: string = session.headers['User-Agent'] ?? '';
+        const cookie: string = session.headers['Cookie'] ?? '';
+        const resultText: string = await bridge.utlsFetchToFileText(playlistUrl, task.referer,
+          cookie, ua, tmpPath);
+        // r535：清单路同样记账证书放宽（与分片级共用每任务一次的明示日志）
+        this.noteUtlsCertRelaxed(task, resultText);
+        const statusMatch: RegExpExecArray | null = /^STATUS: (\d+)$/m.exec(resultText);
+        const status: number = statusMatch ? parseInt(statusMatch[1], 10) : -1;
+        const errMatch: RegExpExecArray | null = /^ERROR: (.*)$/m.exec(resultText);
+        if (status >= 200 && status < 300 && !errMatch) {
+          // 读 Go 侧落下的清单文件（与分片级同口径：读完在 finally 删）
+          const stat: fs.Stat = fs.statSync(tmpPath);
+          if (stat.size <= 0) {
+            failReason = '落盘的清单是空文件';
+          } else {
+            const f: fs.File = fs.openSync(tmpPath, fs.OpenMode.READ_ONLY);
+            let buf: ArrayBuffer;
+            try {
+              buf = new ArrayBuffer(stat.size);
+              fs.readSync(f.fd, buf);
+            } finally {
+              fs.closeSync(f);
+            }
+            const body: string = new util.TextDecoder().decodeToString(new Uint8Array(buf));
+            if (body.trim().length > 0) {
+              logInfo(`清单（uTLS）：取到正文（${body.length} 字符）: ${playlistUrl.substring(0, 100)}`);
+              return body;
+            }
+            failReason = '正文为空';
+          }
+        } else {
+          failReason = errMatch ? errMatch[1] :
+            (status > 0 ? `HTTP ${status}` : '结果文本无 STATUS 行');
+        }
+      }
+    } catch (e) {
+      failReason = (e as Error).message;
+    } finally {
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch (e2) {
+        // 临时文件不在/删不掉都不阻塞
+      }
+    }
+    logWarn(`清单（uTLS）：未取到正文（${failReason}），回落现行清单链: ${playlistUrl.substring(0, 100)}`);
+    return '';
+  }
+
   private async fetchPlaylistText(playlistUrl: string, task: DownloadTaskInfo): Promise<string> {
+    // r534：已打标任务的清单（主清单/变体/刷新都经本漏斗）先试 uTLS
+    // 直拉，成功即用；失败（fetchPlaylistViaUtls 内部已打回落行）立即
+    // 落回下面现行链一字不改。未打标任务不进这一级，链路与从前一致。
+    if (this.browserOnlyTasks.has(task.id)) {
+      const utlsText: string = await this.fetchPlaylistViaUtls(playlistUrl, task);
+      if (utlsText.trim().length > 0) {
+        return utlsText;
+      }
+    }
     const headers: Record<string, string> = this.headersFor(task, playlistUrl);
     // r247：先试 Aria2（实测能过 CDN 的传输；失败就落回原有链路，不改下面任何逻辑）。
     try {
-      return await this.fetchPlaylistViaAria2(playlistUrl, headers, task);
+      const aria2Text: string = await this.fetchPlaylistViaAria2(playlistUrl, headers, task);
+      if (aria2Text.trim().length > 0) {
+        return aria2Text;
+      }
+      logWarn('清单 Aria2 返回空正文，改试原生');
     } catch (e) {
       logWarn(`清单 Aria2 拉取失败，改试原生: ${(e as Error).message}`);
     }
+    let lastError: Error = new Error('清单正文为空');
     try {
-      return await HttpClient.fetchText(playlistUrl, headers);
+      const nativeText: string = await HttpClient.fetchText(playlistUrl, headers);
+      if (nativeText.trim().length > 0) {
+        return nativeText;
+      }
+      lastError = new Error('清单正文为空（原生返回空正文）');
+      logWarn('清单原生返回空正文，改走浏览器上下文');
     } catch (e) {
-      // 原生被 CDN 按 TLS 指纹 403：改走浏览器（浏览器指纹 + Cookie）。
-      if (HlsDownloader.is403(e as Error)) {
-        // r236：先试隐藏 WebView 的真实导航取清单（loadUrl 带 Referer，不走 CORS；
-        // 老的 WebView“下载”路已证伪：startDownload 不带 Referer 会 403（36），
-        // 锚点点击只导航不下载——清单是文本，导航/下载都拿不到正文）。
-        if (NavWebFetcher.hasController()) {
-          logWarn(`清单原生拉取 403，改走导航取流: ${playlistUrl}`);
-          try {
-            const referer: string = headers['Referer'] ?? task.referer ?? '';
-            return await NavWebFetcher.fetchText(playlistUrl, referer);
-          } catch (err) {
-            logWarn(`清单导航取流也失败，改试 CDP: ${(err as Error).message}`);
-          }
+      lastError = e instanceof Error ? e : new Error(`${e}`);
+    }
+    // r514：进浏览器上下文链之前再插一级「原生+会话头」（实时会话 Cookie +
+    // 浏览器 UA）。这一级拿到正文，任务就不再依赖 WebView（应用后台也能下）。
+    // 成败都更新 lastError，后面的门控（403/空正文才进浏览器链）口径不变。
+    try {
+      const sessionText: string = await this.fetchPlaylistViaSessionNative(playlistUrl, task);
+      if (sessionText.trim().length > 0) {
+        return sessionText;
+      }
+      lastError = new Error('清单正文为空（原生+会话头返回空正文）');
+      logWarn('清单原生+会话头返回空正文，改走浏览器上下文');
+    } catch (e) {
+      lastError = e instanceof Error ? e : new Error(`${e}`);
+      logWarn(`清单原生+会话头失败: ${lastError.message}`);
+    }
+    // 原生被 CDN 按 TLS 指纹 403、或只回空正文：改走浏览器（浏览器指纹 + Cookie）。
+    if (HlsDownloader.is403(lastError) || lastError.message.indexOf('正文为空') >= 0) {
+      const referer: string = headers['Referer'] ?? task.referer ?? '';
+      // r519：先分流——人在前台但浏览器页不在（回了首页/切了页签，BrowserLite
+      // 已弹出、其取流 Web/主 Web/CDP 目标全随之销毁）时整段走宿主链
+      // （fetchPlaylistViaHostChain）；人在浏览器页、或应用真在后台时，走下面
+      // 原链逐字不变（真后台仍以 WEBVIEW_UNAVAILABLE 收尾、引擎按后台暂停、
+      // 回前台自动续传）。判据用 probeAttached（控制器还连着 Web 组件才算
+      // 「在」）而非引用非空：12:43 真机里控制器引用还在、组件已分离，
+      // 整链先白等 12 秒再逐级误报「应用在后台」而死。
+      // r523：分流先看同步信号 isBrowserPagePresent（导航栈事实，MainTabs 的
+      // BrowserDestination 在 onShown/onHidden/aboutToDisappear 里喂）——
+      // 页面刚被弹出的瞬间探针仍可能回阳性（r522 真机：任务启动后 1 秒内
+      // 回首页，分流误判浏览器页还在、整链掉进已销毁的浏览器页白等 30 秒）；
+      // 信号已灭就不再探、直接走宿主链；信号还在时仍走探针判读（r519
+      // 口径不变）。
+      if (WebViewFetcher.isAppForeground() &&
+        (!WebViewFetcher.isBrowserPagePresent() || !(await WebViewFetcher.probeAttached()))) {
+        // r521：宿主被旁听会话占用时 fetchPlaylistViaHostChain 直接抛
+        // ERR_HOST_BUSY 等待错误穿过本函数（不包成「未取到正文」失败），
+        // 引擎据此不计失败、延后重跑；只有真取不到正文才落下面这行。
+        const hostText: string = await this.fetchPlaylistViaHostChain(playlistUrl, task, headers, referer);
+        if (hostText.trim().length > 0) {
+          // r523 记账：本轮清单靠浏览器上下文取回（分片打标的证据门之一）
+          this.browserContextPlaylistTasks.add(task.id);
+          return hostText;
         }
-        // r239：再试 CDP——页面内 fetch 是子资源请求（CDN 放行），Network.getResponseBody
-        // 在网络层读正文，CORS 拦不住（导航已死：r238 日志 CDN 对导航直接 403）。
-        if (CdpFetcher.isAvailable()) {
-          logWarn(`清单改走 CDP: ${playlistUrl}`);
-          try {
-            const referer: string = headers['Referer'] ?? task.referer ?? '';
-            return await CdpFetcher.fetchText(playlistUrl, referer);
-          } catch (err) {
-            logWarn(`清单 CDP 也失败，改试 WebView fetch: ${(err as Error).message}`);
+        throw new Error(`清单正文未取到（原生最后错误：${lastError.message}；宿主链各级亦未取到正文）`);
+      }
+      try {
+        return await this.fetchPlaylistViaBrowserPageChain(playlistUrl, task, headers, referer, lastError);
+      } catch (e) {
+        const err: Error = e instanceof Error ? e : new Error(`${e}`);
+        // r523：场景重评——浏览器页链以分离类错误（或导航取流超时）收场、
+        // 且此刻复查确认浏览器页已不在（同步信号已灭或探针转阴）：不是
+        // 链本身不行，是进链时页面刚被弹出、分流判据被陈旧探针骗过
+        // （r522 真机正是此形：整轮失败烧掉一次自动重试，重试轮才走对
+        // 宿主链）。本轮内直接改走宿主链，不等下一轮重试。宿主链的
+        // ERR_HOST_BUSY 在下面直接 await、不经 catch，照 r521 口径穿过。
+        const detachedLike: boolean = isWebViewUnavailableError(err.message) ||
+          err.message.indexOf('导航取清单超时') >= 0;
+        if (detachedLike && WebViewFetcher.isAppForeground() &&
+          (!WebViewFetcher.isBrowserPagePresent() || !(await WebViewFetcher.probeAttached()))) {
+          logWarn(`清单：浏览器页链失败且页面已分离（${err.message}），场景重评：本轮改走宿主链`);
+          const hostText: string = await this.fetchPlaylistViaHostChain(playlistUrl, task, headers, referer);
+          if (hostText.trim().length > 0) {
+            this.browserContextPlaylistTasks.add(task.id);
+            return hostText;
           }
+          throw new Error(`清单正文未取到（原生最后错误：${lastError.message}；浏览器页已分离、宿主链各级亦未取到正文）`);
         }
-        // 退回 WebView fetch：清单的 CORS 头时有时无，碰运气。
-        if (WebViewFetcher.hasWebController()) {
-          return await WebViewFetcher.fetchText(playlistUrl, headers);
+        throw err;
+      }
+    }
+    throw lastError;
+  }
+
+  /**
+   * r523 抽出：清单的浏览器页链（原 fetchPlaylistText 后段逐字搬移，行为
+   * 与错误口径不变）——等挂载 → CDP → WebView fetch（r536 前导航取流
+   * 排在 CDP 之前，已整体摘除，见函数内 r536 注释）。任一级
+   * 取到正文即给任务记 browserContextPlaylistTasks 账（分片打标的证据门，
+   * 见 fetchSegmentAfterAria2 的 r523 注释）；全级失败抛原口径错误
+   * （各级原错 / 正文为空 / 入参 lastError），由 fetchPlaylistText 决定
+   * 是否做场景重评。
+   */
+  private async fetchPlaylistViaBrowserPageChain(playlistUrl: string, task: DownloadTaskInfo,
+    headers: Record<string, string>, referer: string, lastError: Error): Promise<string> {
+    // r515：进浏览器上下文链前先等 WebView 重新挂载（回前台续传竞态）。
+    await WebViewFetcher.waitUntilReady(HlsDownloader.WEBVIEW_REMOUNT_WAIT_MS);
+    // r536：导航取流级（原 r236 的 NavWebFetcher 一级）已整体摘除——
+    // r238 日志早已证明 CDN 对直接导航到 .m3u8 回 403（导航请求的
+    // Sec-Fetch-Dest 与子资源请求对不上），此后多轮真机日志里它也从未
+    // 成功过，只贡献 30 秒超时（r535 轮：37 秒启动耗时里 30 秒耗在它
+    // 身上，随后 CDP/宿主链都是秒级取到）。本链自此为 等挂载 → CDP →
+    // WebView fetch。NavWebFetcher 本体与取流 Web 挂载（BrowserLite 侧）
+    // 保留未删，只是再无调用方，留待后续清理。
+    // r239：再试 CDP——页面内 fetch 是子资源请求（CDN 放行），Network.getResponseBody
+    // 在网络层读正文，CORS 拦不住（导航已死：r238 日志 CDN 对导航直接 403）。
+    if (CdpFetcher.isAvailable()) {
+      logWarn(`清单改走 CDP: ${playlistUrl}`);
+      try {
+        const cdpText: string = await CdpFetcher.fetchText(playlistUrl, referer);
+        if (cdpText.trim().length > 0) {
+          this.browserContextPlaylistTasks.add(task.id);
+          return cdpText;
+        }
+        logWarn('清单 CDP 返回空正文，改试 WebView fetch');
+      } catch (err) {
+        logWarn(`清单 CDP 也失败，改试 WebView fetch: ${(err as Error).message}`);
+      }
+    }
+    // 退回 WebView fetch：清单的 CORS 头时有时无，碰运气。
+    if (WebViewFetcher.hasWebController()) {
+      const webText: string = await WebViewFetcher.fetchText(playlistUrl, headers);
+      if (webText.trim().length > 0) {
+        this.browserContextPlaylistTasks.add(task.id);
+        return webText;
+      }
+      throw new Error('清单正文为空（浏览器上下文各通道均未取到正文）');
+    }
+    throw lastError;
+  }
+
+  /**
+   * r519：清单宿主链——用户停在首页（浏览器页已弹出销毁）时，fetchPlaylistText
+   * 的浏览器环节改在根层常驻宿主（r518 的 SniffHost）上跑：
+   * 宿主 CDP → 宿主 fetch（r536 前排最后还有宿主导航取正文一级，已摘除，
+   * 见函数内 r536 注释）。
+   * CDP/fetch 两级在来源页上下文里取（与抓取时浏览器页 fetch 拉到变体正文
+   * 的条件一致）。判读标准与 r513 一致：任一级返回空正文不算成功、继续下一级；
+   * 全级走完仍无正文返回 ''，由调用方抛真实错误（不误报后台、不按后台暂停）。
+   * 宿主占用规则：旁听会话进行中时宿主归会话（宿主页是播放器页），本链整段
+   * 让行——r521 起抛 ERR_HOST_BUSY 等待错误（不再返回 ''），由引擎改判
+   * 等待、不计失败；无会话时本链用完在 finally 里置空宿主页，不留隐藏
+   * 播放器偷播。
+   */
+  private async fetchPlaylistViaHostChain(playlistUrl: string, task: DownloadTaskInfo,
+    headers: Record<string, string>, referer: string): Promise<string> {
+    if (CdpPassiveSniffer.hasActiveSession()) {
+      logWarn('清单（宿主）：旁听会话进行中，宿主被占用，清单宿主链本轮让行');
+      // r521：让行 ≠ 各级都没取到正文——抛带 ERR_HOST_BUSY 前缀的可区分
+      // 错误，上层据此改判等待（不计失败、延后重试）；混在 '' 里返回会被
+      // fetchPlaylistText 包成普通「未取到正文」失败、烧掉等待方的自动
+      // 重试次数（r520 真机实证）。下方 finally 的置空判断认会话存在、
+      // 不会误关宿主页，抛错穿过去是安全的。
+      throw new Error(`${ERR_HOST_BUSY}: 旁听会话进行中，宿主被占用，清单宿主链让行等待`);
+    }
+    if (!SniffHost.hasController()) {
+      logWarn('清单（宿主）：宿主 Web 未挂载，清单宿主链无从执行');
+      return '';
+    }
+    logInfo(`清单（宿主）：浏览器页不在，改走宿主链: ${playlistUrl.substring(0, 120)}`);
+    try {
+      // CDP/fetch 两级要页面上下文：先把任务来源页载入宿主（已在同一页则复用）
+      const pageUrl: string = task.referer ?? '';
+      if (pageUrl.length > 0) {
+        const loaded: boolean = await SniffHost.loadPage(pageUrl);
+        if (!loaded) {
+          logWarn('清单（宿主）：来源页载入失败，仍继续试 CDP/fetch 两级');
+        }
+      } else {
+        logWarn('清单（宿主）：任务无来源页，CDP/fetch 两级无从执行，宿主链无正文可取');
+      }
+      if (pageUrl.length > 0 && CdpFetcher.isHostAvailable()) {
+        try {
+          const cdpText: string = await CdpFetcher.fetchTextViaHost(playlistUrl, referer);
+          if (cdpText.trim().length > 0) {
+            logInfo(`清单（宿主）：CDP 取到正文（${cdpText.length} 字符）`);
+            return cdpText;
+          }
+          logWarn('清单（宿主）：CDP 返回空正文，改试宿主 fetch');
+        } catch (e) {
+          logWarn(`清单（宿主）：CDP 失败，改试宿主 fetch: ${(e as Error).message}`);
         }
       }
-      throw e instanceof Error ? e : new Error(`${e}`);
+      if (pageUrl.length > 0) {
+        try {
+          const webText: string = await WebViewFetcher.fetchTextViaHost(playlistUrl, headers);
+          if (webText.trim().length > 0) {
+            logInfo(`清单（宿主）：fetch 取到正文（${webText.length} 字符）`);
+            return webText;
+          }
+          logWarn('清单（宿主）：fetch 返回空正文，宿主链各级均未取到正文');
+        } catch (e) {
+          logWarn(`清单（宿主）：fetch 失败，宿主链各级均未取到正文: ${(e as Error).message}`);
+        }
+      }
+      // r536：宿主导航取正文级（SniffHost.fetchTextViaNav）已随浏览器页链
+      // 的导航取流一并摘除——与 NavWebFetcher 逐项同款的手法、同样的
+      // 导航 403 与 30 秒超时问题，且排在 CDP/fetch 之后从未轮到它成功
+      // 过。本链自此为 宿主 CDP → 宿主 fetch 两级；fetchTextViaNav
+      // 本体保留未删、已无调用方，留待后续清理。
+      return '';
+    } finally {
+      // 用完释放宿主（无旁听会话时）：别留一个载着视频页的隐藏 Web 在那儿
+      // 自动播。会话若已建起（引擎串行，正常不会）则归会话收尾管，这里不碰。
+      if (!CdpPassiveSniffer.hasActiveSession()) {
+        SniffHost.blank('清单宿主链结束');
+      }
     }
   }
 
@@ -991,6 +1591,8 @@ export class HlsDownloader {
     // 原生三次都失败且是 403 或连接层失败：改走 WebView 拉
     if (lastError && (HlsDownloader.is403(lastError) || HttpClient.isConnectionError(lastError)) &&
       WebViewFetcher.hasWebController()) {
+      // r515：先等 WebView 重新挂载（回前台续传竞态）。
+      await WebViewFetcher.waitUntilReady(HlsDownloader.WEBVIEW_REMOUNT_WAIT_MS);
       // r229：先试 WebView“下载”（不走 CORS，初始化分片是二进制文件，fetch 会被 CORS 拦）
       try {
         logWarn(`初始化分片原生拉取失败（${lastError.message}），改走 WebView 下载: ${uri}`);
@@ -1381,6 +1983,113 @@ export class HlsDownloader {
         onBytesOrig(t);
       }
     };
+    // r513：整段切浏览器上下文的任务：整批直走浏览器链（跳过 Aria2 批量
+    // 与原生兜底），逐片结算口径与桥不可用时的逐片路径一致。
+    if (this.browserOnlyTasks.has(task.id)) {
+      // r516：记本批耗时——旧版整批靠超时结算时日志里只有一个总时长，
+      // 分不清是通道慢还是某一级在干等；配合链内各级耗时日志一起看。
+      const browserBatchStart: number = Date.now();
+      // r532：浏览器链之前先走「uTLS 直拉」级：本级单片失败不结算
+      // 错误——该片回落浏览器链继续（不判死任务），只累计失败数；累计
+      // 3 片或 BYTERANGE/桥不可用判死本级后，剩余片整段回落浏览器链。
+      // r533：串行改 4 路工人池——每路工人取下一片之前查本级判死标记与
+      // 暂停/取消标志（与旁听 waitSegment 的停止口径一致）：判死时未取的
+      // 片回落浏览器链；标志已置时未取的片按取消结算，start() 的停止判定
+      // 会接住。在途片允许自然落定，落定后不再补新片。失败计数与判死都
+      // 发生在事件循环的同步段内（ArkTS 单线程），无竞态。
+      // r534：本级启动记账与单片失败计数/判死抽成共用小函数
+      // （ensureUtlsLevelStarted / noteUtlsSegmentFailure），单片路径
+      // （fetchSegment、fetchSegmentAfterAria2 尾巴）经
+      // fetchSegmentViaUtlsCounted 复用同一套口径，语义与 r533 逐项一致。
+      const pendingIdx: number[] = [];
+      if (!this.utlsDeadTasks.has(task.id)) {
+        this.ensureUtlsLevelStarted(task);
+        let utlsCursor: number = 0;
+        const utlsWorker = async (): Promise<void> => {
+          while (utlsCursor < batch.length) {
+            if (this.utlsDeadTasks.has(task.id)) {
+              // 本级已被判死：未取的片全部回落浏览器链（同步抽干，
+              // 其他工人随后见游标到尾自行退出）
+              while (utlsCursor < batch.length) {
+                pendingIdx.push(utlsCursor);
+                utlsCursor++;
+              }
+              return;
+            }
+            if (this.cancelFlags.has(task.id) || this.pauseFlags.has(task.id)) {
+              // 已暂停/取消：未取的片按取消结算，不再补新片
+              while (utlsCursor < batch.length) {
+                settledErrs[utlsCursor] = new Error('ARIA2_CANCELLED: 下载已被暂停取消');
+                utlsCursor++;
+              }
+              return;
+            }
+            const idx: number = utlsCursor;
+            utlsCursor++;
+            try {
+              settledBufs[idx] = await this.fetchSegmentViaUtls(task, batch[idx], onBytes);
+            } catch (e) {
+              const err: Error = e instanceof Error ? e : new Error(`${e}`);
+              // r534：计数/判死/日志与 r533 逐项一致，抽到共用小函数
+              // （判死已在判死点发生时只回落、不再计数）
+              this.noteUtlsSegmentFailure(task, batch[idx].index, err);
+              pendingIdx.push(idx);
+            }
+          }
+        };
+        const utlsWorkers: Promise<void>[] = [];
+        const workerCount: number = Math.min(UTLS_CONCURRENCY, batch.length);
+        for (let w = 0; w < workerCount; w++) {
+          utlsWorkers.push(utlsWorker());
+        }
+        await Promise.all(utlsWorkers);
+      } else {
+        for (let idx = 0; idx < batch.length; idx++) {
+          pendingIdx.push(idx);
+        }
+      }
+      if (pendingIdx.length > 0) {
+        if (this.cancelFlags.has(task.id) || this.pauseFlags.has(task.id)) {
+          // uTLS 段期间已被暂停/取消：待回落片不再进浏览器链，按取消结算，
+          // start() 的停止判定会接住（与工人取片前的标志检查同口径）
+          for (const idx of pendingIdx) {
+            settledErrs[idx] = new Error('ARIA2_CANCELLED: 下载已被暂停取消');
+          }
+        } else {
+          await Promise.all(pendingIdx.map(async (idx: number): Promise<void> => {
+            try {
+              settledBufs[idx] = await this.fetchSegmentViaBrowserChain(task, batch[idx], onBytes);
+            } catch (e) {
+              settledErrs[idx] = e instanceof Error ? e : new Error(`${e}`);
+            }
+          }));
+        }
+      }
+      const okCount: number = settledBufs.filter((b: ArrayBuffer | null): boolean => b !== null).length;
+      logInfo(`浏览器上下文批量分片结算: ${okCount}/${batch.length} 片已就绪（本批用时 ${Date.now() - browserBatchStart}ms）`);
+      return;
+    }
+    // r514：已验证「原生+会话头」可用的任务：整批直走该通道（跳过 Aria2
+    // 批量），逐片结算口径与 browserOnly 分支一致。某片在该通道失败（会话
+    // 可能已失效）→ 当场摘标记，该片落回 fetchSegment 的既有链路重试。
+    if (this.sessionNativeTasks.has(task.id)) {
+      await Promise.all(batch.map(async (seg: HlsSegment, idx: number): Promise<void> => {
+        try {
+          settledBufs[idx] = await this.fetchSegmentViaSessionNative(task, seg, onBytes);
+        } catch (e) {
+          this.sessionNativeTasks.delete(task.id);
+          logWarn(`分片 ${seg.index} 原生+会话头失败（${(e as Error).message}），摘除会话通道标记、该片改走原有链路`);
+          try {
+            settledBufs[idx] = await this.fetchSegment(task, seg, onBytes);
+          } catch (e2) {
+            settledErrs[idx] = e2 instanceof Error ? e2 : new Error(`${e2}`);
+          }
+        }
+      }));
+      const okCount: number = settledBufs.filter((b: ArrayBuffer | null): boolean => b !== null).length;
+      logInfo(`原生+会话头批量分片结算: ${okCount}/${batch.length} 片已就绪`);
+      return;
+    }
     const bridge: typeof import('./Aria2Bridge') | null = await HlsDownloader.getAria2();
     if (!bridge || typeof bridge.downloadBatch !== 'function') {
       await Promise.all(batch.map(async (seg: HlsSegment, idx: number): Promise<void> => {
@@ -1598,6 +2307,8 @@ export class HlsDownloader {
       return await HttpClient.fetchArrayBuffer(keyUri, headers);
     } catch (e) {
       if (HlsDownloader.is403(e as Error) && WebViewFetcher.hasWebController()) {
+        // r515：先等 WebView 重新挂载（回前台续传竞态）。
+        await WebViewFetcher.waitUntilReady(HlsDownloader.WEBVIEW_REMOUNT_WAIT_MS);
         logWarn(`密钥原生拉取 403，改走 WebView 下载: ${keyUri}`);
         try {
           return await this.fetchKeyViaWebViewDownload(keyUri, task);
@@ -1615,9 +2326,486 @@ export class HlsDownloader {
     }
   }
 
+  /**
+   * r516：经「被动旁听」抄一个分片（CdpPassiveSniffer）：不发新请求，等
+   * 播放器自己把这片取回来、从 CDP 响应体抄出落盘后读走。进度与限速口径
+   * 同 fetchSegmentViaCdp（拿到整片一次计入）。会话建不起来、扫掠收尾后
+   * 仍缺这片、或 BYTERANGE 分片（按地址匹配会串片）→ 判死本级（本进程内
+   * 不再试），抛错由链降级；单片等待超时/被暂停打断只是普通失败，会话还
+   * 活着，后续批次可再等。
+   */
+  private async fetchSegmentViaPassiveSniff(task: DownloadTaskInfo, seg: HlsSegment,
+    onBytes?: (task: DownloadTaskInfo) => void): Promise<ArrayBuffer> {
+    if (seg.byteRange.length > 0) {
+      this.passiveDeadTasks.add(task.id);
+      throw new Error('旁听终止：BYTERANGE 分片不走旁听（多片共用一个地址，按地址匹配会串片）');
+    }
+    const segments: HlsSegment[] | undefined = this.playlistSegments.get(task.id);
+    if (!segments) {
+      throw new Error('旁听终止：无清单上下文（start 未登记分片表）');
+    }
+    const dir: string = task.filePath.substring(0, task.filePath.lastIndexOf('/'));
+    const infos: PassiveSegmentInfo[] = segments.map((s: HlsSegment): PassiveSegmentInfo => {
+      return { index: s.index, uri: s.uri, duration: s.duration };
+    });
+    // r527 诊断：P0 基线 = 现行「原生+会话头」口径中的身份三件（UA+Referer+
+    // Cookie，按本分片地址现拼，与原生通道实际所发一致），随会话交给旁听器
+    // 内的探针电池。Cookie 值只在内存里传递、不进日志（sessionHeadersFor
+    // 本来就只回条数，这里也不记值）。
+    const p0Session: SessionHeaderSet = this.sessionHeadersFor(task, seg.uri);
+    const diagP0: Record<string, string> = {};
+    for (const key of ['User-Agent', 'Referer', 'Cookie']) {
+      const v: string | undefined = p0Session.headers[key];
+      if (v !== undefined && v.length > 0) {
+        diagP0[key] = v;
+      }
+    }
+    const setupErr: string = await CdpPassiveSniffer.startSession(task.id, dir, infos,
+      task.hlsDoneSegments, task.referer, diagP0);
+    if (setupErr.length > 0) {
+      // r518：「旁听等待：…」不是判死（会话被另一任务占用 / 应用在后台 /
+      // 宿主未挂载）——本轮抛错走兜底级，但不打判死标记，后续批次照常再试。
+      if (setupErr.indexOf('旁听等待') !== 0) {
+        this.passiveDeadTasks.add(task.id);
+      }
+      throw new Error(setupErr);
+    }
+    let path: string;
+    try {
+      path = await CdpPassiveSniffer.waitSegment(task.id, seg.index,
+        HlsDownloader.PASSIVE_WAIT_MS,
+        (): boolean => this.cancelFlags.has(task.id) || this.pauseFlags.has(task.id));
+    } catch (e) {
+      const err: Error = e instanceof Error ? e : new Error(`${e}`);
+      if (err.message.indexOf('旁听终止') === 0) {
+        this.passiveDeadTasks.add(task.id);
+      }
+      throw err;
+    }
+    // 读抄到的分片文件（与 WebView 下载路同口径：读完删临时文件）
+    const stat: fs.Stat = fs.statSync(path);
+    if (stat.size <= 0) {
+      throw new Error('旁听：抄到的分片是空文件');
+    }
+    const f: fs.File = fs.openSync(path, fs.OpenMode.READ_ONLY);
+    let buf: ArrayBuffer;
+    try {
+      buf = new ArrayBuffer(stat.size);
+      fs.readSync(f.fd, buf);
+    } finally {
+      fs.closeSync(f);
+    }
+    try {
+      fs.unlinkSync(path);
+    } catch (e2) {
+      // 临时文件删不掉也不阻塞
+    }
+    task.downloadedSize += buf.byteLength;
+    if (onBytes) {
+      onBytes(task);
+    }
+    await SpeedLimiter.getInstance().throttle(task.id, task.url, buf.byteLength);
+    return buf;
+  }
+
+  /** r535：任务输出目录（标记落盘与 .hls_* 临时文件同口径，从 filePath 推）。 */
+  private static taskDirOf(task: DownloadTaskInfo): string {
+    return task.filePath.substring(0, task.filePath.lastIndexOf('/'));
+  }
+
+  /** r535：browserOnly 标记落盘文件路径（按任务输出目录一份）。 */
+  private static browserOnlyMarksPath(task: DownloadTaskInfo): string {
+    return `${HlsDownloader.taskDirOf(task)}/.hls_browser_only_marks.json`;
+  }
+
+  /**
+   * r535：取某任务所在目录的落盘标记集合（首次访问时读盘载入、之后走
+   * 内存镜像）。文件不存在/内容损坏一律按空集合处理（打标只是加速路，
+   * 读不到最多退回进程内发现流程，绝不因此让下载失败）。
+   */
+  private loadBrowserOnlyMarks(task: DownloadTaskInfo): Set<string> {
+    const dir: string = HlsDownloader.taskDirOf(task);
+    const cached: Set<string> | undefined = this.browserOnlyPersisted.get(dir);
+    if (cached) {
+      return cached;
+    }
+    const ids: Set<string> = new Set<string>();
+    this.browserOnlyPersisted.set(dir, ids);
+    if (this.browserOnlyPersistLoaded.has(dir)) {
+      return ids;
+    }
+    this.browserOnlyPersistLoaded.add(dir);
+    try {
+      const path: string = HlsDownloader.browserOnlyMarksPath(task);
+      if (fs.accessSync(path)) {
+        const stat: fs.Stat = fs.statSync(path);
+        if (stat.size > 0) {
+          const f: fs.File = fs.openSync(path, fs.OpenMode.READ_ONLY);
+          let buf: ArrayBuffer;
+          try {
+            buf = new ArrayBuffer(stat.size);
+            fs.readSync(f.fd, buf);
+          } finally {
+            fs.closeSync(f);
+          }
+          const text: string = new util.TextDecoder().decodeToString(new Uint8Array(buf));
+          const parsed: string[] = JSON.parse(text) as string[];
+          if (Array.isArray(parsed)) {
+            for (const id of parsed) {
+              if (typeof id === 'string' && id.length > 0) {
+                ids.add(id);
+              }
+            }
+          }
+        }
+      }
+    } catch (e) {
+      logWarn(`browserOnly 标记落盘记录读取失败（按无记录处理）: ${(e as Error).message}`);
+    }
+    return ids;
+  }
+
+  /** r535：把某目录的落盘标记集合写回文件（集合空则删文件，不留空壳）。 */
+  private writeBrowserOnlyMarks(task: DownloadTaskInfo): void {
+    const ids: Set<string> = this.loadBrowserOnlyMarks(task);
+    const path: string = HlsDownloader.browserOnlyMarksPath(task);
+    try {
+      if (ids.size === 0) {
+        try {
+          fs.unlinkSync(path);
+        } catch (e2) {
+          // 文件不在就不管
+        }
+        return;
+      }
+      const f: fs.File = fs.openSync(path,
+        fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.READ_WRITE);
+      try {
+        fs.writeSync(f.fd, JSON.stringify(Array.from(ids)));
+      } finally {
+        fs.closeSync(f);
+      }
+    } catch (e) {
+      logWarn(`browserOnly 标记落盘失败（本进程内仍生效，重启后需重新发现）: ${(e as Error).message}`);
+    }
+  }
+
+  /**
+   * r535：打 browserOnly 标记的唯一入口（内存集合 + 落盘镜像同写）。
+   * 调用方保留各自原有的打标日志行，本函数不另打行。
+   */
+  private markBrowserOnlyTask(task: DownloadTaskInfo): void {
+    this.browserOnlyTasks.add(task.id);
+    const ids: Set<string> = this.loadBrowserOnlyMarks(task);
+    if (!ids.has(task.id)) {
+      ids.add(task.id);
+      this.writeBrowserOnlyMarks(task);
+    }
+  }
+
+  /**
+   * r535：start() 起步恢复落盘标记——命中则本轮直接按已打标顺序起步
+   * （清单 uTLS 前置、分片直走 uTLS，r534 口径），不再重付双 403 发现
+   * 与退避的代价（2026-12-09 22:07 真机：重启续传先白等退避 3 分钟）。
+   */
+  private restoreBrowserOnlyMark(task: DownloadTaskInfo): void {
+    if (this.browserOnlyTasks.has(task.id)) {
+      return;
+    }
+    if (this.loadBrowserOnlyMarks(task).has(task.id)) {
+      this.browserOnlyTasks.add(task.id);
+      logInfo(`HLS：任务 ${task.id} 的 browserOnly 标记已从落盘记录恢复，整段按已打标顺序起步（uTLS 直拉优先）`);
+    }
+  }
+
+  /**
+   * r535：清掉任务的 browserOnly 落盘标记（下载完成时由 start() 调、
+   * 任务被删时由 DownloadEngine.deleteTask 调）。内存集合不动——完成/
+   * 删除后该任务不会在本进程内再跑，留着无副作用。
+   */
+  clearPersistedBrowserOnlyMark(task: DownloadTaskInfo): void {
+    const ids: Set<string> = this.loadBrowserOnlyMarks(task);
+    if (ids.delete(task.id)) {
+      this.writeBrowserOnlyMarks(task);
+    }
+  }
+
+  /**
+   * r535：libfetcher 结果文本里 CERT_RELAXED: 1 的记账——Go 侧因坏边缘
+   * 证书校验失败、跳过校验重试过。每任务只打一行明示日志（放宽校验是
+   * 安全口径变化，必须出声、但不能逐片刷屏）。
+   */
+  private noteUtlsCertRelaxed(task: DownloadTaskInfo, resultText: string): void {
+    if (this.utlsCertRelaxedLogged.has(task.id)) {
+      return;
+    }
+    if (!/^CERT_RELAXED: 1$/m.test(resultText)) {
+      return;
+    }
+    this.utlsCertRelaxedLogged.add(task.id);
+    logWarn(`uTLS 直拉：证书校验失败后已跳过校验重试（CDN 坏边缘回的证书与目标域不符，Go 侧 CERT_RELAXED=1；本任务首次记录，后续不再重复）`);
+  }
+
+  /**
+   * r534 抽出（原 r532/r533 在 fetchBatchSettled 批量池内的启动记账，语义
+   * 不变）：uTLS 直拉级首次进入某任务时登记进度记账并打「本级启动」行；
+   * 已登记则直接返回。本级只服务已打标任务，故同处打一行 r534 的直走
+   * 说明（每任务每进程只打一次，与启动行同寿命）。
+   */
+  private ensureUtlsLevelStarted(task: DownloadTaskInfo): void {
+    if (this.utlsStartedTasks.has(task.id)) {
+      return;
+    }
+    this.utlsStartedTasks.add(task.id);
+    const totalSegs: HlsSegment[] | undefined = this.playlistSegments.get(task.id);
+    this.utlsProgress.set(task.id, {
+      base: task.hlsDoneSegments,
+      done: 0,
+      startMs: Date.now(),
+      total: totalSegs ? totalSegs.length : 0,
+      completedLogged: false
+    });
+    logInfo(`uTLS 直拉：本级启动（任务 ${task.id}，共 ${totalSegs ? totalSegs.length : '?'} 片，并发 ${UTLS_CONCURRENCY} 路）`);
+    logInfo(`uTLS 直拉：已打标任务直走本级（跳过 Aria2/原生/旁听）`);
+  }
+
+  /**
+   * r534 抽出（原 r532/r533 在批量池 catch 内的计数/判死，语义逐字不变）：
+   * uTLS 直拉级一片失败的统一处置——本级已被判死（BYTERANGE/桥不可用在
+   * 判死点已打过日志）时不再计数；否则累计失败数，满 3 片判死本级并打
+   * 放弃行，未满打单片回落行。判死标记只加不删（本进程内有效），这是
+   * r534 旁听启动门的防环根基：判死后回落旁听、旁听失败再重试也不会
+   * 让 uTLS 复活。
+   * r535 死亡分级：计数只认「带 HTTP 状态的失败」（UtlsSegmentError 且
+   * status>0——CDN 给了实答，如 403，说明指纹通道被门禁拒）；无状态的
+   * 传输错误（证书已由 Go 侧放宽兜底、DNS/超时/连接类，及非
+   * UtlsSegmentError 的本地异常）只打一行分级日志、该片照旧回落，
+   * 不计判死——间歇性边缘故障不许再把整级一秒判死。
+   */
+  private noteUtlsSegmentFailure(task: DownloadTaskInfo, segIndex: number, err: Error): void {
+    if (this.utlsDeadTasks.has(task.id)) {
+      // 本级已被判死（判死日志已在判死点打过）：本片只回落，不再计数
+      return;
+    }
+    const httpStatus: number = err instanceof UtlsSegmentError ? err.status : 0;
+    if (httpStatus <= 0) {
+      logWarn(`uTLS 直拉：分片 ${segIndex} 传输错误（${err.message}），不计本级判死，该片改走浏览器链`);
+      return;
+    }
+    const fails: number = (this.utlsFailCounts.get(task.id) ?? 0) + 1;
+    this.utlsFailCounts.set(task.id, fails);
+    if (fails >= 3) {
+      this.utlsDeadTasks.add(task.id);
+      logWarn(`uTLS 直拉：分片 ${segIndex} 失败（${err.message}），累计 3 片失败，本级放弃（任务 ${task.id}），整级回落浏览器链`);
+    } else {
+      logWarn(`uTLS 直拉：分片 ${segIndex} 失败（${err.message}，本级累计失败 ${fails}/3），该片改走浏览器链`);
+    }
+  }
+
+  /**
+   * r534：单片路径（fetchSegment、fetchSegmentAfterAria2 尾巴）用的
+   * uTLS 直拉入口：与批量池同一套启动记账与失败计数/判死（共用上面两个
+   * 小函数），成功返回缓冲；失败先计数（可能就此判死本级）再把原错误
+   * 抛回调用方，由调用方按各自原口径回落浏览器链/兜底各级。
+   */
+  private async fetchSegmentViaUtlsCounted(task: DownloadTaskInfo, seg: HlsSegment,
+    onBytes?: (task: DownloadTaskInfo) => void): Promise<ArrayBuffer> {
+    this.ensureUtlsLevelStarted(task);
+    try {
+      return await this.fetchSegmentViaUtls(task, seg, onBytes);
+    } catch (e) {
+      const err: Error = e instanceof Error ? e : new Error(`${e}`);
+      this.noteUtlsSegmentFailure(task, seg.index, err);
+      throw err;
+    }
+  }
+
+  /**
+   * r532：经「uTLS 直拉」拉一个分片（libfetcher.so，Chrome_152 指纹）：
+   * Go 侧把正文流式写到任务目录下的临时文件，本级读回成 ArrayBuffer 后
+   * 删临时文件——与旁听级「落盘→读回→删」完全同口径，返回的缓冲走
+   * start() 既有写盘/解密/计数流程，下游一行不改。进度与限速口径同
+   * fetchSegmentViaPassiveSniff（拿到整片一次计入）。头用任务现行会话头
+   * （sessionHeadersFor，与探针 P0 同源：实时 Cookie + 任务 Referer +
+   * 浏览器 UA）。失败一律抛错，由 fetchBatchSettled 的工人池（r533 起
+   * 4 路并发）按「累计 3 片放弃本级」处置；BYTERANGE 分片本级无 Range 手段，直接
+   * 判死本级（同旁听口径）。
+   */
+  private async fetchSegmentViaUtls(task: DownloadTaskInfo, seg: HlsSegment,
+    onBytes?: (task: DownloadTaskInfo) => void): Promise<ArrayBuffer> {
+    if (seg.byteRange.length > 0) {
+      this.utlsDeadTasks.add(task.id);
+      logWarn(`uTLS 直拉：BYTERANGE 分片不走本级，本级判死（任务 ${task.id}），整段回落浏览器链`);
+      throw new Error('uTLS 直拉终止：BYTERANGE 分片不走本级（FetchToFile 不带 Range）');
+    }
+    const bridge: typeof import('./UtlsProbeBridge') | null = await HlsDownloader.getUtls();
+    if (!bridge) {
+      this.utlsDeadTasks.add(task.id);
+      logWarn(`uTLS 直拉：桥不可用，本级判死（任务 ${task.id}），整段回落浏览器链`);
+      throw new Error('uTLS 直拉终止：桥加载失败');
+    }
+    const session: SessionHeaderSet = this.sessionHeadersFor(task, seg.uri);
+    const ua: string = session.headers['User-Agent'] ?? '';
+    const cookie: string = session.headers['Cookie'] ?? '';
+    const dir: string = task.filePath.substring(0, task.filePath.lastIndexOf('/'));
+    const tmpPath: string = `${dir}/.hls_utls_seg_${task.id}_${seg.index}.tmp`;
+    const segStartMs: number = Date.now();
+    const text: string = await bridge.utlsFetchToFileText(seg.uri, task.referer, cookie, ua, tmpPath);
+    // r535：Go 侧证书放宽过（CERT_RELAXED: 1）先记账（每任务一行明示）
+    this.noteUtlsCertRelaxed(task, text);
+    const statusMatch: RegExpExecArray | null = /^STATUS: (\d+)$/m.exec(text);
+    const status: number = statusMatch ? parseInt(statusMatch[1], 10) : -1;
+    const errMatch: RegExpExecArray | null = /^ERROR: (.*)$/m.exec(text);
+    if (status < 200 || status >= 300 || errMatch) {
+      // 失败不留临时文件（Go 侧失败时本就不落盘；这里再兜一手）
+      try {
+        if (fs.accessSync(tmpPath)) {
+          fs.unlinkSync(tmpPath);
+        }
+      } catch (e) {
+        // 临时文件不在就不管
+      }
+      const reason: string = errMatch ? errMatch[1] :
+        (status > 0 ? `HTTP ${status}` : '结果文本无 STATUS 行');
+      // r535：失败带上 HTTP 状态（无状态传输错误记 0），死亡分级靠它分流
+      throw new UtlsSegmentError(`uTLS 直拉分片失败: ${reason}`, status > 0 ? status : 0);
+    }
+    // 读 Go 侧落下的分片文件（与旁听级同口径：读完删临时文件）
+    const stat: fs.Stat = fs.statSync(tmpPath);
+    if (stat.size <= 0) {
+      throw new Error('uTLS 直拉：落盘的分片是空文件');
+    }
+    const f: fs.File = fs.openSync(tmpPath, fs.OpenMode.READ_ONLY);
+    let buf: ArrayBuffer;
+    try {
+      buf = new ArrayBuffer(stat.size);
+      fs.readSync(f.fd, buf);
+    } finally {
+      fs.closeSync(f);
+    }
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch (e2) {
+      // 临时文件删不掉也不阻塞
+    }
+    task.downloadedSize += buf.byteLength;
+    if (onBytes) {
+      onBytes(task);
+    }
+    await SpeedLimiter.getInstance().throttle(task.id, task.url, buf.byteLength);
+    // 本级进度记账：首片成功行、每 50 片速率行、整片完成行
+    const prog: UtlsLevelProgress | undefined = this.utlsProgress.get(task.id);
+    if (prog) {
+      prog.done++;
+      const elapsedMs: number = Date.now() - prog.startMs;
+      if (prog.done === 1) {
+        logInfo(`uTLS 直拉：首片成功（分片 ${seg.index}，${buf.byteLength} 字节，本片用时 ${Date.now() - segStartMs}ms）`);
+      }
+      if (prog.done % 50 === 0) {
+        const rate: string = elapsedMs > 0 ? (prog.done / (elapsedMs / 60000)).toFixed(1) : '?';
+        const totalText: string = prog.total > 0 ? `${prog.total}` : '?';
+        logInfo(`uTLS 直拉：进度 ${prog.base + prog.done}/${totalText}（本级速率 ${rate} 片/分）`);
+      }
+      if (!prog.completedLogged && prog.total > 0 && prog.base + prog.done >= prog.total) {
+        prog.completedLogged = true;
+        const rate: string = elapsedMs > 0 ? (prog.done / (elapsedMs / 60000)).toFixed(1) : '?';
+        logInfo(`uTLS 直拉：整片完成（本级共下 ${prog.done} 片，用时 ${Math.round(elapsedMs / 1000)} 秒，平均 ${rate} 片/分）`);
+      }
+    }
+    return buf;
+  }
+
+  /**
+   * r513：浏览器上下文分片链：WebView 下载 → CDP → WebView fetch（与
+   * fetchSegmentAfterAria2 里 WebView 优先路同一顺序），全失败才抛错。
+   * browserOnlyTasks 里的任务整段走这条链，不再碰 Aria2 与原生。
+   * r516：链首新增第一级「被动旁听抄分片」（零新请求），失败干净降级到
+   * 原有各级；各级补耗时日志——旧版链内等待全程无声（90 秒量级逐级干等），
+   * 真机只看到进度冻结，说不清卡在哪一级。
+   * r534：链首旁听级加启动门——已打标任务须 uTLS 级已判死才许进旁听
+   * （详见链内注释）；门本身与各级顺序均未动。
+   */
+  private async fetchSegmentViaBrowserChain(task: DownloadTaskInfo, seg: HlsSegment,
+    onBytes?: (task: DownloadTaskInfo) => void): Promise<ArrayBuffer> {
+    let lastError: Error | null = null;
+    // r516 第一级：被动旁听（判死后整任务跳过，不逐片重试）
+    // r518：旁听改走根层常驻宿主、不再依赖浏览器页，故排在 waitUntilReady
+    // 之前——用户停在首页时浏览器页已销毁，等挂载只会白等 12 秒还轮不到旁听。
+    // r534 旁听启动门：本链只服务已打标任务——uTLS 级未判死时落到本链的
+    // 片是逐片回落（uTLS 已试过该片或整批已试），不许在此启动旁听会话，
+    // 跳过旁听直接走下面需要浏览器页的各级；只有 uTLS 级已判死、流程
+    // 确实整段回落到浏览器链时，旁听才按原口径启动（判死标记本进程内
+    // 不撤销，旁听失败重试不会让 uTLS 复活成热循环）。
+    if (!this.passiveDeadTasks.has(task.id) &&
+      (!this.browserOnlyTasks.has(task.id) || this.utlsDeadTasks.has(task.id))) {
+      const sniffStart: number = Date.now();
+      try {
+        const buf: ArrayBuffer = await this.fetchSegmentViaPassiveSniff(task, seg, onBytes);
+        logInfo(`分片 ${seg.index} 经旁听抄到（${buf.byteLength} 字节，本级用时 ${Date.now() - sniffStart}ms）`);
+        return buf;
+      } catch (e) {
+        lastError = e instanceof Error ? e : new Error(`${e}`);
+        logWarn(`分片旁听失败（${lastError.message}，本级用时 ${Date.now() - sniffStart}ms），改试 WebView 下载: ${seg.uri.substring(0, 100)}`);
+      }
+    }
+    // r515：从 WebView 下载起的各级都要浏览器页——先等 WebView 重新挂载
+    // （回前台续传竞态）；等不到也照常往下走，由各通道按原口径报
+    // WEBVIEW_UNAVAILABLE、任务照原口径暂停。
+    await WebViewFetcher.waitUntilReady(HlsDownloader.WEBVIEW_REMOUNT_WAIT_MS);
+    const dlStart: number = Date.now();
+    try {
+      const buf: ArrayBuffer = await this.fetchSegmentViaWebViewDownload(task, seg, onBytes);
+      logInfo(`分片 ${seg.index} 经 WebView 下载取到（${buf.byteLength} 字节，本级用时 ${Date.now() - dlStart}ms）`);
+      return buf;
+    } catch (e) {
+      lastError = e instanceof Error ? e : new Error(`${e}`);
+      logWarn(`分片 WebView 下载失败（${lastError.message}，本级用时 ${Date.now() - dlStart}ms），改试 CDP: ${seg.uri.substring(0, 100)}`);
+    }
+    if (CdpFetcher.isAvailable()) {
+      try {
+        return await this.fetchSegmentViaCdp(task, seg, this.headersFor(task, seg.uri), onBytes);
+      } catch (e) {
+        lastError = e instanceof Error ? e : new Error(`${e}`);
+        logWarn(`分片 CDP 失败（${lastError.message}），改试 WebView fetch: ${seg.uri.substring(0, 100)}`);
+      }
+    }
+    try {
+      return await this.fetchSegmentViaWebView(task, seg, this.headersFor(task, seg.uri), onBytes);
+    } catch (e) {
+      lastError = e instanceof Error ? e : new Error(`${e}`);
+      logWarn(`分片 WebView fetch 也失败: ${seg.uri.substring(0, 100)} - ${lastError.message}`);
+    }
+    throw lastError ?? new Error(`分片下载失败: ${seg.uri}`);
+  }
+
   /** 拉取一个分片的二进制内容，带 3 次重试 */
   private async fetchSegment(task: DownloadTaskInfo, seg: HlsSegment,
     onBytes?: (task: DownloadTaskInfo) => void): Promise<ArrayBuffer> {
+    // r513：整段切浏览器上下文的任务直走浏览器链，不再试 Aria2/原生
+    // r534：已打标任务先走 uTLS 直拉（本级未判死时）——r533 前这里直奔
+    // 浏览器链、链首就是旁听，打标所在批次的兜底片全卡在旁听里干等
+    // （r532 真机 207 秒）。本级失败（已计数、可能就此判死）才落回
+    // 浏览器链，链内旁听门按判死状态放行（见 fetchSegmentViaBrowserChain）。
+    if (this.browserOnlyTasks.has(task.id)) {
+      if (!this.utlsDeadTasks.has(task.id)) {
+        try {
+          return await this.fetchSegmentViaUtlsCounted(task, seg, onBytes);
+        } catch (e) {
+          logWarn(`分片 ${seg.index} uTLS 直拉失败（${(e as Error).message}），改走浏览器链: ${seg.uri.substring(0, 100)}`);
+        }
+      }
+      return await this.fetchSegmentViaBrowserChain(task, seg, onBytes);
+    }
+    // r514：已验证会话头通道的任务直走该通道；失败（会话可能已失效）摘标记后
+    // 落回下面的 Aria2 首试 + 既有兜底链。
+    if (this.sessionNativeTasks.has(task.id)) {
+      try {
+        return await this.fetchSegmentViaSessionNative(task, seg, onBytes);
+      } catch (e) {
+        this.sessionNativeTasks.delete(task.id);
+        logWarn(`分片 ${seg.index} 原生+会话头失败（${(e as Error).message}），摘除会话通道标记、改走原有链路`);
+      }
+    }
     const headers: Record<string, string> = this.headersFor(task, seg.uri);
     let lastError: Error | null = null;
     // r247：先试 Aria2（实测能过 CDN 的传输；失败就落回原有链路，不改下面任何逻辑）。
@@ -1651,7 +2839,13 @@ export class HlsDownloader {
     // r229：先试 WebView“下载”（不走 CORS，.ts 能过），再试 WebView fetch（CORS 会拦 .ts）。
     // 但 WebView 也会失败（站点按 IP 限速/风控时，浏览器上下文一样 403）——以前这里直接 return，
     // 失败连日志都没有，只剩外层一句“HLS 下载失败: HTTP 403”。现在记日志并退回原生再试。
-    if (this.webViewPreferredTasks.has(task.id)) {
+    // r517：browserOnly 任务不走这条 WebView 优先路——它排在旁听级之前，
+    // 若不排除，browserOnly 任务的分片会先逐片 WebView 下载、永远轮不到旁听
+    // （r516 真机旁听零启动的根因之一，详见下方尾部旁听级注释）。整段跳过，
+    // 落到下方打标检查之后的尾部旁听级。
+    if (this.webViewPreferredTasks.has(task.id) && !this.browserOnlyTasks.has(task.id)) {
+      // r515：先等 WebView 重新挂载（回前台续传竞态）。
+      await WebViewFetcher.waitUntilReady(HlsDownloader.WEBVIEW_REMOUNT_WAIT_MS);
       try {
         return await this.fetchSegmentViaWebViewDownload(task, seg, onBytes);
       } catch (e) {
@@ -1671,6 +2865,22 @@ export class HlsDownloader {
         lastError = e as Error;
         logWarn(`分片 WebView 拉取失败（${lastError.message}），改回原生再试: ${seg.uri.substring(0, 100)}`);
         this.webViewPreferredTasks.delete(task.id);
+      }
+    }
+    // r514：Aria2 已失败、WebView 优先路不适用或已失败时，先试一级
+    // 「原生+会话头」（实时会话 Cookie + 浏览器 UA）。取到就给任务打标，
+    // 后续分片由 fetchSegment/fetchBatchSettled 直走该通道（跳过 Aria2）；
+    // 失败只记日志，继续下面既有的原生重试与浏览器兜底（r513 口径不变）。
+    if (!this.sessionNativeTasks.has(task.id)) {
+      try {
+        const session: SessionHeaderSet = this.sessionHeadersFor(task, seg.uri);
+        logInfo(`分片 ${seg.index} 改走原生+会话头（已附加会话头：Cookie ${session.cookieCount} 条）`);
+        const buf: ArrayBuffer = await this.fetchSegmentViaSessionNative(task, seg, onBytes);
+        this.sessionNativeTasks.add(task.id);
+        logInfo(`分片 ${seg.index} 经原生+会话头取到：任务 ${task.id} 后续分片直走会话头原生通道`);
+        return buf;
+      } catch (e) {
+        logWarn(`分片 ${seg.index} 原生+会话头失败: ${(e as Error).message}`);
       }
     }
     for (let attempt = 0; attempt < MAX_RETRY; attempt++) {
@@ -1721,6 +2931,22 @@ export class HlsDownloader {
           if (WebViewFetcher.hasWebController()) {
             break;
           }
+          // r535：立即打标——Aria2（aria2Error）与原生（本次）已双 403、
+          // 且证据门过（条件与循环后打标块逐字一致）时，不等退避睡满
+          // 30+60+90 秒：当场打标（落盘）并跳出循环，下方尾巴按 r534
+          // 顺序先走 uTLS。同批并发的兄弟分片见任务已打标也直接跳出，
+          // 不再各自磨一轮退避（2026-12-09 22:07 真机：重启续传先白等
+          // 3 分钟才打标）。证据门不过（可能只是限速/风控）才走下面
+          // 原有的慢速退避——退避自此只服务未打标任务与门不过的情形。
+          if (this.browserOnlyTasks.has(task.id)) {
+            break;
+          }
+          if (aria2Error && HlsDownloader.is403(aria2Error) &&
+            (task.playlistText.length > 0 || this.browserContextPlaylistTasks.has(task.id))) {
+            this.markBrowserOnlyTask(task);
+            logWarn(`分片 Aria2 与原生均被 403：任务 ${task.id} 立即打标（不等退避），剩余分片整段改走浏览器上下文`);
+            break;
+          }
           this.slowTasks.add(task.id);
           if (!this.rateLimitLogged.has(task.id)) {
             this.rateLimitLogged.add(task.id);
@@ -1741,39 +2967,106 @@ export class HlsDownloader {
         await HlsDownloader.sleep(1000 * (attempt + 1));
       }
     }
-    // 原生失败且是 403 或连接层失败：改走 WebView 拉（浏览器 TLS 指纹 + Cookie，CDN 认浏览器才放行）
-    // r229：先试 WebView“下载”（不走 CORS，.ts 能过），再试 WebView fetch（CORS 会拦 .ts）
-    if (lastError && (HlsDownloader.is403(lastError) || HttpClient.isConnectionError(lastError)) &&
-      WebViewFetcher.hasWebController()) {
-      try {
-        logWarn(`分片原生拉取失败（${lastError.message}），改走 WebView 下载: ${seg.uri}`);
-        const buf: ArrayBuffer = await this.fetchSegmentViaWebViewDownload(task, seg, onBytes);
-        this.webViewPreferredTasks.add(task.id);
-        return buf;
-      } catch (e) {
-        lastError = e as Error;
-        logWarn(`分片 WebView 下载也失败，改试 CDP: ${seg.uri} - ${lastError.message}`);
+    // r513：带嗅探正文的任务，本片在 Aria2（aria2Error）与原生（lastError）
+    // 两条通道都吃 403——该 CDN 只认浏览器会话已成定局：打上 browserOnly
+    // 标记，剩余分片整段切浏览器上下文（本片仍走下面的兜底链完成）。
+    // r523：打标的证据门补一条——本轮清单是经浏览器上下文链才取回的
+    // （browserContextPlaylistTasks 有账）：原生各级拉清单先全灭、只有
+    // 浏览器上下文能取回，与「带嗅探正文」同等证明该 CDN 只认浏览器
+    // 会话。r522 真机定性：旧门只有 playlistText 一条，没带嗅探正文、
+    // start 时现拉清单的任务恒过不了门——打标永不发生，下方旁听级被
+    // browserOnly 门挡在外面且全程无一行日志，分片双 403 后整链掉进
+    // 旧尾巴、旁听零调用。门不过时也必须出声（每任务只记一次）：写明
+    // 被哪道门挡住，跳过不许再静默。
+    if (aria2Error && HlsDownloader.is403(aria2Error) &&
+      lastError && HlsDownloader.is403(lastError) && !this.browserOnlyTasks.has(task.id)) {
+      if (task.playlistText.length > 0 || this.browserContextPlaylistTasks.has(task.id)) {
+        // r535：走统一打标入口（内存 + 落盘同写）；r535 起多数任务已在
+        // 重试循环内立即打标、到不了这里，本块保留给页面在场（循环首
+        // 次 403 即 break）等未在循环内打标的路径。
+        this.markBrowserOnlyTask(task);
+        logWarn(`分片 Aria2 与原生均被 403：任务 ${task.id} 剩余分片整段改走浏览器上下文`);
+      } else if (!this.browserOnlyMarkDeniedLogged.has(task.id)) {
+        this.browserOnlyMarkDeniedLogged.add(task.id);
+        logWarn(`分片 Aria2 与原生均被 403，但任务 ${task.id} 未打 browserOnly 标记：无嗅探清单正文、本轮清单亦非浏览器上下文取回（打标证据门未过）——本片继续走下方浏览器兜底各级，后续分片不直走旁听`);
       }
-      // r239：CDP（页面 fetch 是子资源请求，getResponseBody 在网络层读正文，CORS 拦不住）。
-      if (CdpFetcher.isAvailable()) {
+    }
+    // 原生失败且是 403 或连接层失败：改走浏览器上下文各级兜底
+    // r229：先试 WebView“下载”（不走 CORS，.ts 能过），再试 WebView fetch（CORS 会拦 .ts）
+    if (lastError && (HlsDownloader.is403(lastError) || HttpClient.isConnectionError(lastError))) {
+      // r517：browserOnly 任务先走旁听级——这是 r516 旁听真机零启动的根因处：
+      // r516 只把旁听接在 fetchSegmentViaBrowserChain 首级，而任务打上
+      // browserOnly 标记的那一批走的是本函数（fetchSegmentAfterAria2）的兜底
+      // 尾巴，本片与同批其余片都从这里直奔 WebView 下载；要等本批全部结算、
+      // 下一批进 fetchBatchSettled 才轮得到那条链——12:08 真机一轮里第一批
+      // 在尾巴里耗尽日志窗口都没结算完，旁听从未被进入。在打标点同一调用的
+      // 尾部先试旁听（会话启动/判死口径与链内 fetchSegmentViaPassiveSniff
+      // 完全一致），才满足「旁听先于任何逐片 WebView 下载」。
+      // r518：旁听改走根层常驻宿主后，用户停在首页（浏览器页已销毁、
+      // hasWebController 为 false）时也必须能进这一级——旁听级自此提出
+      // hasWebController 门外；门内仍是需要浏览器页的 WebView 下载/CDP/fetch，
+      // 口径与 r517 前逐字一致。
+      // r534：尾巴顺序重排——已打标任务先走 uTLS 直拉（打标刚在本函数
+      // 上方发生的那批正是 r532 真机卡 207 秒的现场：标记打完，同批兜底
+      // 片直奔旁听整批干等）。本级未判死时先试本级（与批量池共用计数/
+      // 判死），失败才往下走；旁听级加判死门：只有本级已判死才许启动
+      // 会话，未判死时跳过旁听、直接走下方 hasWebController 门内的
+      // WebView 下载/CDP/fetch（口径与链内启动门一致，防环同理：判死
+      // 标记本进程内不撤销）。
+      if (this.browserOnlyTasks.has(task.id) && !this.utlsDeadTasks.has(task.id)) {
         try {
-          logWarn(`分片改走 CDP: ${seg.uri}`);
-          const buf: ArrayBuffer = await this.fetchSegmentViaCdp(task, seg, headers, onBytes);
+          const buf: ArrayBuffer = await this.fetchSegmentViaUtlsCounted(task, seg, onBytes);
+          logInfo(`分片 ${seg.index} 经 uTLS 直拉取到（${buf.byteLength} 字节）`);
+          return buf;
+        } catch (e) {
+          logWarn(`分片 ${seg.index} uTLS 直拉失败（${(e as Error).message}），改试浏览器兜底各级: ${seg.uri.substring(0, 100)}`);
+        }
+      }
+      if (this.browserOnlyTasks.has(task.id) && this.utlsDeadTasks.has(task.id) &&
+        !this.passiveDeadTasks.has(task.id)) {
+        const sniffStart: number = Date.now();
+        try {
+          const buf: ArrayBuffer = await this.fetchSegmentViaPassiveSniff(task, seg, onBytes);
+          logInfo(`分片 ${seg.index} 经旁听抄到（${buf.byteLength} 字节，本级用时 ${Date.now() - sniffStart}ms）`);
+          return buf;
+        } catch (e) {
+          const sniffErr: Error = e instanceof Error ? e : new Error(`${e}`);
+          logWarn(`分片旁听失败（${sniffErr.message}，本级用时 ${Date.now() - sniffStart}ms），改试浏览器兜底各级: ${seg.uri.substring(0, 100)}`);
+        }
+      }
+      if (WebViewFetcher.hasWebController()) {
+        // r515：先等 WebView 重新挂载（回前台续传竞态）。
+        await WebViewFetcher.waitUntilReady(HlsDownloader.WEBVIEW_REMOUNT_WAIT_MS);
+        try {
+          logWarn(`分片原生拉取失败（${lastError.message}），改走 WebView 下载: ${seg.uri}`);
+          const buf: ArrayBuffer = await this.fetchSegmentViaWebViewDownload(task, seg, onBytes);
           this.webViewPreferredTasks.add(task.id);
           return buf;
         } catch (e) {
           lastError = e as Error;
-          logWarn(`分片 CDP 也失败，改试 WebView fetch: ${seg.uri} - ${lastError.message}`);
+          logWarn(`分片 WebView 下载也失败，改试 CDP: ${seg.uri} - ${lastError.message}`);
         }
-      }
-      try {
-        logWarn(`分片改走 WebView fetch: ${seg.uri}`);
-        const buf: ArrayBuffer = await this.fetchSegmentViaWebView(task, seg, headers, onBytes);
-        this.webViewPreferredTasks.add(task.id);
-        return buf;
-      } catch (e) {
-        lastError = e as Error;
-        logWarn(`分片 WebView 兜底也失败: ${seg.uri} - ${lastError.message}`);
+        // r239：CDP（页面 fetch 是子资源请求，getResponseBody 在网络层读正文，CORS 拦不住）。
+        if (CdpFetcher.isAvailable()) {
+          try {
+            logWarn(`分片改走 CDP: ${seg.uri}`);
+            const buf: ArrayBuffer = await this.fetchSegmentViaCdp(task, seg, headers, onBytes);
+            this.webViewPreferredTasks.add(task.id);
+            return buf;
+          } catch (e) {
+            lastError = e as Error;
+            logWarn(`分片 CDP 也失败，改试 WebView fetch: ${seg.uri} - ${lastError.message}`);
+          }
+        }
+        try {
+          logWarn(`分片改走 WebView fetch: ${seg.uri}`);
+          const buf: ArrayBuffer = await this.fetchSegmentViaWebView(task, seg, headers, onBytes);
+          this.webViewPreferredTasks.add(task.id);
+          return buf;
+        } catch (e) {
+          lastError = e as Error;
+          logWarn(`分片 WebView 兜底也失败: ${seg.uri} - ${lastError.message}`);
+        }
       }
     }
     if (lastError) {
