@@ -170,6 +170,27 @@
  * 到分片响应、getResponseBody 首片成功/每片失败（原文）、跳播扫掠每步与
  * 覆盖率、最终「旁听完成 X/Y 片」一行结论。成功抄取只在首片与每满 10 片
  * 时记一行聚合，避免把运行日志（导出上限约 800 条）刷爆。
+ *
+ * r547（旁听地址表自愈，用户批准）：r546 真机定案的下半场——第 854 片
+ * 不是「认片口径」问题而是「地址本身脱钩」：存量清单正文是抓取当刻的
+ * 快照，该片登记地址今日已 404（uTLS 直拉实证）、宿主 CDP 按存量地址
+ * 补抓 403；而播放器在会话里用现行地址请求该片回 200（被落选——现行
+ * 地址与登记地址在文件名层即不同，三级容错也认不下），其后现行地址又
+ * 迅速转 403——可取窗口很短。会话里播放器现拉的媒体清单（video.m3u8 /
+ * v.m3u8）此前只以落选样本出现、从未被利用。本轮只加地址刷新，不动
+ * r546 认片三级与看门狗口径：
+ * ①会话内清单刷新——监听到与任务同目录/同变体（父目录）的媒体清单
+ * 响应（.m3u8 / mpegurl）时取其正文，按序号解析分片地址序列：总数与
+ * 存量不一致整表不刷新（防串片）；主清单（含 STREAM-INF）跳过；只
+ * 更新未抄片的登记地址并重建全部认片索引，逐片打「清单刷新」日志；
+ * 刷新后的现行地址另存静态表（跨会话存活，与 r539 结论表同款），供
+ * HlsDownloader 的看门狗/补片链取用。刷新是事件驱动：清单响应在宿主
+ * 页载入阶段就到（样本 #1–#3 期），正文一到即处理，通常赶在起播/首轮
+ * 扫掠之前落表。
+ * ②落选 200 候选地址——分片样响应落选但状态 2xx 且路径落在期望目录
+ * 内时，按扫掠当前目标序号把其完整地址记为该片的候选现行地址（静态
+ * 表，每片每会话一行日志）；序号归属拿不准（无扫掠目标/目标已抄）
+ * 时不记。看门狗补抓在清单刷新未生效时先试候选、再回现行/存量地址。
  */
 import webSocket from '@ohos.net.webSocket';
 import webview from '@ohos.web.webview';
@@ -178,9 +199,13 @@ import util from '@ohos.util';
 import fs from '@ohos.file.fs';
 import { BusinessError } from '@ohos.base';
 import { logInfo, logWarn } from '../utils/Logger';
+import { resolveUrl } from '../utils/UrlUtils';
 import { WebViewFetcher } from './WebViewFetcher';
 import { SniffHost } from './SniffHost';
 import { SniffBackgroundKeepAlive } from './SniffBackgroundKeepAlive';
+import { taskpool } from '@kit.ArkTS';
+import { sniffBodyToFile, SniffBodyResult } from './SniffBodyWorker';
+import { BrowserGateHosts } from './BrowserGateHosts';
 
 /** 旁听需要的分片信息（HlsDownloader 从解析好的清单里给） */
 export interface PassiveSegmentInfo {
@@ -207,6 +232,32 @@ interface SniffWaiter {
   reject: (err: Error) => void;
   timer: number;
   stopTimer: number;
+}
+
+/** r548：待抄正文的背压队列项——只存序号与 requestId（元数据），正文在
+ * 泵到该项时才经 getResponseBody 取回，多 MB 字符串不在任何队列里堆积 */
+interface BodyJob {
+  idx: number;
+  requestId: string;
+}
+
+/**
+ * r553：序号认片签名——某个分片的已存地址解析出的「序号指纹」：
+ * dir 为目录（路径去掉文件名、不含主机）；template 为「序号文本候
+ * 选」（原文件名干或其 base64 解码文本）里把该分片序号的那段数字
+ * 替换成 \u0001 后的整串。响应侧用同一套解析现算模板，模板与目录
+ * 都对上才认——约束细节见 buildIndexClaimSigs 注（宁落选不误认）。
+ */
+interface IndexClaimSig {
+  dir: string;
+  template: string;
+}
+
+/** r553：文本里的一段极大数字串（digitRunsOf 的产出） */
+interface DigitRun {
+  start: number;
+  len: number;
+  value: number;
 }
 
 interface CtxInfo {
@@ -246,6 +297,40 @@ interface DiagHeaderPair {
   value: string;
 }
 
+/**
+ * r539：探针电池结论（直拉接管的判读凭据）。电池跑完时由 runDiagProbes
+ * 填好存进会话与静态表，HlsDownloader 在批次边界凭它决定是否把剩余
+ * 分片从旁听抄取切给直拉：p7Status 为 2xx → uTLS 路线（配方 = 捕获的
+ * 播放器 UA/Referer + P0 存量 Cookie，与 P7 探针逐项同口径）；
+ * p1Status 为 2xx → 原生路线（头表 = playerHeaders，即 P1 全量复刻表）。
+ * 状态 0 = 该探针异常/未跑出状态码。结论只是「探针那一片、那一刻」
+ * 的实测，接管后仍按死亡分级判读、失败退回旁听，不当定论写死。
+ */
+export interface DiagTakeoverVerdict {
+  p1Status: number;
+  p7Status: number;
+  /** P1 全量复刻头表（原生接管路线逐字用它） */
+  playerHeaders: Record<string, string>;
+  /** P7 配方三件：播放器实际 UA / Referer / P0 存量 Cookie */
+  utlsUa: string;
+  utlsReferer: string;
+  utlsCookie: string;
+  /** 探针目标分片序号（判读用） */
+  probeSegIndex: number;
+}
+
+/**
+ * r546：会话等待快照（HlsDownloader 的漏接看门狗判读用）：会话还活着时
+ * 「已覆盖的最大分片序号」与本会话新抄数——某片迟迟未到、而序号比它大
+ * 的片已被抄到，即播放器已越过该片、不会再为它发请求（至少本轮扫掠
+ * 内），是「漏接」区别于「还没轮到」的决定性信号。
+ */
+export interface SniffWaitSnapshot {
+  maxCovered: number;
+  captured: number;
+  covered: number;
+}
+
 /** 一次旁听会话的全部状态（同一时刻只允许一个会话：页面里只有一个播放器） */
 class SniffSession {
   taskId: string = '';
@@ -254,6 +339,41 @@ class SniffSession {
   total: number = 0;
   /** r525：键 = 分片 URL 的 pathname+search（去主机名，CDN 主机名会轮换） */
   urlToIndex: Map<string, number> = new Map<string, number>();
+  /** r546：抄取匹配的容错索引（精确键未命中时的认片兜底，全部要求键在
+   * 清单内唯一——同键多片即视为歧义、不登记，宁漏勿错认）：去查询串的
+   * pathname 键、兄弟键（祖父目录/文件名，去查询串）、文件名键。定案背
+   * 景：2026-12-10 真机三进程同型——续传首片（第 854 片）的播放器请求
+   * 路径落在期望目录内却精确未命中（清单登记地址与播放器实际请求在查
+   * 询串/变体目录/文件名任一层有别），该片永不被认下、整批永不结算。 */
+  pathOnlyToIndex: Map<string, number> = new Map<string, number>();
+  siblingPathToIndex: Map<string, number> = new Map<string, number>();
+  fileNameToIndex: Map<string, number> = new Map<string, number>();
+  /** r546：经容错索引认下过的分片（认片日志每片至多一行） */
+  fallbackNoted: Set<number> = new Set<number>();
+  /** r547：每片当前登记的完整地址（建会话时 = 存量清单地址；会话内
+   * 清单刷新命中后逐片更新为现行地址）——全部认片索引由本表重建，
+   * 是会话内地址的唯一事实来源 */
+  segUriByIndex: Map<number, string> = new Map<number, string>();
+  /** r553：序号认片签名表（分片序号 → 该片全部签名候选；rebuildIndexes
+   * 随其余认片索引一并重建），见 IndexClaimSig 注 */
+  indexClaimByIndex: Map<number, IndexClaimSig[]> = new Map<number, IndexClaimSig[]>();
+  /** r547：待取正文的清单响应（requestId → 清单地址）——媒体清单响应
+   * 在 onResponseReceived 登记、onLoadingFinished 时取正文刷新地址表 */
+  playlistReqs: Map<string, string> = new Map<string, string>();
+  /** r547：清单正文取用节流——同一时刻只取一份、两次取用至少间隔
+   * PLAYLIST_FETCH_GAP_MS（播放器可能反复拉同一清单，刷新幂等） */
+  playlistFetchBusy: boolean = false;
+  lastPlaylistFetchAt: number = 0;
+  /** r547：清单分片数不一致的日志已记条数（上限 3，防反复拉清单刷屏） */
+  refreshMismatchLogs: number = 0;
+  /** r547：扫掠当前目标序号（runSweep 每轮 seek 前更新；-1 = 尚无目标）
+   * ——落选 200 响应的候选地址按它归属，拿不准时不记 */
+  sweepTarget: number = -1;
+  /** r547：已记过候选地址的分片（候选日志每片每会话至多一行） */
+  candidateNoted: Set<number> = new Set<number>();
+  /** r546：等待者登记时刻（分片序号 → 首个等待者登记的毫秒时刻）——
+   * 心跳行带出「未结算缺片 + 最长已等时长」，同类卡滞日志自明 */
+  waiterSince: Map<number, number> = new Map<number, number>();
   /** 每片在时间轴上的起始秒（跳播扫掠定位用） */
   cumStart: number[] = [];
   durations: number[] = [];
@@ -269,6 +389,11 @@ class SniffSession {
   tornDown: boolean = false;
   /** requestId → 分片序号（响应 2xx 已到、等 loadingFinished 抄体） */
   requestIndex: Map<string, number> = new Map<string, number>();
+  /** r548：正文抄取的串行背压队列（见 BodyJob）——同一时刻只让一份正文
+   * 在「取回 + worker 解码落盘」管线里，防多份多 MB 正文同刻压进
+   * TaskPool 共享堆（2026-12-10 六次 OOM 崩溃的并发侧成因） */
+  bodyJobs: BodyJob[] = [];
+  bodyBusy: boolean = false;
   /** 已记过异常状态的分片（同一片只记一次，别刷屏） */
   anomalyLogged: Set<number> = new Set<number>();
   waiters: Map<number, SniffWaiter[]> = new Map<number, SniffWaiter[]>();
@@ -320,6 +445,8 @@ class SniffSession {
   diagP0Headers: Record<string, string> = {};
   /** r527 诊断：探针电池是否已启动（每会话只跑一次） */
   diagProbesStarted: boolean = false;
+  /** r539：探针电池结论（跑完才有；HlsDownloader 直拉接管的判读凭据） */
+  diagVerdict: DiagTakeoverVerdict | null = null;
   /** r528：已发出过匹配分片请求/响应的 frameId 集合（候选打分的最强信号） */
   trafficFrames: Set<string> = new Set<string>();
   /** r531：已向清单主机发过任何请求的 frameId 集合（清单与分片同主机，
@@ -385,6 +512,88 @@ export class CdpPassiveSniffer {
   private static nextMsgId: number = 1;
   private static pendingCommands: Map<number, PendingCmd> = new Map<number, PendingCmd>();
   private static msgLogCount: number = 0;
+  /** r539：探针结论静态表（任务 id → 结论）：会话收尾后仍可查——
+   * HlsDownloader 在批次边界判读接管时，会话可能已被接管动作本身
+   * 或异常收尾拆掉，结论不能只挂在会话对象上。 */
+  private static verdicts: Map<string, DiagTakeoverVerdict> = new Map<string, DiagTakeoverVerdict>();
+  /** r552：探针结论落账时刻（任务 id → 毫秒）：接管判死后只有比判死
+   * 更晚落账的新结论才许复活接管（见 HlsDownloader.maybeStartTakeover）。 */
+  private static verdictTimes: Map<string, number> = new Map<string, number>();
+  /** r547：清单刷新后的现行地址静态表（任务 id → 序号 → 完整地址）：
+   * 会话收尾后仍可查——HlsDownloader 的看门狗/补片链可能在会话已拆
+   * 后才取地址（与 r539 结论表同款理由）。只收录经会话清单正文证实
+   * 的刷新，不收录落选候选（候选另存下表）。 */
+  private static liveAddresses: Map<string, Map<number, string>> = new Map<string, Map<number, string>>();
+  /** r547：落选 200 候选地址静态表（任务 id → 序号 → 完整地址）：
+   * 来历是播放器本人的 2xx 响应、但序号归属靠扫掠目标推定，未经清单
+   * 证实——补抓时只许先试它、失败必须回现行/存量地址（见 HlsDownloader
+   * fetchParkedSegment 的 r547 段）。 */
+  private static candidateAddresses: Map<string, Map<number, string>> = new Map<string, Map<number, string>>();
+  /** r547：清单正文两次取用的最小间隔（毫秒） */
+  private static readonly PLAYLIST_FETCH_GAP_MS: number = 5000;
+  /** r539：宿主目标 id 缓存——任一次成功锁定宿主目标（预挂载/旧序
+   * connect）后记下其 CDP 目标 id（id 跨导航不变），后续预挂载凭 id
+   * 直接认人，不再依赖 URL 标记/空白唯一性（见 preConnect 的 r539 段）。 */
+  private static hostTargetId: string = '';
+
+  /**
+   * r539：取某任务最近一轮探针电池的结论（没有 = 电池还没跑完/没跑）。
+   * HlsDownloader 直拉接管的唯一判读入口。
+   */
+  static takeoverVerdict(taskId: string): DiagTakeoverVerdict | null {
+    const v: DiagTakeoverVerdict | undefined = CdpPassiveSniffer.verdicts.get(taskId);
+    return v === undefined ? null : v;
+  }
+
+  /** r552：某任务探针结论的落账时刻（毫秒；从未落账回 0）。 */
+  static verdictStoredAt(taskId: string): number {
+    const t: number | undefined = CdpPassiveSniffer.verdictTimes.get(taskId);
+    return t === undefined ? 0 : t;
+  }
+
+  /**
+   * r547：某片经会话内清单刷新证实的现行地址（无刷新记录返回 ''）。
+   * HlsDownloader 看门狗/补片链取地址时先问这里，命中即弃存量地址。
+   */
+  static liveAddress(taskId: string, index: number): string {
+    const perTask: Map<number, string> | undefined = CdpPassiveSniffer.liveAddresses.get(taskId);
+    if (!perTask) {
+      return '';
+    }
+    const uri: string | undefined = perTask.get(index);
+    return uri === undefined ? '' : uri;
+  }
+
+  /**
+   * r547：某片的落选 200 候选现行地址（无记录返回 ''）。未经清单证实，
+   * 调用方只许先试、失败必须回现行/存量地址。
+   */
+  static candidateAddress(taskId: string, index: number): string {
+    const perTask: Map<number, string> | undefined = CdpPassiveSniffer.candidateAddresses.get(taskId);
+    if (!perTask) {
+      return '';
+    }
+    const uri: string | undefined = perTask.get(index);
+    return uri === undefined ? '' : uri;
+  }
+
+  /**
+   * r546：会话等待快照（漏接看门狗用）。会话不存在/已收尾 → null；
+   * 否则回已覆盖最大序号与本会话新抄数（判读口径见 SniffWaitSnapshot）。
+   */
+  static waitSnapshot(taskId: string): SniffWaitSnapshot | null {
+    const s: SniffSession | null = CdpPassiveSniffer.session;
+    if (!s || s.taskId !== taskId || s.ended) {
+      return null;
+    }
+    let maxCovered: number = -1;
+    s.covered.forEach((i: number) => {
+      if (i > maxCovered) {
+        maxCovered = i;
+      }
+    });
+    return { maxCovered: maxCovered, captured: s.captured, covered: s.covered.size };
+  }
 
   // ---------------- 对外接口（HlsDownloader 调用） ----------------
 
@@ -407,11 +616,27 @@ export class CdpPassiveSniffer {
    */
   static async startSession(taskId: string, dir: string, infos: PassiveSegmentInfo[],
     alreadyDone: number, pageReferer: string,
-    diagP0Headers?: Record<string, string>): Promise<string> {
+    diagP0Headers?: Record<string, string>,
+    missingIndices?: Set<number>): Promise<string> {
     // r517：启动瞬间无条件留痕，先于一切早退出口——r516 真机日志旁听零命中，
     // 事后无从分辨「根本没被调用」与「调用了但静默失败」，这行就是为此而打。
     logInfo(`旁听：会话启动（任务 ${taskId}，共 ${infos.length} 片）`);
     const cur: SniffSession | null = CdpPassiveSniffer.session;
+    // r549：调用方声明的缺片（挂起未落盘）不得被「已下计数」播种吞掉：
+    // 暂存模式下已下计数不是严格前缀——内部缺口之后的片也计入已下数，
+    // 按计数播 [0, alreadyDone) 会把缺口片一并标成已覆盖，waitSegment
+    // 随即秒回一个从未落盘的临时文件路径，调用方 stat 不到、整级判死
+    // （2026-12-10 尾段补片 1690 每轮 5–14ms 死于 Stat failed 实证）。
+    // 已有会话先摘除缺片在播种段 [0, preCovered) 内的标记（本会话真抄
+    // 到的片不在播种段、不动），新建会话播种时同样跳过缺片。
+    if (cur && cur.taskId === taskId && missingIndices !== undefined) {
+      missingIndices.forEach((idx: number) => {
+        if (idx < cur.preCovered && cur.covered.has(idx)) {
+          cur.covered.delete(idx);
+          logInfo(`旁听：缺片 ${idx} 摘除已下计数播种标记（计数含缺口后分片，播种不等于已抄到）`);
+        }
+      });
+    }
     if (cur && cur.taskId === taskId) {
       if (!cur.ended) {
         // r527 诊断：会话已在跑时补交 P0 基线（创建那次没带到的情况下）
@@ -423,8 +648,16 @@ export class CdpPassiveSniffer {
       if (cur.covered.size >= cur.total) {
         return '';
       }
-      // 已以失败收尾的会话本轮不再重开（原因不会自愈：方法不支持/覆盖不全）
-      return `旁听终止：${cur.endReason}`;
+      // r549：会话已收尾但声明缺片仍未覆盖——收尾时的「全部覆盖」是被
+      // 计数播种误报的，不按「失败收尾不再重开」判死：落到下方作废旧
+      // 会话、新建会话补抓。
+      const gapRemains: boolean = missingIndices !== undefined &&
+        Array.from(missingIndices).some((idx: number) => !cur.covered.has(idx));
+      if (!gapRemains) {
+        // 已以失败收尾的会话本轮不再重开（原因不会自愈：方法不支持/覆盖不全）
+        return `旁听终止：${cur.endReason}`;
+      }
+      logInfo('旁听：已收尾会话仍有声明缺片未覆盖（计数播种误报全覆盖），作废旧会话重新建会话补抓');
     }
     // r518 会话独占：别的任务的会话还活着 → 不许互踩关闭（r517 真机双任务
     // 抢同一播放器：一会话被提前关掉、回退后又重启，互相干扰）。本轮返回
@@ -437,11 +670,25 @@ export class CdpPassiveSniffer {
       CdpPassiveSniffer.stopSession(cur.taskId);
     }
     // r518：宿主是根层常驻 Web，浏览器页在不在与旁听无关（r517 时代的
-    // 「浏览器页面不在，无从旁听」判死自此作废）；但应用切后台时全部 Web
-    // 组件被分离（平台事实，本轮不挑战）——宿主同样不可用，返回「旁听
-    // 等待」让调用方按原口径降级/暂停，回前台后旁听自动可用，不判死。
+    // 「浏览器页面不在，无从旁听」判死自此作废）。
+    // r556：r518 那句「应用切后台时全部 Web 组件被分离」是未经实测的
+    // 推定，本版正式推翻——后台时先探针（CDP 目标列表里宿主目标在场
+    // 即活，子窗口常驻承载 + 切后台 onActive 再激活后通常在场），不
+    // 在场先自愈（SniffHost.reactivate 再激活后复探一次），两探皆空
+    // 才回旧口径的「旁听等待」让调用方降级/挂起，不判死。
     if (!WebViewFetcher.isAppForeground()) {
-      return '旁听等待：应用在后台，宿主 Web 已分离';
+      const alive: boolean = await CdpPassiveSniffer.probeHostAlive();
+      if (alive) {
+        logInfo('旁听：应用在后台，宿主目标探针在场，后台照常建会话（r556）');
+      } else {
+        logWarn('旁听：应用在后台且宿主目标不在场，尝试自动重挂（onActive 再激活后复探）');
+        SniffHost.reactivate();
+        const healed: boolean = await CdpPassiveSniffer.probeHostAlive();
+        if (!healed) {
+          return '旁听等待：应用在后台，宿主 Web 已分离（探针不在场、自动重挂未成）';
+        }
+        logInfo('旁听：宿主自动重挂成功（探针复在场），后台照常建会话');
+      }
     }
     if (!SniffHost.hasController()) {
       return '旁听等待：宿主 Web 尚未挂载';
@@ -453,29 +700,15 @@ export class CdpPassiveSniffer {
     s.total = infos.length;
     let acc: number = 0;
     for (const info of infos) {
-      // r525：按路径（pathname+search）建索引——主机名会被 CDN 轮换
-      //（r524 真机 hunter-blog 清单 vs softtruepath 取片），路径才是片的身份
-      s.urlToIndex.set(CdpPassiveSniffer.pathKeyOf(info.uri), info.index);
-      // r527 诊断：序号 → 完整 URI（r529 起只留作判读对照）
-      s.diagUriByIndex.set(info.index, info.uri);
-      // r529 诊断：兄弟变体键（祖父目录/文件名）→ 序号。播放器实际在播的
-      // 变体与任务变体不同时，其分片请求路径只差变体目录一段，靠此键仍能
-      // 认出「这是第几片的同名文件」；仅画像捕获用，不参与抄取匹配
-      const segPath: string = CdpPassiveSniffer.pathKeyOf(info.uri);
-      const segSlash: number = segPath.lastIndexOf('/');
-      if (segSlash > 0) {
-        const segDir: string = segPath.substring(0, segSlash);
-        const segParentSlash: number = segDir.lastIndexOf('/');
-        const segGrand: string = segParentSlash >= 0 ? segDir.substring(0, segParentSlash) : '';
-        const sibKey: string = `${segGrand}/${segPath.substring(segSlash + 1)}`;
-        if (!s.diagSiblingIndex.has(sibKey)) {
-          s.diagSiblingIndex.set(sibKey, info.index);
-        }
-      }
+      // r547：地址先全量登记进 segUriByIndex，全部认片索引由
+      // rebuildIndexes 从该表单一派生——建会话与会话内清单刷新（地址
+      // 逐片更新后整表重建）共用同一口径，不会出现两处建表规则漂移
+      s.segUriByIndex.set(info.index, info.uri);
       s.cumStart[info.index] = acc;
       s.durations[info.index] = info.duration;
       acc += info.duration;
     }
+    CdpPassiveSniffer.rebuildIndexes(s);
     // r520 诊断：从首片 URI 拆出期望主机名与路径目录，作落选原因的对照值（只读）
     if (infos.length > 0) {
       const firstUri: string = infos[0].uri;
@@ -494,6 +727,11 @@ export class CdpPassiveSniffer {
     }
     const pre: number = Math.max(0, Math.min(alreadyDone, s.total));
     for (let i: number = 0; i < pre; i++) {
+      // r549：声明缺片不播种（理由见 startSession 头部摘除注释）——扫掠
+      // 须以它为真实目标，玩家供片才抄得到。
+      if (missingIndices !== undefined && missingIndices.has(i)) {
+        continue;
+      }
       s.covered.add(i);
     }
     s.preCovered = pre;
@@ -588,8 +826,24 @@ export class CdpPassiveSniffer {
         return;
       }
       if (s.covered.has(index)) {
-        resolve(CdpPassiveSniffer.tmpPathFor(s, index));
-        return;
+        // r549：covered 混有「已下计数播种」的片——播种只表示主流程的
+        // 计数声称下过，本会话从未抄到、临时文件根本不存在。直接兑现
+        // 路径会让调用方 stat 一个不存在的文件、整级判死（尾段补片
+        // 1690 实证）。先核落盘：文件在才兑现；不在 = 尚未抄到，摘除
+        // 标记、落到下方按正常等片登记（扫掠会重新以它为目标）。
+        const seededPath: string = CdpPassiveSniffer.tmpPathFor(s, index);
+        let landed: boolean = false;
+        try {
+          landed = fs.accessSync(seededPath);
+        } catch (e) {
+          landed = false;
+        }
+        if (landed) {
+          resolve(seededPath);
+          return;
+        }
+        s.covered.delete(index);
+        logInfo(`旁听：分片 ${index} 标记已覆盖但正文未落盘（计数播种误报），摘除标记转正常等片`);
       }
       if (s.ended) {
         reject(new Error(s.fatalEnd ? `旁听终止：${s.endReason}` : `旁听：${s.endReason}`));
@@ -612,7 +866,23 @@ export class CdpPassiveSniffer {
         s.waiters.set(index, list);
       }
       list.push(waiter);
+      // r546：记等待起点（心跳带出未结算缺片与最长已等时长）
+      if (!s.waiterSince.has(index)) {
+        s.waiterSince.set(index, Date.now());
+      }
     });
+  }
+
+  /**
+   * r549：摘除某片的已覆盖标记——调用方拿到 waitSegment 兑现的路径后
+   * 发现正文文件并不存在时用（标记与落盘脱钩的兜底自愈），摘除后扫掠
+   * 与等片都按未抄到处理。会话不匹配时静默跳过。
+   */
+  static uncoverIndex(taskId: string, index: number): void {
+    const s: SniffSession | null = CdpPassiveSniffer.session;
+    if (s !== null && s.taskId === taskId) {
+      s.covered.delete(index);
+    }
   }
 
   /** 任务一轮结束（完成/暂停/取消/失败）时调：拆会话、清未消费的抄取文件。 */
@@ -651,6 +921,10 @@ export class CdpPassiveSniffer {
       }
       if (list.length === 0) {
         s.waiters.delete(index);
+        // r546：waiterSince 不在此清——切片等待（HlsDownloader 看门狗）
+        // 超时后会重登记等待者，起点须保留首次登记时刻，心跳的「最长
+        // 已等」才真实；兑现（settleWaiters）时才清。残留条目只被心跳
+        // 按现存等待者索引读取，不会误报。
       }
     }
     clearTimeout(waiter.timer);
@@ -663,6 +937,7 @@ export class CdpPassiveSniffer {
       return;
     }
     s.waiters.delete(index);
+    s.waiterSince.delete(index);
     for (const w of list) {
       clearTimeout(w.timer);
       clearInterval(w.stopTimer);
@@ -772,7 +1047,30 @@ export class CdpPassiveSniffer {
       });
       counts = parts.join(' ');
     }
-    logInfo(`旁听：宿主心跳 已抄 ${s.covered.size}/${s.total}，最近一片 ${lastMs}，距上次抄取 ${idleSec}s，播放器 ${player}，响应计数 ${counts}`);
+    // r546：未结算缺片（有等待者未兑现的分片 = 下载侧当前批次卡住的片）
+    // 与最长已等时长随心跳带出——「抄了不结算」型卡滞一眼自明，不必再
+    // 靠多次重启的日志拼图
+    let pending: string = '';
+    if (s.waiters.size > 0) {
+      const idxs: number[] = [];
+      let longestSec: number = 0;
+      const nowMs: number = Date.now();
+      s.waiters.forEach((list: SniffWaiter[], idx: number) => {
+        idxs.push(idx);
+        const since: number | undefined = s.waiterSince.get(idx);
+        if (since !== undefined) {
+          const w: number = Math.round((nowMs - since) / 1000);
+          if (w > longestSec) {
+            longestSec = w;
+          }
+        }
+      });
+      idxs.sort((a: number, b: number) => a - b);
+      const shown: string = idxs.length > 8 ?
+        `${idxs.slice(0, 8).join(',')}…共${idxs.length}片` : idxs.join(',');
+      pending = `，未结算缺片 ${shown}（最长已等 ${longestSec}s）`;
+    }
+    logInfo(`旁听：宿主心跳 已抄 ${s.covered.size}/${s.total}，最近一片 ${lastMs}，距上次抄取 ${idleSec}s，播放器 ${player}，响应计数 ${counts}${pending}`);
   }
 
   private static closeWs(): void {
@@ -831,6 +1129,10 @@ export class CdpPassiveSniffer {
       if (!target) {
         return 'CDP 没有可用的页面目标';
       }
+      // r539：锁定成功即回填宿主目标 id 缓存，供后续会话预挂载凭 id 认人
+      if (target.id.length > 0) {
+        CdpPassiveSniffer.hostTargetId = target.id;
+      }
       return await CdpPassiveSniffer.openWsAndEnable(s, target);
     } catch (e) {
       return `CDP 连接失败: ${(e as Error).message}`;
@@ -846,13 +1148,44 @@ export class CdpPassiveSniffer {
    * about:blank（宿主被置空/刚启动时——浏览器页与取流 Web 都不在空白页
    * 时才唯一；不唯一就不认、退回旧序，绝不赌错目标）。返回 '' = 已连上
    * 并 enable；其余 = 未成原因（调用方走旧序兜底，不是判死）。
+   *
+   * r539：认目标补两条确定性路径（旧两条在真机恒败：会话收尾 blank()
+   * 把宿主置成纯 about:blank、标记即丢；取流 Web 同样停在空白页，
+   * 「唯一空白」恒不成立——2026-12-10 00:04 真机即此形）。新顺序：
+   * ①②旧规则 → ③目标 id 缓存（任一次锁定成功后记下 id，id 跨导航
+   * 不变，凭 id + URL 合理性校验直接认）→ ④身份握手（把闲置宿主拨到
+   * 带标记的空白页再轮询目标列表，标记出现即认）。宿主静息页自 r539
+   * 起恒带标记（组件初始页与 blank() 落点都改成 about:blank#odh518），
+   * ③④是标记万一没出现在目标 URL 里时的双保险；全不中才退回旧序，
+   * 行为不劣于从前，且每步都留日志供真机判读。
    */
   private static async preConnect(s: SniffSession): Promise<string> {
     try {
-      const targets: CdpTargetInfo[] = await CdpPassiveSniffer.listTargets();
-      const target: CdpTargetInfo | null = CdpPassiveSniffer.pickPreNavTarget(targets);
+      let targets: CdpTargetInfo[] = await CdpPassiveSniffer.listTargets();
+      let target: CdpTargetInfo | null = CdpPassiveSniffer.pickPreNavTarget(targets);
+      if (!target) {
+        target = CdpPassiveSniffer.pickByCachedId(targets);
+      }
+      if (!target) {
+        // 身份握手：拨宿主到带标记空白页，轮询等标记出现在目标列表里
+        await SniffHost.pokeIdentityMark();
+        for (let round: number = 0; round < 8 && !target; round++) {
+          await CdpPassiveSniffer.sleepMs(250);
+          targets = await CdpPassiveSniffer.listTargets();
+          target = CdpPassiveSniffer.pickPreNavTarget(targets);
+          if (!target) {
+            target = CdpPassiveSniffer.pickByCachedId(targets);
+          }
+        }
+        if (target) {
+          logInfo('旁听：预挂载认出宿主目标（规则：身份握手后标记/缓存命中）');
+        }
+      }
       if (!target) {
         return '未认出宿主目标（无标记目标且空白目标不唯一）';
+      }
+      if (target.id.length > 0) {
+        CdpPassiveSniffer.hostTargetId = target.id;
       }
       const err: string = await CdpPassiveSniffer.openWsAndEnable(s, target);
       if (err.length > 0) {
@@ -866,6 +1199,41 @@ export class CdpPassiveSniffer {
     } catch (e) {
       return `预挂载失败: ${(e as Error).message}`;
     }
+  }
+
+  /**
+   * r539：凭 id 缓存认宿主目标——缓存 id 命中的目标还须通过 URL 合理性
+   * 校验（带标记 / 空白页 / 与宿主当前页去片段后相同，三者居一），防 id
+   * 被引擎回收复用到别家页面时误连。命中记一行日志。
+   */
+  private static pickByCachedId(targets: CdpTargetInfo[]): CdpTargetInfo | null {
+    const cachedId: string = CdpPassiveSniffer.hostTargetId;
+    if (cachedId.length === 0) {
+      return null;
+    }
+    for (let i: number = 0; i < targets.length; i++) {
+      if (targets[i].id !== cachedId) {
+        continue;
+      }
+      const url: string = targets[i].url;
+      if (url.indexOf(SniffHost.URL_MARK) >= 0 || url === 'about:blank') {
+        logInfo('旁听：预挂载认出宿主目标（规则：目标 id 缓存）');
+        return targets[i];
+      }
+      const cur: string = SniffHost.currentUrl();
+      if (cur.length > 0) {
+        const fragAt: number = url.indexOf('#');
+        const bare: string = fragAt >= 0 ? url.substring(0, fragAt) : url;
+        const curFragAt: number = cur.indexOf('#');
+        const curBare: string = curFragAt >= 0 ? cur.substring(0, curFragAt) : cur;
+        if (bare === curBare) {
+          logInfo('旁听：预挂载认出宿主目标（规则：目标 id 缓存）');
+          return targets[i];
+        }
+      }
+      return null;
+    }
+    return null;
   }
 
   private static pickPreNavTarget(targets: CdpTargetInfo[]): CdpTargetInfo | null {
@@ -974,8 +1342,41 @@ export class CdpPassiveSniffer {
     }
   }
 
+  /**
+   * r556：宿主在场探针——拉一次 CDP 目标列表，宿主目标在场即判活。
+   * 认人两条（任一命中）：①任一 page 目标 URL 带宿主片段标记 #odh518
+   * （宿主的静息页与载入的来源页都带标记，见 SniffHost.markedUrl）；
+   * ②目标 id 命中 hostTargetId 缓存（标记万一没出现在 URL 里时的保险，
+   * 与 preConnect 的 r539 ③同口径）。探针结果同步登记进 SniffHost 的
+   * 后台在场标记（markBackgroundAlive），供补抓泵起轮门等同步判读者
+   * 现查；端点不应答/列表失败一律判不在场（保守，不误放行）。
+   */
+  static async probeHostAlive(): Promise<boolean> {
+    let alive: boolean = false;
+    try {
+      const targets: CdpTargetInfo[] = await CdpPassiveSniffer.listTargets();
+      for (const t of targets) {
+        if (t.url.indexOf(SniffHost.URL_MARK) >= 0) {
+          alive = true;
+          break;
+        }
+        if (CdpPassiveSniffer.hostTargetId.length > 0 && t.id === CdpPassiveSniffer.hostTargetId) {
+          alive = true;
+          break;
+        }
+      }
+    } catch (e) {
+      alive = false;
+    }
+    SniffHost.markBackgroundAlive(alive);
+    return alive;
+  }
+
   private static async listTargets(): Promise<CdpTargetInfo[]> {
     const request: http.HttpRequest = http.createHttp();
+    // r538 诊断（只记日志、不改连接行为）：与 CdpFetcher.listTargets 同口径——
+    // 失败时记阶段/耗时/错误码，区分端点不应答与后续 WS 阶段失败。
+    const startedAt: number = Date.now();
     try {
       const response: http.HttpResponse = await request.request(
         `http://127.0.0.1:${CdpPassiveSniffer.PORT}/json`, {
@@ -988,6 +1389,10 @@ export class CdpPassiveSniffer {
         throw new Error(`HTTP ${response.responseCode}`);
       }
       return CdpPassiveSniffer.parseTargets(response.result as string);
+    } catch (e) {
+      const be: BusinessError = e as BusinessError;
+      logWarn(`旁听诊断：listTargets 失败（用时 ${Date.now() - startedAt}ms，错误码 ${be.code}，${be.message}）`);
+      throw new Error(be.message);
     } finally {
       request.destroy();
     }
@@ -1168,10 +1573,72 @@ export class CdpPassiveSniffer {
         s.playlistHostFrames.add(hostFrame);
       }
     }
-    const idx: number | undefined = s.urlToIndex.get(CdpPassiveSniffer.pathKeyOf(url));
-    if (idx === undefined) {
-      CdpPassiveSniffer.diagLogRejectUnmatched(s, url, respType, status);
+    // r547：媒体清单响应先行截获——播放器现拉的清单是地址表的刷新源，
+    // 不是分片、更不是落选。命中刷新口径（同目录/同变体 + .m3u8 或
+    // mpegurl）且 2xx 时登记待取正文（节流：忙/间隔内只放行一份），
+    // 正文在 onLoadingFinished 取到后刷表；清单响应一律不再走下面的
+    // 认片/落选路径。清单在宿主页载入阶段就到，刷新通常赶在起播与
+    // 首轮扫掠之前落表——问题片的第一次请求就能精确命中当场抄下。
+    if (status >= 200 && status < 300 &&
+      CdpPassiveSniffer.isRefreshablePlaylist(s, url, mime)) {
+      if (!s.playlistFetchBusy &&
+        Date.now() - s.lastPlaylistFetchAt >= CdpPassiveSniffer.PLAYLIST_FETCH_GAP_MS) {
+        s.playlistReqs.set(requestId, url);
+      }
       return;
+    }
+    let idx: number | undefined = s.urlToIndex.get(CdpPassiveSniffer.pathKeyOf(url));
+    // r553：本响应是否经序号级认下（认下后把现行地址登记进补片地址
+    // 表，见下方 requestIndex 登记处）
+    let indexClaimed: boolean = false;
+    if (idx === undefined) {
+      // r546：精确键未命中 → 容错认片（三级，全部只认清单内唯一键）：
+      // 去查询串全路径 → 兄弟键（变体目录不同）→ 文件名。背景见会话
+      // 字段处定案：清单登记地址与播放器实际请求只要在任一层有别，
+      // 精确匹配就永远认不下那一片；容错认下后走与精确命中完全相同
+      // 的后续流程（状态/已覆盖校验、抄体落盘），并留一行认片日志。
+      const pOnly: string = CdpPassiveSniffer.pathOnlyOf(url);
+      let via: string = '';
+      idx = s.pathOnlyToIndex.get(pOnly);
+      if (idx !== undefined) {
+        via = '去查询串路径';
+      } else {
+        idx = s.siblingPathToIndex.get(CdpPassiveSniffer.siblingKeyOf(pOnly));
+        if (idx !== undefined) {
+          via = '兄弟键（变体目录不同）';
+        } else {
+          const fnSlash: number = pOnly.lastIndexOf('/');
+          const fn: string = fnSlash >= 0 ? pOnly.substring(fnSlash + 1) : pOnly;
+          idx = s.fileNameToIndex.get(fn);
+          if (idx !== undefined) {
+            via = '文件名';
+          } else {
+            // r553：序号级（第四级）——文件名整体对不上（同源姊妹主机
+            // 漂移后文件名变体、或随机伪装扩展名不同）时，按文件名里
+            // 编码的分片序号指纹认片：目录全等 + 序号模板全等 + 全
+            // 场唯一命中才认（防误认约束见 buildIndexClaimSigs 注）。
+            // 2026-12-10 实证：jd60 两家主机同目录、同 base64 文件名
+            // 干（解码含序号），仅伪装扩展名不同（.txt/.woff2/.vtt
+            // 随机轮换），前三级全灭、第 1690 片 200 响应被落选。
+            idx = CdpPassiveSniffer.matchByIndexClaim(s, url, fn);
+            if (idx !== undefined) {
+              via = '序号指纹（目录+序号模板）';
+              indexClaimed = true;
+            }
+          }
+        }
+      }
+      if (idx === undefined) {
+        // r547：落选也可能是「地址脱钩片的现行地址」——2xx 且落在期望
+        // 目录内时按扫掠目标留痕为候选地址（拿不准不记，见函数内注）
+        CdpPassiveSniffer.noteCandidateAddress(s, url, status, mime);
+        CdpPassiveSniffer.diagLogRejectUnmatched(s, url, respType, status);
+        return;
+      }
+      if (!s.fallbackNoted.has(idx)) {
+        s.fallbackNoted.add(idx);
+        logInfo(`旁听：分片响应经${via}认下第 ${idx} 片（清单登记地址与播放器实际请求不完全一致）`);
+      }
     }
     // r528：路径对上了分片——记下发出它的 frameId（候选打分最强信号：
     // 哪个 frame 在发分片，哪个 frame 里就是真播放器）
@@ -1204,6 +1671,24 @@ export class CdpPassiveSniffer {
       CdpPassiveSniffer.diagLogRejectMatched(s, idx, '已抄过（重复响应）');
       return;
     }
+    if (indexClaimed) {
+      // r553：序号认下 = 这条现行地址（可能已跨主机漂移）就是该片的
+      // 当前真地址——登记进 r547 的补片现行地址表，后续该片若仍需
+      // 补抓（本响应正文没抄成等），补片链直接用它、不再撞清单里的
+      // 旧地址。与清单刷新落表同一张表、同口径（按序号对位、与主机
+      // 无关——刷新落表本就按序号 host 无关地改 segUriByIndex 并写
+      // 本表，见 applyPlaylistRefresh）。
+      let perTask: Map<number, string> | undefined =
+        CdpPassiveSniffer.liveAddresses.get(s.taskId);
+      if (!perTask) {
+        perTask = new Map<number, string>();
+        CdpPassiveSniffer.liveAddresses.set(s.taskId, perTask);
+      }
+      if (perTask.get(idx) !== url) {
+        perTask.set(idx, url);
+        logInfo(`旁听：序号认片：第 ${idx} 片现行地址已登记（补片可用，与清单登记地址不同源）`);
+      }
+    }
     s.requestIndex.set(requestId, idx);
     s.matchedResponses++;
     if (s.matchedResponses === 1) {
@@ -1222,6 +1707,31 @@ export class CdpPassiveSniffer {
     if (requestId.length === 0) {
       return;
     }
+    // r547：清单响应到齐——取正文刷新地址表（与抄片走同一条
+    // getResponseBody 通道，但正文只在内存里解析、不落盘）
+    const playlistUrl: string | undefined = s.playlistReqs.get(requestId);
+    if (playlistUrl !== undefined) {
+      s.playlistReqs.delete(requestId);
+      if (s.tornDown || s.ended) {
+        return;
+      }
+      s.playlistFetchBusy = true;
+      s.lastPlaylistFetchAt = Date.now();
+      CdpPassiveSniffer.sendCommand('Network.getResponseBody',
+        `{"requestId":${JSON.stringify(requestId)}}`)
+        .then((msg: string) => {
+          s.playlistFetchBusy = false;
+          if (CdpPassiveSniffer.session !== s || s.tornDown || s.ended) {
+            return;
+          }
+          CdpPassiveSniffer.onPlaylistBody(s, playlistUrl, msg);
+        })
+        .catch((e: Error) => {
+          s.playlistFetchBusy = false;
+          logWarn(`旁听：清单刷新取正文失败: ${e.message}`);
+        });
+      return;
+    }
     const idx: number | undefined = s.requestIndex.get(requestId);
     if (idx === undefined) {
       return;
@@ -1230,55 +1740,105 @@ export class CdpPassiveSniffer {
     if (s.covered.has(idx) || s.tornDown) {
       return;
     }
+    // r548：不再当场取正文+投递 worker——入背压队列，由 pumpBodyJobs
+    // 串行处理（同一时刻管线里只一份正文，见 SniffSession.bodyJobs）。
+    // 正文改在泵到该片时才取回：扫掠交付速率约 1–3 秒/片、单片管线
+    // 处理远快于此，队列常态近空，正文被浏览器回收的窗口与 r537 前的
+    // 主线程串行实现同量级；真被回收时走既有 onBodyFail 口径回落。
+    s.bodyJobs.push({ idx: idx, requestId: requestId });
+    CdpPassiveSniffer.pumpBodyJobs(s);
+  }
+
+  /**
+   * r548：正文抄取的串行背压泵。每次只放行一项：getResponseBody 取回
+   * 正文 → TaskPool 流式解码落盘（SniffBodyWorker）→ 记账/失败处理与
+   * r537 的回调逐项一致 → 再放行下一项。会话已收尾/拆除时停泵清队
+   * （排队项的等待者已由 endSession 结算，丢弃无消费方）。
+   */
+  private static pumpBodyJobs(s: SniffSession): void {
+    if (s.bodyBusy) {
+      return;
+    }
+    if (CdpPassiveSniffer.session !== s || s.tornDown || s.ended) {
+      s.bodyJobs.length = 0;
+      return;
+    }
+    const job: BodyJob | undefined = s.bodyJobs.shift();
+    if (job === undefined) {
+      return;
+    }
+    const idx: number = job.idx;
+    s.bodyBusy = true;
     const copyStart: number = Date.now();
     CdpPassiveSniffer.sendCommand('Network.getResponseBody',
-      `{"requestId":${JSON.stringify(requestId)}}`)
+      `{"requestId":${JSON.stringify(job.requestId)}}`)
       .then((msg: string) => {
         if (CdpPassiveSniffer.session !== s || s.tornDown) {
+          s.bodyBusy = false;
           return;
         }
-        const base64: boolean = CdpPassiveSniffer.extractBool(msg, 'base64Encoded');
-        const body: string = CdpPassiveSniffer.extractString(msg, 'body');
-        let buf: ArrayBuffer;
-        try {
-          buf = CdpPassiveSniffer.decodeBody(body, base64);
-        } catch (e) {
-          CdpPassiveSniffer.onBodyFail(s, idx, (e as Error).message);
-          return;
-        }
-        try {
-          const f: fs.File = fs.openSync(CdpPassiveSniffer.tmpPathFor(s, idx),
-            fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
-          try {
-            fs.writeSync(f.fd, buf);
-          } finally {
-            fs.closeSync(f);
-          }
-        } catch (e) {
-          CdpPassiveSniffer.onBodyFail(s, idx, `落盘失败: ${(e as Error).message}`);
-          return;
-        }
-        s.covered.add(idx);
-        s.captured++;
-        s.bodyOk++;
-        s.lastCaptureAt = Date.now();
-        s.lastCaptureMs = Date.now() - copyStart;
-        if (s.bodyOk === 1) {
-          logInfo(`旁听：首片抄取成功（第 ${idx} 片，${buf.byteLength} 字节）——getResponseBody 对播放器响应可用`);
-        } else if (s.captured % 10 === 0) {
-          logInfo(`旁听：已抄到 ${s.covered.size}/${s.total} 片`);
-        }
-        CdpPassiveSniffer.settleWaiters(s, idx, null);
-        // r529：探针电池已解耦到「请求头捕获成功」那一刻点火（见
-        // onRequestWillBeSent），此处不再触发——变体对不上、零抄取时
-        // 电池照样能跑，门禁问题先于变体问题得到答案。
-        if (s.covered.size >= s.total) {
-          CdpPassiveSniffer.endSession(s, '全部覆盖', false);
-        }
+        // r537：提取 body + 解码 + 写盘整段卸 TaskPool（见 SniffBodyWorker，
+        // r548 起为流式分块实现）——原先这三步全在主线程同步做（数 MB
+        // 原文正则提取 + base64 解码 + 同步写盘），旁听期间每片约 0.6 秒
+        // 压着 UI 线程、全应用跟着卡。记账仍在本回调兑现后做：落盘完成
+        // 才记已抄，时序/失败口径不变。
+        const tmpPath: string = CdpPassiveSniffer.tmpPathFor(s, idx);
+        taskpool.execute(new taskpool.Task(sniffBodyToFile, msg, tmpPath))
+          .then((res: object) => {
+            const r: SniffBodyResult = res as SniffBodyResult;
+            // 会话已收尾/拆除：这片迟到的落盘无人消费——waiter 已被
+            // endSession 拒掉、stopSession 只清已记账的片，这里自删不记账，
+            // 免留孤儿文件（与原同步实现的差别仅此：原实现写盘期间不可能
+            // 发生收尾，现在多一道迟到守卫，语义等价）。
+            if (CdpPassiveSniffer.session !== s || s.tornDown || s.ended) {
+              try {
+                fs.unlinkSync(tmpPath);
+              } catch (e) {
+                // 不存在/删不掉都不阻塞
+              }
+              s.bodyBusy = false;
+              return;
+            }
+            s.bodyBusy = false;
+            if (!r.ok) {
+              CdpPassiveSniffer.onBodyFail(s, idx, r.err);
+            } else {
+              CdpPassiveSniffer.onBodyLanded(s, idx, r.bytes, copyStart);
+            }
+            CdpPassiveSniffer.pumpBodyJobs(s);
+          })
+          .catch((e: Error) => {
+            s.bodyBusy = false;
+            CdpPassiveSniffer.onBodyFail(s, idx, e.message);
+            CdpPassiveSniffer.pumpBodyJobs(s);
+          });
       })
       .catch((e: Error) => {
+        s.bodyBusy = false;
         CdpPassiveSniffer.onBodyFail(s, idx, e.message);
+        CdpPassiveSniffer.pumpBodyJobs(s);
       });
+  }
+
+  /** r537：分片正文已由 worker 落盘——主线程记账（与卸载前的同步实现逐项一致）。 */
+  private static onBodyLanded(s: SniffSession, idx: number, bytes: number, copyStart: number): void {
+    s.covered.add(idx);
+    s.captured++;
+    s.bodyOk++;
+    s.lastCaptureAt = Date.now();
+    s.lastCaptureMs = Date.now() - copyStart;
+    if (s.bodyOk === 1) {
+      logInfo(`旁听：首片抄取成功（第 ${idx} 片，${bytes} 字节）——getResponseBody 对播放器响应可用`);
+    } else if (s.captured % 10 === 0) {
+      logInfo(`旁听：已抄到 ${s.covered.size}/${s.total} 片`);
+    }
+    CdpPassiveSniffer.settleWaiters(s, idx, null);
+    // r529：探针电池已解耦到「请求头捕获成功」那一刻点火（见
+    // onRequestWillBeSent），此处不再触发——变体对不上、零抄取时
+    // 电池照样能跑，门禁问题先于变体问题得到答案。
+    if (s.covered.size >= s.total) {
+      CdpPassiveSniffer.endSession(s, '全部覆盖', false);
+    }
   }
 
   private static onBodyFail(s: SniffSession, idx: number, msg: string): void {
@@ -1307,6 +1867,11 @@ export class CdpPassiveSniffer {
     if (requestId.length === 0) {
       return;
     }
+    // r547：清单请求失败——清掉待取正文登记（本轮不刷新，后续清单响应再试）
+    if (s.playlistReqs.has(requestId)) {
+      s.playlistReqs.delete(requestId);
+      return;
+    }
     const idx: number | undefined = s.requestIndex.get(requestId);
     if (idx === undefined) {
       return;
@@ -1327,6 +1892,237 @@ export class CdpPassiveSniffer {
   }
 
   /**
+   * r547：从 segUriByIndex 整表重建全部认片索引（精确键 / r546 容错
+   * 三级键 / r529 诊断兄弟表 / 判读对照表）。建会话时调一次，会话内
+   * 清单刷新每改动一批地址后再调一次；规则与原 startSession 内联建表
+   * 逐项一致：精确键按 pathname+search（r525，主机名不参与）；容错键
+   * 先计数、仅登记清单内唯一键（r546，歧义键整表不用，宁漏勿错认）。
+   */
+  private static rebuildIndexes(s: SniffSession): void {
+    s.urlToIndex.clear();
+    s.pathOnlyToIndex.clear();
+    s.siblingPathToIndex.clear();
+    s.fileNameToIndex.clear();
+    s.diagSiblingIndex.clear();
+    s.diagUriByIndex.clear();
+    const pathOnlyCount: Map<string, number> = new Map<string, number>();
+    const siblingCount: Map<string, number> = new Map<string, number>();
+    const fileNameCount: Map<string, number> = new Map<string, number>();
+    const countKey = (m: Map<string, number>, k: string): void => {
+      if (k.length > 0) {
+        m.set(k, (m.get(k) ?? 0) + 1);
+      }
+    };
+    s.segUriByIndex.forEach((uri: string, index: number) => {
+      // r525：按路径（pathname+search）建索引——主机名会被 CDN 轮换
+      //（r524 真机 hunter-blog 清单 vs softtruepath 取片），路径才是片的身份
+      s.urlToIndex.set(CdpPassiveSniffer.pathKeyOf(uri), index);
+      // r527 诊断：序号 → 完整 URI（r529 起只留作判读对照）
+      s.diagUriByIndex.set(index, uri);
+      // r529 诊断：兄弟变体键（祖父目录/文件名）→ 序号，仅画像捕获用
+      const segPath: string = CdpPassiveSniffer.pathKeyOf(uri);
+      const segSlash: number = segPath.lastIndexOf('/');
+      if (segSlash > 0) {
+        const segDir: string = segPath.substring(0, segSlash);
+        const segParentSlash: number = segDir.lastIndexOf('/');
+        const segGrand: string = segParentSlash >= 0 ? segDir.substring(0, segParentSlash) : '';
+        const sibKey: string = `${segGrand}/${segPath.substring(segSlash + 1)}`;
+        if (!s.diagSiblingIndex.has(sibKey)) {
+          s.diagSiblingIndex.set(sibKey, index);
+        }
+      }
+      // r546：容错索引的三种键（全部基于去查询串的 pathname）
+      const pOnly: string = CdpPassiveSniffer.pathOnlyOf(uri);
+      countKey(pathOnlyCount, pOnly);
+      countKey(siblingCount, CdpPassiveSniffer.siblingKeyOf(pOnly));
+      const fnSlash: number = pOnly.lastIndexOf('/');
+      countKey(fileNameCount, fnSlash >= 0 ? pOnly.substring(fnSlash + 1) : pOnly);
+    });
+    s.segUriByIndex.forEach((uri: string, index: number) => {
+      const pOnly: string = CdpPassiveSniffer.pathOnlyOf(uri);
+      if (pathOnlyCount.get(pOnly) === 1) {
+        s.pathOnlyToIndex.set(pOnly, index);
+      }
+      const sibKey: string = CdpPassiveSniffer.siblingKeyOf(pOnly);
+      if (siblingCount.get(sibKey) === 1) {
+        s.siblingPathToIndex.set(sibKey, index);
+      }
+      const fnSlash: number = pOnly.lastIndexOf('/');
+      const fn: string = fnSlash >= 0 ? pOnly.substring(fnSlash + 1) : pOnly;
+      if (fileNameCount.get(fn) === 1) {
+        s.fileNameToIndex.set(fn, index);
+      }
+    });
+    // r553：序号认片签名表（防误认约束见 buildIndexClaimSigs 注）——
+    // 逐片从已存地址解析，解析不出序号指纹的片不登记（该片仍走其
+    // 余各级，序号级对它天然落选）
+    s.indexClaimByIndex.clear();
+    s.segUriByIndex.forEach((uri: string, index: number) => {
+      const sigs: IndexClaimSig[] = CdpPassiveSniffer.buildIndexClaimSigs(index, uri);
+      if (sigs.length > 0) {
+        s.indexClaimByIndex.set(index, sigs);
+      }
+    });
+  }
+
+  /**
+   * r547：响应是否「可用于刷新地址表的媒体清单」——路径以 .m3u8 结尾
+   * 或 mime 为 mpegurl 系，且清单目录与任务分片目录同目录、或恰为其
+   * 父目录（变体清单常在上一层，如 /oo5/<哈希>/video.m3u8 对
+   * /oo5/<哈希>/qd/ 分片）。主机名不参与判定（同 r525 口径，CDN 会
+   * 把清单与分片分到不同主机名）。
+   */
+  private static isRefreshablePlaylist(s: SniffSession, url: string, mime: string): boolean {
+    if (s.diagExpectPathDir.length === 0) {
+      return false;
+    }
+    const pOnly: string = CdpPassiveSniffer.pathOnlyOf(url);
+    const isPl: boolean = pOnly.toLowerCase().endsWith('.m3u8') ||
+      mime.toLowerCase().indexOf('mpegurl') >= 0;
+    if (!isPl) {
+      return false;
+    }
+    const slash: number = pOnly.lastIndexOf('/');
+    if (slash < 0) {
+      return false;
+    }
+    const pDir: string = pOnly.substring(0, slash + 1);
+    if (pDir === s.diagExpectPathDir) {
+      return true;
+    }
+    // 父目录：期望目录恰好比清单目录多一级
+    if (s.diagExpectPathDir.indexOf(pDir) === 0) {
+      const rest: string = s.diagExpectPathDir.substring(pDir.length);
+      return rest.length > 1 && rest.endsWith('/') &&
+        rest.indexOf('/') === rest.length - 1;
+    }
+    return false;
+  }
+
+  /**
+   * r547：会话内清单刷新——拿播放器现拉的媒体清单正文按序号刷新待抄
+   * 地址表。防串片三闸：含 #EXT-X-STREAM-INF 的是主清单（只有子清单
+   * 引用）→ 静默跳过、继续等媒体清单；解析出的分片数与存量总数不一
+   * 致 → 整表不刷新并记一行（上限 3 条）；只改未抄片，已抄/已写盘片
+   * 的登记地址不动。改动后整表重建认片索引，并把新地址存进静态表现
+   * 行地址表供会话外（看门狗/补片链）取用；逐片一行日志，只记变更片。
+   */
+  private static applyPlaylistRefresh(s: SniffSession, playlistUrl: string, text: string): void {
+    if (text.indexOf('#EXTM3U') < 0) {
+      return;
+    }
+    if (text.indexOf('#EXT-X-STREAM-INF') >= 0) {
+      return;
+    }
+    const fresh: string[] = [];
+    for (const rawLine of text.split('\n')) {
+      const line: string = rawLine.trim();
+      if (line.length > 0 && !line.startsWith('#')) {
+        fresh.push(resolveUrl(playlistUrl, line));
+      }
+    }
+    if (fresh.length !== s.total) {
+      if (s.refreshMismatchLogs < 3) {
+        s.refreshMismatchLogs++;
+        logWarn(`旁听：清单刷新：会话清单分片数 ${fresh.length} 与存量 ${s.total} 不一致，整表不刷新（防串片）`);
+      }
+      return;
+    }
+    const changed: number[] = [];
+    for (let i: number = 0; i < fresh.length; i++) {
+      if (s.covered.has(i)) {
+        continue;
+      }
+      const cur: string | undefined = s.segUriByIndex.get(i);
+      if (cur !== undefined && cur !== fresh[i]) {
+        changed.push(i);
+      }
+    }
+    if (changed.length === 0) {
+      return;
+    }
+    for (const i of changed) {
+      s.segUriByIndex.set(i, fresh[i]);
+    }
+    CdpPassiveSniffer.rebuildIndexes(s);
+    let perTask: Map<number, string> | undefined = CdpPassiveSniffer.liveAddresses.get(s.taskId);
+    if (!perTask) {
+      perTask = new Map<number, string>();
+      CdpPassiveSniffer.liveAddresses.set(s.taskId, perTask);
+    }
+    for (const i of changed) {
+      perTask.set(i, fresh[i]);
+      logInfo(`旁听：清单刷新：第 ${i} 片地址已更新（存量→会话现行）`);
+    }
+  }
+
+  /**
+   * r547：取到清单正文后的处理入口（onLoadingFinished 的清单分支调）：
+   * base64 正文先解码成文本，明文正文走 JSON 反转义（与抄片正文同一
+   * 事实来源口径），再交 applyPlaylistRefresh。
+   */
+  private static onPlaylistBody(s: SniffSession, playlistUrl: string, msg: string): void {
+    const rawBody: string = CdpPassiveSniffer.extractString(msg, 'body');
+    if (rawBody.length === 0) {
+      return;
+    }
+    let text: string = '';
+    if (CdpPassiveSniffer.extractBool(msg, 'base64Encoded')) {
+      const buf: ArrayBuffer = CdpPassiveSniffer.decodeBody(rawBody, true);
+      text = new util.TextDecoder().decodeToString(new Uint8Array(buf));
+    } else {
+      text = CdpPassiveSniffer.unescapeJsonString(rawBody);
+    }
+    if (text.length > 0) {
+      CdpPassiveSniffer.applyPlaylistRefresh(s, playlistUrl, text);
+    }
+  }
+
+  /**
+   * r547：落选 200 候选地址留痕——分片样响应没认下任何片、但状态 2xx
+   * 且路径落在期望目录内时，按扫掠当前目标序号把其完整地址记为该片
+   * 的候选现行地址。归属是推定（扫掠正逼播放器取目标片、目录内未认
+   * 下的 2xx 响应最可能就是它），故拿不准一律不记：无扫掠目标、目标
+   * 已抄、地址与登记地址相同、响应是清单本身，任一成立即跳过。候选
+   * 只供补抓先试，试失败回现行/存量地址（见 HlsDownloader）。
+   */
+  private static noteCandidateAddress(s: SniffSession, url: string, status: number, mime: string): void {
+    if (status < 200 || status >= 300) {
+      return;
+    }
+    const target: number = s.sweepTarget;
+    if (target < 0 || s.covered.has(target)) {
+      return;
+    }
+    if (mime.toLowerCase().indexOf('mpegurl') >= 0) {
+      return;
+    }
+    const pOnly: string = CdpPassiveSniffer.pathOnlyOf(url);
+    if (pOnly.toLowerCase().endsWith('.m3u8')) {
+      return;
+    }
+    const path: string = CdpPassiveSniffer.diagPathOf(url);
+    if (s.diagExpectPathDir.length === 0 || path.indexOf(s.diagExpectPathDir) !== 0) {
+      return;
+    }
+    const cur: string | undefined = s.segUriByIndex.get(target);
+    if (cur !== undefined && cur === url) {
+      return;
+    }
+    let perTask: Map<number, string> | undefined = CdpPassiveSniffer.candidateAddresses.get(s.taskId);
+    if (!perTask) {
+      perTask = new Map<number, string>();
+      CdpPassiveSniffer.candidateAddresses.set(s.taskId, perTask);
+    }
+    perTask.set(target, url);
+    if (!s.candidateNoted.has(target)) {
+      s.candidateNoted.add(target);
+      const u: string = url.length > 120 ? `${url.substring(0, 120)}…` : url;
+      logInfo(`旁听：落选 200 响应记为第 ${target} 片候选现行地址（按扫掠当前目标归属）: ${u}`);
+    }
+  }
+
+  /**
    * r525：分片身份键 = URL 的 pathname+search（自第一个路径斜杠起到结尾，
    * 含查询串）。建索引（清单 URI）与查索引（响应 URL）共用同一口径。
    * 无 scheme 的相对地址原样返回（清单 URI 入会话前已是绝对地址，此为兜底）。
@@ -1334,6 +2130,232 @@ export class CdpPassiveSniffer {
   private static pathKeyOf(url: string): string {
     const at: number = url.indexOf('/', url.indexOf('://') + 3);
     return at >= 0 ? url.substring(at) : url;
+  }
+
+  /** r546：去查询串的 pathname（容错索引用；建索引与查索引共用同一口径）。 */
+  private static pathOnlyOf(url: string): string {
+    const key: string = CdpPassiveSniffer.pathKeyOf(url);
+    const q: number = key.indexOf('?');
+    return q >= 0 ? key.substring(0, q) : key;
+  }
+
+  /**
+   * r546：兄弟键 = 祖父目录 + '/' + 文件名（入参须为去查询串的 pathname）。
+   * 与 r529 诊断兄弟表的差别：那张表键含查询串且先到先得、只供画像；
+   * 这张表去查询串且只登记唯一键、供抄取认片。
+   */
+  private static siblingKeyOf(pathOnly: string): string {
+    const slash: number = pathOnly.lastIndexOf('/');
+    if (slash <= 0) {
+      return '';
+    }
+    const dir: string = pathOnly.substring(0, slash);
+    const parentSlash: number = dir.lastIndexOf('/');
+    const grand: string = parentSlash >= 0 ? dir.substring(0, parentSlash) : '';
+    return `${grand}/${pathOnly.substring(slash + 1)}`;
+  }
+
+  /** r553：目录部分（路径去掉文件名、不含主机；末尾带 '/'） */
+  private static dirOf(url: string): string {
+    const path: string = CdpPassiveSniffer.pathOnlyOf(url);
+    const slash: number = path.lastIndexOf('/');
+    return slash < 0 ? '' : path.substring(0, slash + 1);
+  }
+
+  /** r553：文件名干（去掉最后一个扩展名；扩展名须为 1–5 位字母数字
+   * 才剥——jd60 类站点把分片伪装成 .txt/.woff2/.vtt 等随机扩展，
+   * 同一片在清单与实播、两家主机间扩展名都可能不同，认片必须对
+   * 扩展名免疫；无合规扩展名时整名即干） */
+  private static stemOf(fileName: string): string {
+    const dot: number = fileName.lastIndexOf('.');
+    if (dot <= 0) {
+      return fileName;
+    }
+    const ext: string = fileName.substring(dot + 1);
+    if (ext.length >= 1 && ext.length <= 5 && /^[A-Za-z0-9]+$/.test(ext)) {
+      return fileName.substring(0, dot);
+    }
+    return fileName;
+  }
+
+  /**
+   * r553：把一段文本按 base64（标准与 URL-safe 两套字母表、容忍缺
+   * 填充）尝试解码；解出字节必须全部落在可打印 ASCII（32–126）才
+   * 返回解码串，否则返回空串（视作不可解码）。序号常被编码进文件
+   * 名（如 jd60 的文件名干解码得「5d6186-v1690」），解不出或解出
+   * 乱码一律不参与认片——防误认的第一道闸。
+   */
+  private static decodeB64Printable(text: string): string {
+    let b64: string = '';
+    let seenPad: boolean = false;
+    for (let i: number = 0; i < text.length; i++) {
+      const c: string = text.charAt(i);
+      if (c === '=') {
+        seenPad = true;
+        continue;
+      }
+      if (seenPad) {
+        return '';
+      }
+      const ok: boolean = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+        (c >= '0' && c <= '9') || c === '+' || c === '/' || c === '-' || c === '_';
+      if (!ok) {
+        return '';
+      }
+      b64 += (c === '-' ? '+' : (c === '_' ? '/' : c));
+    }
+    if (b64.length < 4 || b64.length % 4 === 1) {
+      return '';
+    }
+    const alpha: string = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+    const bytes: number[] = [];
+    for (let i: number = 0; i < b64.length; i += 4) {
+      const take: number = Math.min(4, b64.length - i);
+      let n: number = 0;
+      for (let j: number = 0; j < 4; j++) {
+        const v: number = j < take ? alpha.indexOf(b64.charAt(i + j)) : 0;
+        if (v < 0) {
+          return '';
+        }
+        n = (n << 6) | v;
+      }
+      bytes.push((n >> 16) & 0xff);
+      if (take >= 3) {
+        bytes.push((n >> 8) & 0xff);
+      }
+      if (take >= 4) {
+        bytes.push(n & 0xff);
+      }
+    }
+    let out: string = '';
+    for (let i: number = 0; i < bytes.length; i++) {
+      const b: number = bytes[i];
+      if (b < 32 || b > 126) {
+        return '';
+      }
+      out += String.fromCharCode(b);
+    }
+    return out;
+  }
+
+  /** r553：序号文本候选——文件名干原样 + 其 base64 解码（可解码且
+   * 与原样不同才加），去重返回 */
+  private static claimTextsOf(fileName: string): string[] {
+    const stem: string = CdpPassiveSniffer.stemOf(fileName);
+    const texts: string[] = [stem];
+    const decoded: string = CdpPassiveSniffer.decodeB64Printable(stem);
+    if (decoded.length > 0 && decoded !== stem) {
+      texts.push(decoded);
+    }
+    return texts;
+  }
+
+  /** r553：文本里的极大数字段（起止与数值）；极大段语义保证序号不
+   * 会以子串形式误命中（如序号 54 不会命中「854」段） */
+  private static digitRunsOf(text: string): DigitRun[] {
+    const runs: DigitRun[] = [];
+    let i: number = 0;
+    while (i < text.length) {
+      const c: string = text.charAt(i);
+      if (c >= '0' && c <= '9') {
+        let j: number = i;
+        while (j < text.length) {
+          const cj: string = text.charAt(j);
+          if (cj < '0' || cj > '9') {
+            break;
+          }
+          j++;
+        }
+        runs.push({ start: i, len: j - i, value: parseInt(text.substring(i, j), 10) });
+        i = j;
+      } else {
+        i++;
+      }
+    }
+    return runs;
+  }
+
+  /**
+   * r553：为某个分片的已存地址构建序号认片签名。防误认约束（误认 =
+   * 把别的片的正文写进这一片的位置，后果比落选严重，全程宁缺勿滥）：
+   * 1. 每个文本候选里，值等于该分片序号的极大数字段必须恰好出现
+   *    一次——零次说明序号没编码进这段文本、多次说明序号语义含混，
+   *    都不建签名；
+   * 2. 模板（序号段替换为 \u0001 后的整串）除序号外至少还剩 3 个字
+   *    符——纯序号文件名（如「1690.ts」）模板无区分度，序号对上也
+   *    可能只是巧合，不建；
+   * 3. 认片时还要目录全等 + 模板全等 + 全场唯一命中（见
+   *    onResponseReceived 的序号级），任一不满足即落选。
+   */
+  private static buildIndexClaimSigs(index: number, uri: string): IndexClaimSig[] {
+    const dir: string = CdpPassiveSniffer.dirOf(uri);
+    const pOnly: string = CdpPassiveSniffer.pathOnlyOf(uri);
+    const fnSlash: number = pOnly.lastIndexOf('/');
+    const fn: string = fnSlash >= 0 ? pOnly.substring(fnSlash + 1) : pOnly;
+    const texts: string[] = CdpPassiveSniffer.claimTextsOf(fn);
+    const sigs: IndexClaimSig[] = [];
+    for (const text of texts) {
+      const runs: DigitRun[] = CdpPassiveSniffer.digitRunsOf(text)
+        .filter((r: DigitRun): boolean => r.value === index);
+      if (runs.length !== 1) {
+        continue;
+      }
+      const r: DigitRun = runs[0];
+      const template: string = text.substring(0, r.start) + '\u0001' +
+        text.substring(r.start + r.len);
+      if (template.length - 1 < 3) {
+        continue;
+      }
+      let dup: boolean = false;
+      for (const sg of sigs) {
+        if (sg.template === template) {
+          dup = true;
+          break;
+        }
+      }
+      if (!dup) {
+        sigs.push({ dir: dir, template: template });
+      }
+    }
+    return sigs;
+  }
+
+  /**
+   * r553：序号级认片——响应文件名按与建签名时同一套解析（干 + base64
+   * 解码两个候选、极大数字段）现算模板：某个数字段的值 n 在签名表
+   * 里有登记、且目录全等、且把该段替换成 \u0001 后的模板与签名模
+   * 板全等，才记一次命中；全部候选扫完恰好命中一个序号才认下，
+   * 零命中（解析不出/无签名）或多命中（歧义）一律落选。
+   */
+  private static matchByIndexClaim(s: SniffSession, url: string, respFileName: string): number | undefined {
+    const respDir: string = CdpPassiveSniffer.dirOf(url);
+    const texts: string[] = CdpPassiveSniffer.claimTextsOf(respFileName);
+    const hits: Set<number> = new Set<number>();
+    for (const text of texts) {
+      const runs: DigitRun[] = CdpPassiveSniffer.digitRunsOf(text);
+      for (const run of runs) {
+        const sigs: IndexClaimSig[] | undefined = s.indexClaimByIndex.get(run.value);
+        if (!sigs) {
+          continue;
+        }
+        const respTemplate: string = text.substring(0, run.start) + '\u0001' +
+          text.substring(run.start + run.len);
+        for (const sig of sigs) {
+          if (sig.dir === respDir && sig.template === respTemplate) {
+            hits.add(run.value);
+            break;
+          }
+        }
+      }
+    }
+    if (hits.size !== 1) {
+      return undefined;
+    }
+    let found: number | undefined = undefined;
+    hits.forEach((v: number): void => {
+      found = v;
+    });
+    return found;
   }
 
   private static diagPathOf(url: string): string {
@@ -1700,6 +2722,62 @@ export class CdpPassiveSniffer {
     const r7: string = await CdpPassiveSniffer.runDiagProbeUtls(url, captured, p0);
     results.push(`P7=${r7}`);
     logInfo(`诊断汇总：${results.join(' ')}（目标分片第 ${segIdx} 片）`);
+    // r539：结论落账——P1 头表与 P7 配方原样存下，HlsDownloader 在批次
+    // 边界凭状态码决定直拉接管（P7 优先、其次 P1），接管请求与探针
+    // 逐项同口径，不另拼一套头。电池异常中断时走不到这里（无结论 =
+    // 不接管，纯旁听，与旧行为一致）。
+    const verdict: DiagTakeoverVerdict = {
+      p1Status: CdpPassiveSniffer.diagStatusOf(r1),
+      p7Status: CdpPassiveSniffer.diagStatusOf(r7),
+      playerHeaders: p1,
+      utlsUa: CdpPassiveSniffer.diagCapturedValue(captured, 'user-agent'),
+      utlsReferer: CdpPassiveSniffer.diagCapturedValue(captured, 'referer'),
+      utlsCookie: p0['Cookie'] === undefined ? '' : p0['Cookie'],
+      probeSegIndex: segIdx
+    };
+    s.diagVerdict = verdict;
+    CdpPassiveSniffer.verdicts.set(s.taskId, verdict);
+    CdpPassiveSniffer.verdictTimes.set(s.taskId, Date.now());
+    logInfo(`诊断：探针结论已存（P1=${verdict.p1Status} P7=${verdict.p7Status}），供直拉接管判读`);
+    // r555：host 门控资格只认探针实证——普通配置档（P0 基线，跑了才
+    // 算；P5 基线+Sec-Fetch；P6 极简头+现读 Cookie）齐 403、且播放器
+    // 配方（P1 全量复刻或 P7 uTLS 指纹）有一条 2xx，才把探针目标的
+    // host 记为「已确认」浏览器门（BrowserGateHosts）。这正是 jd60
+    // 当初的证据形态：普通路线全灭、只有浏览器配方/指纹能过。对照
+    // 组：令牌/会话类站点（个别片双 403、普通档探针能过）在此天然
+    // 不构成实证——普通档任一非 403 即否决，host 永不打标、其任务
+    // 全程直通。r539–r554 的任务级打标沉淀 host 标自此废止（见
+    // HlsDownloader.markBrowserOnlyTask 的 r555 注）。
+    const p0Status: number = results[0] === 'P0=跳过' ? -1 :
+      CdpPassiveSniffer.diagStatusOf(results[0].substring(3));
+    const p5Status: number = CdpPassiveSniffer.diagStatusOf(r5);
+    const p6Status: number = CdpPassiveSniffer.diagStatusOf(r6);
+    const plainAll403: boolean = p5Status === 403 && p6Status === 403 &&
+      (p0Status === -1 || p0Status === 403);
+    const recipePassed: boolean =
+      (verdict.p1Status >= 200 && verdict.p1Status < 300) ||
+      (verdict.p7Status >= 200 && verdict.p7Status < 300);
+    if (plainAll403 && recipePassed) {
+      BrowserGateHosts.markUrl(url);
+    } else {
+      logInfo(`诊断：探针未构成门控实证（P0=${p0Status === -1 ? '跳过' : p0Status} P5=${p5Status} P6=${p6Status}，须普通档齐 403 且 P1/P7 有一过），host 不打标`);
+    }
+  }
+
+  /** r539：探针结果串（"200" / "异常<code>"）→ 状态码（异常记 0）。 */
+  private static diagStatusOf(result: string): number {
+    const n: number = parseInt(result, 10);
+    return isNaN(n) ? 0 : n;
+  }
+
+  /** r539：从捕获头里按小写名取一条（取不到回空串）。 */
+  private static diagCapturedValue(captured: DiagHeaderPair[], lowerName: string): string {
+    for (const p of captured) {
+      if (p.name.toLowerCase() === lowerName) {
+        return p.value;
+      }
+    }
+    return '';
   }
 
   /** 由页面 URL 派生 Origin（scheme://host[:port]），P6 配方用。 */
@@ -2581,6 +3659,8 @@ export class CdpPassiveSniffer {
       if (target < 0) {
         break;
       }
+      // r547：记下扫掠当前目标——落选 200 响应的候选地址按它归属
+      s.sweepTarget = target;
       if (!s.controlReady) {
         // 没控制权：只能等播放器自己播；长时间没新分片就如实收尾
         // r528：半载入时收尾窗口放宽 3 倍（真播放器可能只是晚熟）

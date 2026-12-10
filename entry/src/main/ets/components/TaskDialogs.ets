@@ -159,6 +159,27 @@
  * 号）→ 立即以登录引导文案收尾（reason=blocked-login-wall），不再
  * 空转满 12 秒；已登录仍被 gate 挡、auth 探不到两路逐字保留 r507 /
  * r508 口径。gql / syndication / TwitterResolver / 剪贴板均未动。
+ * r541：抖音图文（note）分享解析两修（真机口令解析：短链落到
+ * iesdouyin 的 /share/note/ 页，微信 UA 拿到的仍是墙页——正文「抱歉
+ * 出错了 请尝试在抖音内观看」、htmlLen 自第 3 轮冻结、imgs 恒 1，
+ * 轮询空转满 50 轮 / 25 秒才超时报「页面未给出视频地址」）。一、链
+ * 路定性：cleanapi 不是独立首发路线，只是 success-images 收尾后的
+ * 换图后处理——Web 拿不到图时它根本不会被调用（本轮日志无任何
+ * cleanapi 行可证）。本版把它扩成图文轨失败兜底：page-error /
+ * timeout 收尾且非视频轨、抠得到作品 id 时，先扣住交付补发一枪
+ * detail 直取（runCleanApiRescue，请求口径同 runCleanApi、超时收
+ * 紧 5 秒），救回按 detail 全量图交付（实况展开同口径），失败才
+ * 兑现原失败。抖音给墙页本身、以及 cleanapi 被风控 403 时属平台
+ * 侧限制，救不回、不硬凑。二、r496 页错守卫改判据：旧守卫要求
+ * data.images 为空，被墙页上一张非抖音 CDN 的已加载大图恒挡（它
+ * 组装不出结果却占着数，streak 每轮清零），改判「无可交付媒体」
+ * （douyinImageResultFromWeb 为 null）并加内容冻结条件（本轮
+ * htmlLen 与上一轮相同），错误标记 + 冻结 + 无媒体连续两轮即
+ * page-error 收尾（本轮形态约 2.5 秒判失败）；错误标记清单补
+ * 「请尝试在抖音内观看」。慢渲染的正常页面正文在长、媒体在进，
+ * 三条件不齐备，不误伤。三、失败文案按轨区分：图文轨总截止与收
+ * 尾默认兜底改报「页面未给出图片」（douyinFailMessage），不再套
+ * 视频轨的「未给出视频地址」；视频轨判定与 12 秒分支逐字未动。
  */
 import promptAction from '@ohos.promptAction';
 import pasteboard from '@ohos.pasteboard';
@@ -184,6 +205,8 @@ const DOUYIN_WEB_UA: string =
   'Mozilla/5.0 (Linux; Android 14; SGT-AL00 Build/HUAWEISGT-AL00; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/116.0.0.0 Mobile Safari/537.36 MicroMessenger/8.0.49.2600(0x28003133) WeChat/arm64 Weixin NetType/WIFI Language/zh_CN ABI/arm64';
 /** r313：抖音 Web 提取失败（超时 / 只有 blob 地址 / 页面加载出错）统一给用户的提示 */
 const DOUYIN_WEB_FAIL_MESSAGE: string = '抖音解析失败：页面未给出视频地址，可在浏览器打开该链接后用抓取下载';
+/** r541：图文轨的失败提示——页面没给出可下载图片时用，与视频轨分开，不再误报「视频地址」 */
+const DOUYIN_WEB_FAIL_MESSAGE_NOTE: string = '抖音解析失败：页面未给出图片，可在浏览器打开该链接后用抓取下载';
 /**
  * r498：小红书 Web 提取用的桌面 Chrome UA——短链落点 rednote.com 与主站
  * 笔记页都是桌面网页口径（真实浏览器未登录即可完整渲染，真机外实测），
@@ -775,7 +798,7 @@ function spHostOf(url: string): string {
  */
 const DOUYIN_ERROR_MARKERS: string[] = [
   'Internal error', '视频不存在', '作品不存在', '内容不存在', '页面不存在',
-  '该视频已被删除', '视频已被删除', '抱歉出错了'
+  '该视频已被删除', '视频已被删除', '抱歉出错了', '请尝试在抖音内观看'
 ];
 
 function spDouyinErrorMarker(text: string): string {
@@ -1886,7 +1909,7 @@ export struct ShareParseDialog {
         this.pollDouyinWeb();
       }, 500);
       this.deadlineTimer = setTimeout(() => {
-        this.settleDouyinWeb(null, new Error(DOUYIN_WEB_FAIL_MESSAGE), 'timeout');
+        this.settleDouyinWeb(null, new Error(this.douyinFailMessage()), 'timeout');
       }, 25000);
     });
   }
@@ -1993,7 +2016,7 @@ export struct ShareParseDialog {
       if (result !== null && res !== null) {
         res(result);
       } else if (rej !== null) {
-        rej(error !== null ? error : new Error(DOUYIN_WEB_FAIL_MESSAGE));
+        rej(error !== null ? error : new Error(this.douyinFailMessage()));
       }
     };
     // r338：图文收尾成功且抠得到作品 id 时，先走 cleanapi 换图再交付（只换结果
@@ -2010,7 +2033,35 @@ export struct ShareParseDialog {
       this.runCleanApi(workId, result, deliver);
       return;
     }
+    // r541：图文轨失败兜底——page-error（墙页）/ timeout 收尾且非视频轨时，
+    // 先扣住交付、用作品 id 补发一枪 cleanapi 直取（detail 端点与 Web 页
+    // 面无关，墙页正是它能绕开的场景）；救回按 detail 全量图交付，失败
+    // 才兑现原失败。与换图共用「每次提取至多一枪」口径（两者触发条件
+    // 互斥，天然不会重复发）。dialog-closed / web-error 不进这里：用户
+    // 已关窗、或主文档都没加载起来，不再多等一枪。
+    if (result === null && error !== null && !this.webCleanApiDone &&
+      (reason === 'page-error' || reason === 'timeout') &&
+      this.webPageType !== 'video' && !this.webExpectVideo) {
+      const rescueId: string = this.cleanApiWorkId();
+      if (rescueId.length > 0) {
+        this.webCleanApiDone = true;
+        this.runCleanApiRescue(rescueId, deliver, res);
+        return;
+      }
+    }
     deliver();
+  }
+
+  /**
+   * r541：抖音 Web 提取的失败文案按轨区分——图文轨报「未给出图片」，
+   * 不再套视频轨的「未给出视频地址」。轨别取已认出的 pageType，
+   * 没认出时看目标地址是否带 /note/。
+   */
+  private douyinFailMessage(): string {
+    if (this.webPageType === 'note' || this.webTargetUrl.indexOf('/note/') >= 0) {
+      return DOUYIN_WEB_FAIL_MESSAGE_NOTE;
+    }
+    return DOUYIN_WEB_FAIL_MESSAGE;
   }
 
   /** r338：本次提取的作品 id——先从最后一次 pageEnd 地址抠，抠不到再兜底读 Web 当前地址 */
@@ -2127,6 +2178,76 @@ export struct ShareParseDialog {
     // r399pre2：定稿后统一展开实况（换图分支与全量分支都经此处），静图与
     // 视频拆成独立候选行供用户在弹窗里分开选；无实况时原样透传。
     result.candidates = spExpandLiveCandidates(result.candidates);
+    deliver();
+  }
+
+  /**
+   * r541：cleanapi 图文兜底——Web 轨失败（墙页 page-error / 图文 timeout）
+   * 后，用零签名 detail 接口直取作品图集（请求口径与 runCleanApi 相同，
+   * 连接 / 读取超时收紧到 5 秒：这是失败路径上的补枪，不能让用户再久
+   * 等）。HTTP 200 + status_code=0 + images 非空才算救回：按 detail 全
+   * 量图组装结果（实况展开口径与 runCleanApi 定稿一致），停加载复位后
+   * 直接兑现成功承诺；任何失败落一行 rescue miss 日志、走原 deliver
+   * 兑现原失败。通道被风控 403 时救不回，属抖音侧限制，如实落日志。
+   */
+  private async runCleanApiRescue(id: string, deliver: () => void,
+    res: ((r: ShareParseResult) => void) | null): Promise<void> {
+    let statusText: string = 'err';
+    let codeText: string = '-';
+    let built: ShareParseResult | null = null;
+    const request: http.HttpRequest = http.createHttp();
+    try {
+      const options: http.HttpRequestOptions = {
+        method: http.RequestMethod.GET,
+        header: { 'Origin': 'https://open.douyin.com', 'User-Agent': DOUYIN_DESKTOP_UA },
+        expectDataType: http.HttpDataType.STRING,
+        connectTimeout: 5000,
+        readTimeout: 5000
+      };
+      const response: http.HttpResponse = await request.request(
+        `https://www.douyin.com/aweme/v1/web/aweme/detail/?aweme_id=${id}&aid=6383`, options);
+      statusText = `${response.responseCode}`;
+      const body: string = typeof response.result === 'string' ? response.result as string : '';
+      let root: Object | null = null;
+      try {
+        root = JSON.parse(body) as Object;
+      } catch (e) {
+        root = null;
+      }
+      // 空赢家口径：detail 图数必然多于 0 个赢家，全量图走 fullUrls 出
+      const outcome: CleanApiOutcome = spCleanApiApply([], root);
+      if (outcome.code >= 0) {
+        codeText = `${outcome.code}`;
+      }
+      if (response.responseCode === 200 && outcome.ok && outcome.fullUrls.length > 0) {
+        let desc: string = '';
+        const rootRec: Record<string, Object> | null = root !== null ? spRecOf(root) : null;
+        const detail: Record<string, Object> | null =
+          rootRec !== null ? spRecOf(rootRec['aweme_detail']) : null;
+        if (detail !== null && typeof detail['desc'] === 'string') {
+          desc = detail['desc'] as string;
+        }
+        built = ShareParser.douyinNoteResultFromDetail(desc, outcome.fullUrls, outcome.fullLiveUrls);
+      }
+    } catch (e) {
+      statusText = `err:${spTrunc(spOneLine((e as Error).message), 60)}`;
+    } finally {
+      request.destroy();
+    }
+    if (built !== null && res !== null) {
+      built.candidates = spExpandLiveCandidates(built.candidates);
+      logInfo(`ShareParse cleanapi rescue hit n=${built.candidates.length} status=${statusText} code=${codeText}`);
+      logWarn(`抖音页面解析成功(cleanapi兜底): ${built.title}，共 ${built.candidates.length} 张`);
+      try {
+        this.webController.stop();
+      } catch (e) {
+        // 控制器没挂上时调用会抛，忽略
+      }
+      this.webActive = false;
+      res(built);
+      return;
+    }
+    logInfo(`ShareParse cleanapi rescue miss status=${statusText} code=${codeText}`);
     deliver();
   }
 
@@ -3250,13 +3371,22 @@ export struct ShareParseDialog {
             return;
           }
         }
-        // r496：页面自渲染错误文本收尾——视频 / 探针两路都没命中，且页面里
-        // 既无 video 元素、也无任何图集，而可见文本连续两轮带错误标记，说明
-        // 页面自己的签名请求已经失败、再等也不会有媒体。把可见文本前 200
-        // 字落日志，报错带页面原话（截 80 字），不再干等超时后只报通用文案。
+        // r496：页面自渲染错误文本收尾——视频 / 探针两路都没命中、可见
+        // 文本带错误标记时按页错收尾，不再干等超时后只报通用文案。把可
+        // 见文本前 200 字落日志，报错带页面原话（截 80 字）。
+        // r541：守卫口径修正——r496 要求 data.images 一张没有，但真机墙
+        // 页上恒有一张已加载的大图（非抖音 CDN、组装不出结果），守卫每
+        // 轮被它挡下、streak 永不触发，白等满 25 秒。改判「无可交付媒
+        // 体」：无 video 元素 / video 直链 / perf 进展、imgsAll 为空，
+        // 且 data.images 经 douyinImageResultFromWeb 组装不出结果；再加
+        // 「内容冻结」——本轮 htmlLen 与上一轮相同（墙页定型后不再变
+        // 化）。错误标记 + 冻结 + 无媒体连续两轮才收尾，慢渲染的正常
+        // 页面正文在长、媒体在进，三条件不齐备，不误伤。
         const errMarker: string = spDouyinErrorMarker(data.pageText);
-        if (errMarker.length > 0 && !data.hasVideo && data.imagesAll.length === 0 &&
-          data.images.length === 0 && data.htmlLen > 0) {
+        const errFrozen: boolean = data.htmlLen > 0 && data.htmlLen === this.webPrevHtmlLen;
+        if (errMarker.length > 0 && !data.hasVideo && !data.video.startsWith('http') &&
+          !data.perf.startsWith('http') && data.imagesAll.length === 0 && errFrozen &&
+          ShareParser.douyinImageResultFromWeb(data) === null) {
           this.webErrorStreak++;
           if (this.webErrorStreak >= 2) {
             logInfo(`ShareParse douyin pageText=${spTrunc(spOneLine(data.pageText), 200)}`);

@@ -22,6 +22,7 @@ import { DownloadTaskInfo, ProgressEvent, SegmentInfo, SegmentStatus, TaskStatus
 import { DownloadStore } from './DownloadStore';
 import { HlsDownloader, ERR_HOST_BUSY } from './HlsDownloader';
 import { SniffBackgroundKeepAlive } from './SniffBackgroundKeepAlive';
+import { BrowserGateHosts } from './BrowserGateHosts';
 import { SettingsStore } from './SettingsStore';
 import { SpeedLimiter } from './SpeedLimiter';
 import { DownloadNotifier } from './DownloadNotifier';
@@ -143,6 +144,9 @@ export class DownloadEngine {
     // r522：旁听后台保活（AVSession + AUDIO_PLAYBACK 长时任务）需要应用
     // 上下文——与 BackgroundRunner 共用引擎这一个，在此一并绑定给保活服务
     SniffBackgroundKeepAlive.bindContext(context);
+    // r539：全局「浏览器门」host 标记存储同处初始化（落盘在 filesDir，
+    // 与 speed-history 同口径；HlsDownloader 与抓取侧共用）
+    BrowserGateHosts.init(context);
     this.store = DownloadStore.getInstance();
     await this.store.init(context);
     // 列表不读清单正文（省内存），HLS 任务启动前再按 id 补读
@@ -846,7 +850,7 @@ export class DownloadEngine {
       // 都不再拉起；任务若已被删，startTask 查不到任务会直接返回，不会复活）
       const resumeAfterDrain: boolean = this.resumeRequested.delete(taskId) &&
         task.status === TaskStatus.PAUSED;
-      task.sessionWaiting = false; // r473：本轮退出统一清会话等待标记（取消/删除等不走 onTask* 的出口也覆盖）
+      task.sessionWaiting = false; task.parkedWaiting = false; // r473：本轮退出统一清会话等待标记（取消/删除等不走 onTask* 的出口也覆盖）
       this.running.delete(taskId);
       // 任务真正停下来了才清标志：删任务/取消时设的标志要活到 worker 退出为止（见 deleteTask）
       this.pauseFlags.delete(taskId);
@@ -1002,6 +1006,20 @@ export class DownloadEngine {
       return;
     }
     task.sessionWaiting = waiting;
+    this.emitStatus(task);
+  }
+
+  /**
+   * r543：挂起待补标记落到任务上（HlsDownloader 的 onParkedWait 回调接点）：
+   * 任务主体已下完、只剩挂起片等回前台补抓期间卡面显示「等待补片」而非
+   * 假的 0 速度。只在变化时 emitStatus 刷新卡面；清除由各收尾路径
+   * （暂停/完成/失败/取消/finally）与 sessionWaiting 同点位做。
+   */
+  private setParkedWaiting(task: DownloadTaskInfo, waiting: boolean): void {
+    if (task.parkedWaiting === waiting) {
+      return;
+    }
+    task.parkedWaiting = waiting;
     this.emitStatus(task);
   }
 
@@ -1161,6 +1179,10 @@ export class DownloadEngine {
         onSessionWait: (t: DownloadTaskInfo, waiting: boolean): void => {
           // r473：HLS 等会话期间卡面显示「等待中」（HlsDownloader 已按轮聚合）
           this.setSessionWaiting(t, waiting);
+        },
+        onParkedWait: (t: DownloadTaskInfo, waiting: boolean): void => {
+          // r543：HLS 只剩挂起片等回前台补抓期间卡面显示「等待补片」
+          this.setParkedWaiting(t, waiting);
         },
         onComplete: (t: DownloadTaskInfo): void => {
           // 完成收尾统一由 startTask 的尾巴做（这里再收一次会重复落库/重复通知）
@@ -1433,7 +1455,7 @@ export class DownloadEngine {
     // r465：直链任务同步掐断在途的 Aria2 下载（同 pauseTask 口径）
     this.cancelDirectAria2Run(taskId);
     this.wakeWaiters();
-    task.sessionWaiting = false; // r473：收尾清会话等待标记
+    task.sessionWaiting = false; task.parkedWaiting = false; // r473：收尾清会话等待标记
     task.status = TaskStatus.CANCELED;
     await this.persistTask(task);
     this.emitStatus(task);
@@ -1487,6 +1509,8 @@ export class DownloadEngine {
     // r535：HLS 的 browserOnly 落盘标记随任务删除一并清理（标记文件由
     // HlsDownloader 自管，这里只调它的清理入口）
     HlsDownloader.getInstance().clearPersistedBrowserOnlyMark(task);
+    // r543：挂起/暂存状态（内存表 + 暂存文件）随任务删除一并清理
+    HlsDownloader.getInstance().clearParkedState(task);
     DownloadNotifier.getInstance().cancel(taskId).catch(() => {
       // 忽略
     });
@@ -1578,6 +1602,38 @@ export class DownloadEngine {
       return;
     }
     task.url = newUrl;
+    await this.persistTask(task);
+  }
+
+  /**
+   * r545：读落库的嗅探清单正文。引擎内存里的任务列表不带正文（省内存，
+   * 启动任务时才按需补读），手动重试的分流判定要用，先经这里单查；
+   * 没有存量正文返回空串。
+   */
+  async getStoredPlaylistText(taskId: string): Promise<string> {
+    if (!this.store) {
+      return '';
+    }
+    const full: DownloadTaskInfo | null = await this.store.getTaskById(taskId);
+    return full ? full.playlistText : '';
+  }
+
+  /**
+   * r545：宿主嗅探 Regrab 拿到新鲜清单后落账——清单地址（与旧地址不同
+   * 时才换）+ 正文一次写入并落库，playlistLoaded 置真让随后的 retryTask
+   * 直接用新正文起步。续传还是整任务重下，由 HlsDownloader 的清单指纹
+   * 守卫按新正文裁决（与 updateTaskUrl 换链同口径，这里不清已下计数）。
+   */
+  async updateTaskPlaylist(taskId: string, newUrl: string, playlistText: string): Promise<void> {
+    const task: DownloadTaskInfo | undefined = this.tasks.get(taskId);
+    if (!task || playlistText.length === 0) {
+      return;
+    }
+    if (newUrl.length > 0 && newUrl !== task.url) {
+      task.url = newUrl;
+    }
+    task.playlistText = playlistText;
+    task.playlistLoaded = true;
     await this.persistTask(task);
   }
 
@@ -1682,7 +1738,7 @@ export class DownloadEngine {
 
   /** 一个任务被暂停：置为已暂停并落库，不算完成 */
   private async onTaskPaused(task: DownloadTaskInfo): Promise<void> {
-    task.sessionWaiting = false; // r473：收尾清会话等待标记
+    task.sessionWaiting = false; task.parkedWaiting = false; // r473：收尾清会话等待标记
     task.status = TaskStatus.PAUSED;
     task.speed = 0;
     task.errorMessage = '';
@@ -1693,7 +1749,7 @@ export class DownloadEngine {
   }
 
   private async onTaskCompleted(task: DownloadTaskInfo): Promise<void> {
-    task.sessionWaiting = false; // r473：收尾清会话等待标记
+    task.sessionWaiting = false; task.parkedWaiting = false; // r473：收尾清会话等待标记
     task.status = TaskStatus.COMPLETED;
     task.speed = 0;
     // 完成时已下载就是总量：分段/单次路径都可能留下一个中间值，写死总量再落库，列表不再显示 0 B。
@@ -1892,7 +1948,7 @@ export class DownloadEngine {
   }
 
   private async onTaskFailed(task: DownloadTaskInfo, error: string): Promise<void> {
-    task.sessionWaiting = false; // r473：收尾清会话等待标记
+    task.sessionWaiting = false; task.parkedWaiting = false; // r473：收尾清会话等待标记
     this.hostBusyWaits.delete(task.id); // r521：落真失败，宿主等待代次一并清掉
     if (this.pauseFlags.has(task.id) || this.cancelFlags.has(task.id)) {
       task.status = TaskStatus.PAUSED;
@@ -1913,13 +1969,20 @@ export class DownloadEngine {
     this.refreshBackgroundState();
     SpeedLimiter.getInstance().clear(task.id);
     if (task.status === TaskStatus.FAILED) {
-      DownloadNotifier.getInstance().notifyFailed(task.id, task.fileName, error).catch(() => {
-        // 忽略
-      });
       // 自动重试：次数按设置、间隔指数退避（5s → 10s → 20s …，最多 5 分钟）。
       // 站点限速/风控导致的 403 往往要等一会儿才恢复，等太短只会把封禁拖长。
       const settings: SettingsStore = SettingsStore.getInstance();
-      if (settings.autoRetry && task.failCount <= settings.retryCount) {
+      // r551：失败通知改到「彻底失败」才发（用户口径）。还会进自动重试的
+      // 失败先不发通知——重试救回来就全程无失败通知（完成通知照旧在真
+      // 完成时发）；只有重试耗尽、或根本不进自动重试时才在此发。
+      // 「网页无媒体」（r432）是终局失败：retryTask/startTask 双拦、永不
+      // 真重试，经本路径时按彻底失败立即发（它在 addTask/startTask 里
+      // 直置 FAILED 的路径历来不发通知，本次不动）。
+      const noMediaTerminal: boolean = this.pageNoMediaTasks.has(task.id) ||
+        error === ERR_PAGE_NO_MEDIA;
+      const willAutoRetry: boolean = settings.autoRetry && !noMediaTerminal &&
+        task.failCount <= settings.retryCount;
+      if (willAutoRetry) {
         const baseSec: number = Math.max(5, settings.retryIntervalSec);
         const backoff: number = Math.min(300, baseSec * Math.pow(2, Math.min(task.failCount - 1, 4)));
         logInfo(`自动重试 ${task.fileName}，${backoff} 秒后（第 ${task.failCount}/${settings.retryCount} 次）`);
@@ -1931,8 +1994,13 @@ export class DownloadEngine {
             });
           }
         }, backoff * 1000);
-      } else if (settings.autoRetry) {
-        logWarn(`自动重试已达上限（${settings.retryCount} 次），停止重试: ${task.fileName}`);
+      } else {
+        if (settings.autoRetry && !noMediaTerminal) {
+          logWarn(`自动重试已达上限（${settings.retryCount} 次），停止重试: ${task.fileName}`);
+        }
+        DownloadNotifier.getInstance().notifyFailed(task.id, task.fileName, error).catch(() => {
+          // 忽略
+        });
       }
     }
   }

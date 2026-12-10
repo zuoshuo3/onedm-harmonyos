@@ -844,6 +844,11 @@ struct MainTabs {
           options: this.homeSegmentOptions,
           selectedIndexes: $homeSegmentIndexes,
           onItemClicked: (index: number) => {
+            // r542 探针：分段请求的唯一发布点——本行出现即回调真的被调用；
+            // 与 HomeTab 的 consume 日志对照：回调行在前、consume 在后是
+            // 正常链（真点按或组件重建自发都在此列），有 consume 而无本行
+            // 即另有发布源
+            logInfo(`r542探针 分段回调 onItemClicked index=${index}`);
             AppStorage.setOrCreate<number>('homeSegmentRequestIndex', index);
             this.bumpHomeSignal('homeSegmentRequestSignal');
           }

@@ -376,6 +376,30 @@ export function isGenericMediaName(name: string): boolean {
 }
 
 /**
+ * r537：文件名是不是「无意义残名」——URL 末段只剩一截代号（如 jd60 清单
+ * 地址末段就是个 "v"，推出 "v.ts"），既不是哈希名（太短）也不在通用词的
+ * 整段判定里（"v" 不等于 "video"），旧三道判定全漏。判据（通用规则）：
+ * ①扩展名前的主名 ≤2 个字符（任何字符都算残名）；②主名整体（小写、整名
+ * 匹配）命中通用词表。整名匹配不误伤真名："video2024"、"main-street"
+ * 这类带信息的主名不在表内、长度也够，不受影响。命中残名时调用方回退
+ * 页面标题命名；标题也拿不到才保留原推导名（见 GrabbedLink 构造注）。
+ */
+export function isStubMediaName(name: string): boolean {
+  const dot: number = name.lastIndexOf('.');
+  const base: string = dot > 0 ? name.substring(0, dot) : name;
+  if (base.length === 0) {
+    return false;
+  }
+  if (base.length <= 2) {
+    return true;
+  }
+  const lower: string = base.toLowerCase();
+  return ['v', 'video', 'vid', 'index', 'playlist', 'master', 'stream', 'play',
+    'player', 'media', 'movie', 'clip', 'film', 'watch', 'hls', 'main', 'file',
+    'download', 'live', 'seg', 'segment', 'chunk', 'src', 'source'].includes(lower);
+}
+
+/**
  * 哈希型文件名没法读，用它兜底：站点名 + 清晰度 + 时间。
  * 例：pornhub_720p_084432.ts
  */
@@ -389,12 +413,48 @@ export function shortUrlTag(url: string): string {
   return s.length >= 4 ? s.substring(s.length - 4) : s.padStart(4, '0');
 }
 
+/**
+ * r538：解码 HTML 实体。标题多取自原始 HTML（<title>/og:title 的正则抠取不解码），
+ * `&#039;`、`&amp;` 这类实体会原样进文件名（真机实证：Hashimoto&#039;.ts）。
+ * 顺序有讲究：数字实体先、命名实体次之、`&amp;` 必须最后——否则 `&amp;#039;`
+ * （字面文本 "&#039;"）会被二次解码成引号。非法码点（0 / 超界 / 代理区）不替换。
+ */
+function entityChar(cp: number, raw: string): string {
+  if (!(cp > 0 && cp <= 0x10FFFF) || (cp >= 0xD800 && cp <= 0xDFFF)) {
+    return raw;
+  }
+  if (cp <= 0xFFFF) {
+    return String.fromCharCode(cp);
+  }
+  const v: number = cp - 0x10000;
+  return String.fromCharCode(0xD800 + (v >> 10), 0xDC00 + (v & 0x3FF));
+}
+
+export function decodeHtmlEntities(text: string): string {
+  if (!text || text.indexOf('&') < 0) {
+    return text ?? '';
+  }
+  let out: string = text.replace(/&#x([0-9a-fA-F]{1,6});/g, (m: string, hex: string): string => {
+    return entityChar(parseInt(hex, 16), m);
+  });
+  out = out.replace(/&#(\d{1,7});/g, (m: string, dec: string): string => {
+    return entityChar(parseInt(dec, 10), m);
+  });
+  out = out.replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&nbsp;/g, ' ');
+  out = out.replace(/&amp;/g, '&');
+  return out;
+}
+
 /** 页面标题转成可用的文件名前缀（去非法字符、限长） */
 export function titleAsPrefix(title: string): string {
   if (!title) {
     return '';
   }
-  let t: string = sanitizeFileName(title.trim());
+  let t: string = sanitizeFileName(decodeHtmlEntities(title.trim()));
   t = t.replace(/\s+/g, ' ').trim();
   // 太短或没意义的标题（Video / Pornhub / 新标签页…）交给站点名兜底
   if (t.length < 3 || t === 'download') {

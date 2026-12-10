@@ -38,8 +38,9 @@ import { Theme } from '../services/Theme';
 import { NavStore } from '../services/NavStore';
 import { HttpClient } from '../utils/HttpClient';
 import { WebViewFetcher } from '../services/WebViewFetcher';
+import { BrowserGateHosts } from '../services/BrowserGateHosts';
 import { NavWebFetcher } from '../services/NavWebFetcher';
-import { formatSize, isHashLikeName, isGenericMediaName, fallbackMediaName, guessFileName, hostOf, registrableDomain, redirectorTarget, sameUrl, isMediaContentType, isM3u8ContentType, encodeUrlForLoad, isHlsTechName, hlsTitleFileName, titleAsPrefix } from '../utils/UrlUtils';
+import { formatSize, isHashLikeName, isGenericMediaName, fallbackMediaName, guessFileName, hostOf, registrableDomain, redirectorTarget, sameUrl, isMediaContentType, isM3u8ContentType, encodeUrlForLoad, isHlsTechName, hlsTitleFileName, titleAsPrefix, isStubMediaName } from '../utils/UrlUtils';
 import { logInfo, logWarn } from '../utils/Logger';
 import { MountTrace } from '../utils/MountTrace';
 import { Immersive, AvoidAreaSize } from '../services/Immersive';
@@ -153,7 +154,9 @@ const SNIFF_SCRIPT: string = `(function () {
         if (w > 0 && window.innerWidth > 0 && w < window.innerWidth * 0.33) return;
       }
     } catch (e) {}
-    try { JSInterface.onMediaFound(url, 'video', '', ''); } catch (e) {}
+    // r537：type 报 'domvideo' 带上来源——这是 <video> 元素真正在用的源，
+    // 原生侧据此打 domVideo 标记（清单探测放行、列表页广告降权的判据之一）
+    try { JSInterface.onMediaFound(url, 'domvideo', '', ''); } catch (e) {}
   }
   // r86 原版 1DM 的做法：响应一到就按 Content-Type 认媒体，不等 body 被读成 text。
   // 播放器用 arrayBuffer() 读清单时 text() 不会被调，无后缀地址靠正文认不到；
@@ -669,6 +672,52 @@ function isKnownAdHost(url: string): boolean {
   const lower: string = (url ?? '').toLowerCase();
   for (const d of AD_MEDIA_HOSTS) {
     if (lower.includes(`//${d}/`) || lower.includes(`.${d}/`) || lower.includes(`//${d}.`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * r537：广告素材的路径特征词（通用词，不靠域名）：正站 CDN 上的广告目录
+ * 域名干净、路径露馅——实证 evtubescms.phncdn.com/pre_videos/.../mp4_720.mp4
+ * 是 outstream 广告（域名是正片 CDN 的兄弟域，域名表拦不住，路径里
+ * pre_videos + 广告联盟名 adroll 才是特征）。全部小写子串匹配整条 URL；
+ * 词都带明确广告语义，正片路径不会含。
+ */
+const AD_PATH_WORDS: string[] = [
+  'pre_videos', 'preroll', 'pre-roll', 'adroll', 'outstream', 'ads_batch',
+  '/ads/', '/ad/', 'advert', 'adserv', 'vast', 'vpaid'
+];
+
+/** 这个地址的路径是不是广告素材（isKnownAdHost 的路径版） */
+function isAdMediaPath(url: string): boolean {
+  const lower: string = (url ?? '').toLowerCase();
+  for (const w of AD_PATH_WORDS) {
+    if (lower.includes(w)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * r537：列表/搜索类页面的路径段特征（整段匹配）：这类页面按定义没有正片，
+ * 页面上在播的 <video> 只会是广告位或列表预览。整段匹配不误伤正片页：
+ * /watch/<id>、/videos/<id> 这类路径的段都不在表里。
+ */
+const LIST_PAGE_SEGMENTS: string[] = [
+  'search', 'list', 'lists', 'category', 'categories', 'tag', 'tags',
+  'browse', 'results', 'channel', 'channels'
+];
+
+/** 页面地址是不是列表/搜索类页面（路径段整段命中特征词） */
+function isListPageUrl(url: string): boolean {
+  const segs: string[] = (url ?? '').split('?')[0].split('#')[0].toLowerCase()
+    .split('/').filter((s: string) => s.length > 0);
+  // segs[0] 是协议（https:）、segs[1] 是域名，从 segs[2] 起才是路径段
+  for (let i = 2; i < segs.length; i++) {
+    if (LIST_PAGE_SEGMENTS.includes(segs[i])) {
       return true;
     }
   }
@@ -4207,9 +4256,14 @@ export struct BrowserLite {
    * headersJson 是页面请求该地址时用的原请求头，playlistText 是浏览器拉到的 m3u8 清单正文，
    * 下载时都带上（1DM 的做法）。 */
   private onMediaFound(url: string, type: string, headersJson: string = '', playlistText: string = '', contentType: string = '', fromDom: boolean = false): void {
+    // r537：注入脚本的 reportVideoSrc 用 type='domvideo' 报 <video> 元素源：
+    // 对外仍按 video 记（捕获库/日志口径不变），只把 domVideo 来源标上——
+    // 它是「页面播放器真正在用的源」，是定稿列表页降权与清单探测放行的判据
+    const mediaType: string = type === 'domvideo' ? 'video' : type;
+    const domSrc: boolean = fromDom || type === 'domvideo';
     // 日志别被嗅探刷满：同一地址只记一次，且每页最多 40 条（pornhub 一个首页就有几十上百条封面 mp4）。
     // 真正排查时看“抓取完成/页面探测”那几行就够，逐条只在需要时看前 40 条。
-    if (type === 'm3u8' || playlistText.length > 0 || /\.(m3u8|mp4|ts|m4s)(\?|#|$)/i.test(url)) {
+    if (mediaType === 'm3u8' || playlistText.length > 0 || /\.(m3u8|mp4|ts|m4s)(\?|#|$)/i.test(url)) {
       if (!this.sniffLogSeen.has(url) && this.sniffLogCount < 40) {
         this.sniffLogSeen.add(url);
         this.sniffLogCount++;
@@ -4233,7 +4287,7 @@ export struct BrowserLite {
     const queued: PendingMedia | undefined =
       this.pendingMediaQueue.find((it: PendingMedia) => it.url === url && it.gen === this.sniffGeneration);
     if (queued) {
-      if (fromDom) {
+      if (domSrc) {
         queued.domVideo = true;
       }
       if (headersJson.length > 0 && queued.headers.length === 0) {
@@ -4247,7 +4301,7 @@ export struct BrowserLite {
       }
       return;
     }
-    this.pendingMediaQueue.push({ url, type, headers: headersJson, playlist: playlistText, contentType, domVideo: fromDom, gen: this.sniffGeneration });
+    this.pendingMediaQueue.push({ url, type: mediaType, headers: headersJson, playlist: playlistText, contentType, domVideo: domSrc, gen: this.sniffGeneration });
     if (this.mediaDialogScheduled) {
       return;
     }
@@ -4358,7 +4412,7 @@ export struct BrowserLite {
     if (link.playlistText.length > 0) {
       return;
     }
-    if (isKnownAdHost(link.url)) {
+    if (isKnownAdHost(link.url) || isAdMediaPath(link.url)) {
       return;
     }
     if (this.playlistFetchInFlight.has(link.url) || this.playlistFetchInFlight.size >= 3) {
@@ -4430,7 +4484,8 @@ export struct BrowserLite {
     const link: GrabbedLink = new GrabbedLink(url, headersJson, playlistText, this.grabPageTitle(), contentType);
     link.domVideo = domVideo;
     // r221：已知广告域的视频不进抓取列表（域名级判定，见 AD_MEDIA_HOSTS）
-    if (isKnownAdHost(link.url)) {
+    // r537：广告路径同理（正站 CDN 上的广告目录，域名表拦不住）
+    if (isKnownAdHost(link.url) || isAdMediaPath(link.url)) {
       return;
     }
     // HLS 初始化分片不是视频，不要进列表
@@ -4660,7 +4715,8 @@ export struct BrowserLite {
     }
     for (const link of links) {
       if (link.isM3u8 && (isHashLikeName(link.fileName) || isGenericMediaName(link.fileName) ||
-        isHlsTechName(link.fileName) || (prefix.length > 0 && link.fileName.startsWith(prefix)))) {
+        isHlsTechName(link.fileName) || isStubMediaName(link.fileName) ||
+        (prefix.length > 0 && link.fileName.startsWith(prefix)))) {
         const titled: string = hlsTitleFileName(link.url, title, link.playlistText, link === primaryHls);
         if (titled.length > 0) {
           link.fileName = titled;
@@ -4669,6 +4725,9 @@ export struct BrowserLite {
       }
       // 兜底：还是哈希名/通用名就换成“标题/站点_清晰度_短码”（下载列表里也才会是人话）
       if (isHashLikeName(link.fileName) || isGenericMediaName(link.fileName)) {
+        link.fileName = fallbackMediaName(link.url, link.isM3u8, title);
+      } else if (isStubMediaName(link.fileName) && prefix.length > 0) {
+        // r537：残名兜底（"v.ts" 类）——有标题才换标题名，没标题保留原名
         link.fileName = fallbackMediaName(link.url, link.isM3u8, title);
       }
     }
@@ -4784,9 +4843,16 @@ export struct BrowserLite {
       // 并行拉，4 秒封顶；拉不到（403/超时）就保持空正文，不堵住抓取。
       // 无后缀的候选也拉：静态抓取/嗅探拿到的无后缀流地址，isM3u8 是 false，不拉正文就没时长、会被预览挤掉。
       // 已知二进制后缀（.mp4/.jpg/.css/.js…）不拉，避免把大文件当文本下回来。
+      // r537：清单探测收紧——非 .m3u8 候选必须带 HLS 特征才许进探测：
+      // 被页面 <video> 元素实际引用（domVideo），或地址里带 m3u8 字样。
+      // 以前任何无后缀地址都探（r81 本意是救无后缀流地址），结果广告配置
+      // 接口（_xa/ads_batch 这类）也被当清单候选白拉一遍、还落一行
+      // 「清单改走浏览器上下文」；静态抓取来的无特征地址从此不探。
+      // 广告路径候选同样不探（与广告域同口径）。
       const needPlaylist: GrabbedLink[] = links.filter((l: GrabbedLink) => l.playlistText.length === 0 &&
-        !isKnownAdHost(l.url) &&
-        (l.isM3u8 || !/\.(mp4|webm|mov|mkv|avi|m4v|jpg|jpeg|png|gif|webp|css|js)(\?|#|$)/i.test(l.url)));
+        !isKnownAdHost(l.url) && !isAdMediaPath(l.url) &&
+        (l.isM3u8 || ((l.domVideo || l.url.toLowerCase().includes('m3u8')) &&
+          !/\.(mp4|webm|mov|mkv|avi|m4v|jpg|jpeg|png|gif|webp|css|js)(\?|#|$)/i.test(l.url))));
       if (needPlaylist.length > 0) {
         try {
           let pageCookies = '';
@@ -4810,17 +4876,30 @@ export struct BrowserLite {
               // 带上嗅探到的原请求头（页面请求这地址时用的头）：清单可能要特定头才给，空头去拉会 403
               const headers: Record<string, string> = HttpClient.downloadHeaders(url, cookies, l.headersJson, l.url);
               let text: string = '';
-              try {
-                text = await HttpClient.fetchText(l.url, headers);
-              } catch (e) {
-                // 原生 http 被 CDN 按指纹/风控 403（surrit 这类）：改走浏览器上下文再拉一次
-                if (WebViewFetcher.hasWebController()) {
-                  try {
-                    text = await WebViewFetcher.fetchText(l.url, headers);
-                    logInfo(`清单改走浏览器上下文: ${l.url.substring(0, 100)}`);
-                  } catch (e2) {
-                    text = '';
+              // r539：清单 host 命中全局标记时跳过原生首拉（必 403、白等
+              // 一轮），直接走浏览器上下文；无浏览器页时保持空正文，
+              // 与旧「原生失败且无浏览器页」同结果，不堵抓取。
+              const hostMarked: boolean = BrowserGateHosts.isUrlMarked(l.url);
+              if (!hostMarked) {
+                try {
+                  text = await HttpClient.fetchText(l.url, headers);
+                } catch (e) {
+                  // 原生 http 被 CDN 按指纹/风控 403（surrit 这类）：改走浏览器上下文再拉一次
+                  if (WebViewFetcher.hasWebController()) {
+                    try {
+                      text = await WebViewFetcher.fetchText(l.url, headers);
+                      logInfo(`清单改走浏览器上下文: ${l.url.substring(0, 100)}`);
+                    } catch (e2) {
+                      text = '';
+                    }
                   }
+                }
+              } else if (WebViewFetcher.hasWebController()) {
+                try {
+                  text = await WebViewFetcher.fetchText(l.url, headers);
+                  logInfo(`清单命中 host 标记，浏览器上下文直拉: ${l.url.substring(0, 100)}`);
+                } catch (e2) {
+                  text = '';
                 }
               }
               if (typeof text === 'string' && text.trim().indexOf('#EXTM3U') === 0) {
@@ -4881,8 +4960,9 @@ export struct BrowserLite {
         const orig: string = l.isM3u8
           ? guessFileName(l.url).replace(/\.m3u8$/i, '.ts')
           : guessFileName(l.url);
-        // HLS：原名是技术名/哈希名/通用名，或构造时已按标题命过名（标题可能已变，按新标题重算）
+        // HLS：原名是技术名/哈希名/通用名/残名，或构造时已按标题命过名（标题可能已变，按新标题重算）
         if (l.isM3u8 && (isHashLikeName(orig) || isGenericMediaName(orig) || isHlsTechName(orig) ||
+          isStubMediaName(orig) ||
           (nowPrefix.length > 0 && l.fileName.startsWith(nowPrefix)))) {
           const titled: string = hlsTitleFileName(l.url, nowTitle, l.playlistText, hlsPrimarySet.has(l));
           if (titled.length > 0) {
@@ -4895,6 +4975,13 @@ export struct BrowserLite {
           }
         }
         if (isHashLikeName(orig) || isGenericMediaName(orig)) {
+          let nm: string = fallbackMediaName(l.url, l.isM3u8, nowTitle);
+          if (l.playlistText.includes('#EXT-X-MAP') && nm.toLowerCase().endsWith('.ts')) {
+            nm = nm.substring(0, nm.length - 3) + '.mp4';
+          }
+          l.fileName = nm;
+        } else if (isStubMediaName(orig) && nowPrefix.length > 0) {
+          // r537：残名兜底（"v.ts" 类）——有标题才换标题名，没标题保留原推导名
           let nm: string = fallbackMediaName(l.url, l.isM3u8, nowTitle);
           if (l.playlistText.includes('#EXT-X-MAP') && nm.toLowerCase().endsWith('.ts')) {
             nm = nm.substring(0, nm.length - 3) + '.mp4';
@@ -4917,12 +5004,37 @@ export struct BrowserLite {
           logInfo(`候选判为广告（域名）：${l.url.substring(0, 100)}`);
         }
       }
+      // r537：路径级判定（域名级的补强）：广告素材挂在正站 CDN 域名下时
+      // 域名表拦不住，靠路径特征词认（见 AD_PATH_WORDS）。
+      for (const l of links) {
+        if (isAdMediaPath(l.url) && !l.adLike) {
+          l.adLike = true;
+          logInfo(`候选判为广告（路径）：${l.url.substring(0, 100)}`);
+        }
+      }
       if (pageDur >= 300) {
         const adLimit: number = Math.min(180, pageDur / 4);
         for (const l of links) {
           if (l.durationSec > 0 && l.durationSec < adLimit && !l.adLike) {
             l.adLike = true;
             logInfo(`候选判为广告/预览：${l.durationSec} 秒（页面正片 ${Math.round(pageDur)} 秒）`);
+          }
+        }
+      }
+      // r537：列表/搜索页降权——这类页面按定义没有正片，在播的 <video>
+      // 只会是广告位或列表预览；此页又没嗅到任何 HLS 候选时，DOM 探来的
+      // 视频候选一律打广告标记：不进 ★、不默认勾选、不作唯一视频。
+      // 实证：搜索结果页唯一的 <video> 是 outstream 广告（14 秒），旧口径
+      // 无标记、被当唯一主视频下了下来。正片页路径段不命中列表特征，
+      // 且正片页通常有 HLS 候选，双条件都不成立时本条不触发。
+      if (isListPageUrl(url)) {
+        const hasHlsCandidate: boolean = links.some((l: GrabbedLink) => l.isM3u8 && !l.adLike);
+        if (!hasHlsCandidate) {
+          for (const l of links) {
+            if (l.domVideo && isVideoLink(l) && !l.adLike) {
+              l.adLike = true;
+              logInfo(`候选判为广告（列表页DOM视频）：${l.url.substring(0, 100)}`);
+            }
           }
         }
       }
@@ -5002,6 +5114,14 @@ export struct BrowserLite {
 
   /** 探测一个抓取项的大小和类型，更新第二行显示 */
   private probeGrabItem(url: string): void {
+    // r539：命中 host 标记的清单候选不再做 HEAD/Range 探测——该 host
+    // 只认浏览器门，探测必 403、白等一轮（2026-12-10 00:04 真机抓取
+    // 阶段约 8 秒全耗在这上面）；大小未知不影响清单正文路径
+    //（needPlaylist 段按 host 标记走浏览器优先），元信息保持默认。
+    if (url.toLowerCase().indexOf('.m3u8') >= 0 && BrowserGateHosts.isUrlMarked(url)) {
+      logInfo(`抓取：清单候选命中 host 标记，跳过大小探测: ${url.substring(0, 100)}`);
+      return;
+    }
     HttpClient.probe(url, { 'Referer': this.currentUrl }).then((result) => {
       const item: GrabItem | undefined =
         this.grabItems.find((it: GrabItem) => it.link.url === url);

@@ -40,6 +40,9 @@ import { CrashRecorder } from '../utils/CrashRecorder';
 import { MountTrace } from '../utils/MountTrace';
 import { MediaConverter } from '../services/MediaConverter';
 import { LegacyCookieCleanup } from '../services/LegacyCookieCleanup';
+import { SniffHostWindow } from '../services/SniffHostWindow';
+import { SniffHost } from '../services/SniffHost';
+import { CdpPassiveSniffer } from '../services/CdpPassiveSniffer';
 
 export default class EntryAbility extends UIAbility {
   /** 待打开的主题链接（idmtheme 深链收到后由首页 onPageShow 消费） */
@@ -152,6 +155,9 @@ export default class EntryAbility extends UIAbility {
       // 之前设一次，之后所有 Web 都可被 DevTools 调试；失败只记日志（CdpFetcher 内部
       // 已 try/catch），不影响启动。HLS 的 CDP 兜底靠它读浏览器子资源响应体。
       CdpFetcher.enableDebugging();
+      // r538 诊断：4 秒后自检一次 DevTools 端点是否应答（只记日志），
+      // 供判读「CDP 连不上」是本进程端点没起来还是会话期问题。
+      CdpFetcher.selfCheckDelayed();
       await DownloadEngine.getInstance().init(this.context);
       // r491：冷启动分享链接在此分流（设置与引擎都已就绪）：智能下载开着走
       // 原有直接下载；关着暂存给首页走粘贴入口流（首页挂载后消费，清静态字段）
@@ -193,6 +199,10 @@ export default class EntryAbility extends UIAbility {
       if (SettingsStore.getInstance().followLightSensor) {
         LightSensor.start(this.context);
       }
+      // r556：旁听宿主搬进本舞台的独立子窗口（与 MainTabs 页面解耦）；
+      // 异步建窗不阻塞启动，失败自动降级回主界面根层承载（SniffHostWindow
+      // 内部记日志），这里不 await。
+      SniffHostWindow.attach(windowStage);
       logInfo('EntryAbility 初始化完成');
     } catch (e) {
       logError(`初始化失败: ${(e as Error).message}`);
@@ -355,9 +365,29 @@ export default class EntryAbility extends UIAbility {
   onBackground(): void {
     // r515：记后台状态（同 onForeground 的 r515 注）
     WebViewFetcher.setAppForeground(false);
+    // r556：切后台瞬间把宿主 Web 主动再激活一次——系统随后会把它置
+    // inactive（只暂停动画等、不暂停 JS），先按官方口径调 onActive 把
+    // 激活态顶满，配合 AVSession 保活与后台探针，宿主在后台续跑旁听。
+    // 控制器不在（宿主还没挂载）时 reactivate 内部静默返回，不刷日志。
+    if (SniffHost.hasController()) {
+      SniffHost.reactivate();
+      // r556：顺手探一次宿主在场并登记（补抓泵起轮门的同步判读靠它）；
+      // 异步不阻塞 onBackground，探针内部失败自动判不在场。
+      CdpPassiveSniffer.probeHostAlive().then((alive: boolean) => {
+        logInfo(`旁听：切后台宿主探针${alive ? '在场，后台可续跑' : '不在场，后台补抓待回前台或下轮探针'}`);
+      }).catch(() => {
+        // 探针内部已兜底，这里不会真走到
+      });
+    }
     // 退到后台时再确认一次常驻任务（有下载在跑就保住进程）
     DownloadEngine.getInstance().refreshBackgroundState();
     logInfo('EntryAbility onBackground');
+  }
+
+  onWindowStageDestroy(): void {
+    // r556：舞台销毁时子窗口随之销毁（宿主承载的存活边界就是本 Ability）
+    SniffHostWindow.detach();
+    logInfo('EntryAbility onWindowStageDestroy');
   }
 
   onDestroy(): void {

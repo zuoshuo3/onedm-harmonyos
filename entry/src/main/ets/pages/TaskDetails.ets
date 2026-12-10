@@ -19,6 +19,8 @@ import { DownloadTaskInfo, ProgressEvent, TaskStatus } from '../models/DownloadT
 import { formatSize, maskUrlPassword } from '../utils/UrlUtils';
 import { logInfo, logWarn } from '../utils/Logger';
 import { RegrabHost, RegrabResult, RegrabFn } from '../components/RegrabHost';
+import { CdpFetcher, CapturedPlaylist } from '../services/CdpFetcher';
+import { CdpPassiveSniffer } from '../services/CdpPassiveSniffer';
 import { PublicDownloadDir } from '../services/PublicDownloadDir';
 import { DeleteConfirmDialog, SpeedLimitDialog } from '../components/TaskDialogs';
 import { HashUtil, HashControl, HASH_CANCELLED } from '../services/HashUtil';
@@ -506,8 +508,16 @@ export struct TaskDetails {
    * 直链，拿到才换链重试，拿不到就停下说明原因、不回退旧链接；其余失败
    * 任务原重试行为一字不动。r474：HLS 任务一并纳入（此前排除），候选
    * 类型由 RegrabHost 按旧链对齐。
+   * r545：HLS 任务改走 retryFailedHlsTask（与 HomeTab 同规则）——带嗅探
+   * 清单正文的任务直接复用正文续传（与自动重试同口径），正文不可用才
+   * 转宿主嗅探 Regrab；DOM 重抓对播放器动态出链页面必然扑空，不再走。
+   * 非 HLS 任务仍走下面 r401 的 DOM 重抓，一字不动。
    */
   private retryFailedTask(task: DownloadTaskInfo): void {
+    if (task.isM3u8) {
+      this.retryFailedHlsTask(task);
+      return;
+    }
     if (task.referer.length === 0 || task.referer === task.url) {
       this.engine.retryTask(task.id).catch((e: Error) => {
         logWarn(`重试失败: ${e.message}`);
@@ -542,6 +552,64 @@ export struct TaskDetails {
       this.regrabBusy = false;
       logWarn(`拿不到新鲜链接: ${task.fileName}，${e.message}，已停止重试`);
       promptAction.showToast({ message: '拿不到新鲜链接：刷新出错，已停止重试' });
+    });
+  }
+
+  /**
+   * r545：HLS 失败任务的手动重试（与 HomeTab.retryFailedHlsTask 同规则）：
+   * 落库有可用嗅探清单正文 → 直接 retryTask 复用正文续传（自动重试
+   * 同口径）；正文不可用且有来源页 → 转宿主嗅探 Regrab（宿主载入来源
+   * 页、捕获播放器实际发出的清单正文），落账后重试；两段都拿不到才
+   * 按失败口径收尾，日志写明两段各自结果。
+   */
+  private retryFailedHlsTask(task: DownloadTaskInfo): void {
+    this.engine.getStoredPlaylistText(task.id).then(async (body: string) => {
+      const trimmed: string = body.trim();
+      const usable: boolean = trimmed.startsWith('#EXTM3U') &&
+        (trimmed.indexOf('#EXTINF') >= 0 || trimmed.indexOf('#EXT-X-STREAM-INF') >= 0);
+      if (usable) {
+        logInfo(`重试：复用嗅探清单正文续传（跳过 Regrab）: ${task.fileName}`);
+        this.engine.retryTask(task.id).catch((e: Error) => {
+          logWarn(`重试失败: ${e.message}`);
+        });
+        return;
+      }
+      const why: string = body.length === 0 ? '正文缺失' : '正文形状异常';
+      if (task.referer.length === 0 || task.referer === task.url) {
+        // 没有来源页可回：与现行口径一致，直接重试（无正文的任务由
+        // 下载器现拉清单）
+        this.engine.retryTask(task.id).catch((e: Error) => {
+          logWarn(`重试失败: ${e.message}`);
+        });
+        return;
+      }
+      if (this.regrabBusy) {
+        promptAction.showToast({ message: '正在刷新链接…' });
+        return;
+      }
+      if (CdpPassiveSniffer.hasActiveSession()) {
+        // 宿主嗅探要载入来源页，会顶掉正在跑的旁听会话——先停下说明
+        logWarn(`拿不到新鲜链接: ${task.fileName}，存量清单不可用（${why}），旁听会话进行中未做宿主嗅探，已停止重试`);
+        promptAction.showToast({ message: '拿不到新鲜链接：旁听会话进行中，稍后再试' });
+        return;
+      }
+      this.regrabBusy = true;
+      promptAction.showToast({ message: '正在刷新链接…' });
+      logInfo(`重试：存量清单不可用（${why}），转宿主嗅探 Regrab: ${task.fileName}`);
+      const cap: CapturedPlaylist | null = await CdpFetcher.capturePlaylistViaHost(task.referer);
+      this.regrabBusy = false;
+      if (cap) {
+        await this.engine.updateTaskPlaylist(task.id, cap.url, cap.text);
+        logInfo(`重试前已刷新清单: ${task.fileName} ${maskUrlPassword(cap.url)}`);
+        this.engine.retryTask(task.id).catch((e: Error) => {
+          logWarn(`重试失败: ${e.message}`);
+        });
+      } else {
+        logWarn(`拿不到新鲜链接: ${task.fileName}，存量清单不可用（${why}），宿主嗅探未捕获到清单，已停止重试`);
+        promptAction.showToast({ message: '拿不到新鲜链接：宿主嗅探未捕获到清单，已停止重试' });
+      }
+    }).catch((e: Error) => {
+      logWarn(`重试失败: ${e.message}`);
     });
   }
 

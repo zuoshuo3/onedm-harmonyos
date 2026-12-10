@@ -12,7 +12,7 @@ import { WebViewFetcher } from './WebViewFetcher';
 import { DownloadEngine } from './DownloadEngine';
 import { HttpClient } from '../utils/HttpClient';
 import { SettingsStore } from './SettingsStore';
-import { guessFileName, isDownloadableUrl, resolveUrl, isHashLikeName, isGenericMediaName, fallbackMediaName, isM3u8ContentType, isHlsTechName, hlsTitleFileName } from '../utils/UrlUtils';
+import { guessFileName, isDownloadableUrl, resolveUrl, isHashLikeName, isGenericMediaName, fallbackMediaName, isM3u8ContentType, isHlsTechName, hlsTitleFileName, isStubMediaName, titleAsPrefix } from '../utils/UrlUtils';
 import { logInfo, logWarn } from '../utils/Logger';
 import common from '@ohos.app.ability.common';
 
@@ -52,7 +52,8 @@ export class GrabbedLink {
     // BrowserLite 会按主选规则把 ★ 那条改回纯标题。标题不可用就保持原行为。
     let titledHls: boolean = false;
     if (this.isM3u8 &&
-      (isHashLikeName(this.fileName) || isGenericMediaName(this.fileName) || isHlsTechName(this.fileName))) {
+      (isHashLikeName(this.fileName) || isGenericMediaName(this.fileName) || isHlsTechName(this.fileName) ||
+        isStubMediaName(this.fileName))) {
       const titled: string = hlsTitleFileName(url, title ?? '', playlistText ?? '', false);
       if (titled.length > 0) {
         this.fileName = titled;
@@ -62,6 +63,13 @@ export class GrabbedLink {
     // CDN 常把真实文件名换成 hash（纯十六进制/数字长串），这种名字没法读，
     // 用“站点_清晰度_时间”兜底（例：pornhub_720p_084432.ts）
     if (!titledHls && (isHashLikeName(this.fileName) || isGenericMediaName(this.fileName))) {
+      this.fileName = fallbackMediaName(url, this.isM3u8, title);
+    }
+    // r537：残名兜底（"v.ts" 这类短代号名，旧三道判定全漏）——有页面标题
+    // 就按标题命名（与哈希/通用名同一条标题路径）；标题也拿不到时保留原
+    // 推导名，不套「站点_时间」（那是哈希/通用名的既有口径，不扩围）。
+    // 走到这里文件名仍是残名，说明上面的标题/兜底分支都没改动它。
+    if (!titledHls && isStubMediaName(this.fileName) && titleAsPrefix(title ?? '').length > 0) {
       this.fileName = fallbackMediaName(url, this.isM3u8, title);
     }
     this.headersJson = headersJson ?? '';

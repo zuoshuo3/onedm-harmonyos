@@ -263,6 +263,22 @@ export class WebViewFetcher {
     return new util.TextDecoder().decodeToString(new Uint8Array(buf));
   }
 
+  /**
+   * r544：用宿主 Web 的 fetch 拉二进制（与 fetchTextViaHost 同路、二进制版）。
+   * 挂起补片的宿主 fetch 级用：宿主是根层常驻组件，用户停在任何页面都
+   * 在——不像浏览器页控制器那样随页面销毁而未就绪。调用前宿主须已载入
+   * 任务来源页（页面上下文决定 Referer/Cookie 语义，同 fetchTextViaHost）。
+   */
+  static async fetchArrayBufferViaHost(url: string, headers?: Record<string, string>,
+    onProgress?: (received: number) => void): Promise<ArrayBuffer> {
+    const c: webview.WebviewController | null = SniffHost.getController();
+    if (!c) {
+      throw new Error('宿主 Web 未挂载');
+    }
+    await WebViewFetcher.ensureHostFetchHelper(c);
+    return await WebViewFetcher.fetchWithController(c, url, headers, onProgress);
+  }
+
   /** 宿主页里没有 __onedmWebFetch 就注入 HOST_FETCH_SCRIPT（幂等，脚本自带守卫）。 */
   private static async ensureHostFetchHelper(c: webview.WebviewController): Promise<void> {
     let has: string = '';
@@ -347,15 +363,38 @@ export class WebViewFetcher {
     WebViewFetcher.pending.delete(id);
     clearTimeout(p.timer);
     try {
-      const joined: string = p.chunks.join('');
-      if (joined.length === 0) {
+      if (p.chunks.length === 0) {
         // 空正文（204/空清单）：直接给空 buffer，别拿空串去 decode——那样会抛
         // “Parameter error. The type of Parameter must be string and the length greater than 0.”
         p.resolve(new ArrayBuffer(0));
         return;
       }
-      const u8: Uint8Array = new util.Base64Helper().decodeSync(joined);
-      const buf: ArrayBuffer = u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
+      // r554：逐截解码再拼字节，不再把各截拼成一串整体解码。JS 侧按
+      // 32768 字节一截各自 btoa——32768 不是 3 的倍数，每截的 base64 都
+      // 自带 '=' 填充；旧口径 join 成一串再 decodeSync，填充出现在串中
+      // 间，整串不是合法 base64：解码器若跳过 '=' 继续解，拼出的字节会
+      // 逐截错位、总长多出（截数-1）量级字节——多 MB 分片正文经本路回
+      // 传后长度不再是 16 的整数倍，AES 解密 doFinal 直接以「wrong
+      // final block length」整轮判死（2026-12-10 13:05 批量实测 21 次、
+      // 4 个加密任务中招，均为 WebView 下载超时/CDP 中止后落到本级的
+      // 片；≤32KB 的清单文本只有一截、不受影响，故此坑长期只咬分片正
+      // 文）。每截本身是完整合法 base64，逐截解码在任何解码器口径下
+      // 都逐字精确。
+      const parts: Uint8Array[] = [];
+      let total: number = 0;
+      for (const chunk of p.chunks) {
+        const u8: Uint8Array = new util.Base64Helper().decodeSync(chunk);
+        parts.push(u8);
+        total += u8.byteLength;
+      }
+      const merged: Uint8Array = new Uint8Array(total);
+      let off: number = 0;
+      for (const u8 of parts) {
+        merged.set(u8, off);
+        off += u8.byteLength;
+      }
+      const buf: ArrayBuffer = merged.buffer.slice(merged.byteOffset,
+        merged.byteOffset + merged.byteLength);
       p.resolve(buf);
     } catch (e) {
       logWarn(`WebView 拉取结果解码失败: ${(e as Error).message}`);

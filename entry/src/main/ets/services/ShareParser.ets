@@ -796,6 +796,41 @@ export class ShareParser {
   }
 
   /**
+   * r541：cleanapi 兜底版图文结果——Web 轨失败时用零签名 detail 的全量图
+   * （url_list 首条）直接组装，不经 DOM 的 CDN 域名过滤（detail 是作品
+   * 本体数据，地址全量可信）。title 用 detail 的 desc（经 douyinWebBaseResult
+   * 同一条清洗路），liveUrls 与 urls 按下标平行（实况视频地址，无实况为
+   * 空串）。urls 里没有 http 地址时返回 null。
+   */
+  static douyinNoteResultFromDetail(desc: string, urls: string[], liveUrls: string[]): ShareParseResult | null {
+    const data: DouyinWebData = new DouyinWebData();
+    data.title = desc;
+    const result: ShareParseResult = ShareParser.douyinWebBaseResult(data);
+    const base: string = ShareParser.fileBase(result.title, '抖音作品');
+    let idx: number = 0;
+    for (let i: number = 0; i < urls.length; i++) {
+      const u: string = urls[i];
+      if (!u.startsWith('http')) {
+        continue;
+      }
+      idx++;
+      const c: ShareCandidate = new ShareCandidate();
+      c.kind = 'image';
+      c.url = u;
+      c.label = `图片 ${idx}`;
+      c.fileName = `${base}_${idx}.${ShareParser.imageExt(u)}`;
+      c.platform = result.platform;
+      c.referer = result.referer;
+      c.liveVideoUrl = i < liveUrls.length ? liveUrls[i] : '';
+      result.candidates.push(c);
+    }
+    if (result.candidates.length === 0) {
+      return null;
+    }
+    return result;
+  }
+
+  /**
    * 图片地址的仓库键——路径第一段（如 tos-cn-i-0813c000-ce）；
    * 第一段是 obj 时取 obj 加第二段（/obj/tos-cn-i-tsj2vxp0zn/... 按其仓库归组），
    * 抠不出路径段时返回空串（同归一组）。r329 起仅供 logImageBuckets 的观察日志使用，

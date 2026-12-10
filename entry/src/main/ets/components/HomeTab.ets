@@ -37,6 +37,8 @@ import { ShareParser, ShareParseResult, ShareCandidate, DouyinShareTarget, TwHtt
 import { extOfFile } from '../services/FilePostProcess';
 import { formatSize, isTwitterStatusUrl, sanitizeFileName, maskUrlPassword } from '../utils/UrlUtils';
 import { RegrabHost, RegrabResult, RegrabFn } from '../components/RegrabHost';
+import { CdpFetcher, CapturedPlaylist } from '../services/CdpFetcher';
+import { CdpPassiveSniffer } from '../services/CdpPassiveSniffer';
 import { buildMsBarContent, MsBarParams, MultiSelectBarHost, MS_BAR_SWAP_DELAY_MS } from '../components/MultiSelectBarDialog';
 import { PublicDownloadDir } from '../services/PublicDownloadDir';
 import { logInfo, logWarn } from '../utils/Logger';
@@ -234,9 +236,15 @@ export struct HomeTab {
    * 它读过的 @State 变化触发，memo 命中路径只比对本字段、不读 tasks，于是无人
    * 重跑、卡片冻在旧快照；改 @State 后每次自增即触发重算（与 r370 themeTick 同理） */
   @State tasksVersion: number = 0;
-  /** r355：visibleTasks() 结果缓存（签名 = 版本号 + 分段 + 关键词）；原实现在
-   * build 里被多处调用、每次 slice+sort+filter 全量重算，进度推送高频触发
-   * build 时主线程被反复排序占满，分段点按的渲染被排队拖延 */
+  /** r542：r537 在此加的 shapeVersion（构成变化才自增的第二失效键）已整套
+   * 撤除——复盘定案：visibleTasks / 计数缓存的失效键回到 tasksVersion 单键
+   * （406 原式）。r537 的问题不在缓存算错，而在把 tasksVersion 换出缓存签
+   * 名后，缓存命中时的 visibleTasks() 不再读 tasksVersion / tasks 两个
+   * @State——V1 细粒度渲染下，列表分支与 ForEach 的重跑依赖正锚在这两个
+   * 读取上（r384 实证过的疾病换了个入口复发）：引擎事件照常改数据、触发
+   * 链却时灵时不灵，列表冻在旧段快照上、靠 1 秒停滞节拍与零星事件偶然
+   * 纠正，录屏里就是两段列表无点按交替。重算成本（小列表 slice+sort+
+   * filter）本就可忽略，正确性优先，逐事件全量失效的 406 口径恢复 */
   private visibleCacheVersion: number = -1;
   private visibleCacheSegment: string = '';
   private visibleCacheKeyword: string = '';
@@ -245,6 +253,9 @@ export struct HomeTab {
   private countsCacheVersion: number = -1;
   private dlCountCache: number = 0;
   private compCountCache: number = 0;
+  /** r542 探针：visibleTasks 上次打过日志的重算签名（段位|可见数|首项 id），
+   * 只在签名变化时打一行，判读法见 visibleTasks 内的探针注 */
+  private lastVisibleProbeSig: string = '';
   /** 多选模式（r291：变化时同步 AppStorage 'homeMultiSelect'，供 MainTabs.onBackPress 判断返回手势是否先退出多选） */
   @Watch('onMultiSelectChanged') @State multiSelect: boolean = false;
   /** r364：选中集每次整表重赋值都经此 Watch 把计数发布给标题栏（本页所有写入点均为整表赋值，无漏报） */
@@ -491,6 +502,11 @@ export struct HomeTab {
     updated.speed = e.speed;
     updated.status = e.status;
     this.tasks.splice(idx, 1, updated);
+    // r542：r537 在此加的「状态变才废缓存、纯进度原地换缓存克隆」已撤——
+    // 原地换克隆的前提是缓存签名（shapeVersion）不变，而签名不变时
+    // visibleTasks 命中缓存、不读 tasksVersion/tasks，列表重跑的依赖锚被
+    // 抽走（见 shapeVersion 旧字段处 r542 注）。回到 406 原式：每个进度
+    // 事件都经下面的 tasksVersion++ 全量失效，下一拍 build 必重算
     this.tasksVersion++;
     this.syncSegmentButton();
     // r386：r384 的计数器自增在真机上不触发列表重绘（16:31 日志+截图实证：
@@ -524,6 +540,18 @@ export struct HomeTab {
       this.syncSegmentButton();
       // r386：同 progressListener——改完数据后整体赋值一次，触发列表重绘
       this.tasks = this.tasks.slice();
+      // r542 探针：删除落点实证——删后即打两段计数，与随后 visibleTasks
+      // 的「列表重算」探针行对照，可判读删后残留/闪回出在数据层还是渲染层
+      let probeDl: number = 0;
+      let probeComp: number = 0;
+      for (const t of this.tasks) {
+        if (t.status === TaskStatus.COMPLETED) {
+          probeComp++;
+        } else {
+          probeDl++;
+        }
+      }
+      logInfo(`r542探针 removeListener id=${taskId} 删后计数 下载中=${probeDl} 已完成=${probeComp}`);
     }
     // r475：被删的可能是最后一个 DOWNLOADING 任务，校准停滞节拍定时器启停
     this.syncStallTickTimer();
@@ -788,8 +816,16 @@ export struct HomeTab {
     }
     this.lastSegmentSignal = sig;
     const index: number = AppStorage.get<number>('homeSegmentRequestIndex') ?? 0;
-    logInfo(`GoHome segment consume index=${index}`);
-    this.segment = index === 1 ? 'completed' : 'downloading';
+    const nextSegment: string = index === 1 ? 'completed' : 'downloading';
+    // r542 探针：带上信号水位与段位迁移——与 MainTabs 的 onItemClicked
+    // 回调日志对照判读：consume 前必有回调行 = 信号来自标题栏分段组件
+    // （真点按或组件自发），无回调行却有 consume = 另有发布源
+    logInfo(`GoHome segment consume index=${index} sig=${sig} seg=${this.segment}->${nextSegment}`);
+    // r542：段位落定回到 406 原式（单赋值）——失效与重绘由 visibleTasks
+    // 的 tasksVersion 签名（segment 本就在签名内）与 segment @State 本身
+    // 保证；r540 在此补的整套失效动作是冲着 shapeVersion 机制去的，该
+    // 机制已整套撤除（见 shapeVersion 旧字段处 r542 注），一并回退
+    this.segment = nextSegment;
     this.publishBarNumber('homeBarSegmentIndex', index === 1 ? 1 : 0);
   }
 
@@ -1104,8 +1140,13 @@ export struct HomeTab {
   // ---------------- 列表过滤 ----------------
 
   /** 任务列表（最新在前），按分段与搜索关键词过滤
-   * r355：签名（tasksVersion + segment + searchKeyword）未变时直接回缓存数组，
-   * 计算本体与原实现一字不差；签名变了才重算。build 里多处调用不再重复全量排序 */
+   * r355：签名（版本号 + segment + searchKeyword）未变时直接回缓存数组，
+   * 计算本体与原实现一字不差；签名变了才重算。build 里多处调用不再重复全量排序
+   * r542：签名里的版本号回到 tasksVersion（406 原式）——r537 一度换成
+   * shapeVersion，真机复发列表冻结/错段（机制见 shapeVersion 旧字段处
+   * r542 注）：失效键同时是 V1 渲染依赖的读取锚，每个引擎事件都自增
+   * tasksVersion，本方法每次 build 都读到它，列表分支与 ForEach 的重跑
+   * 才有保证；重算本身对小列表可忽略，收窄让位于正确性 */
   private visibleTasks(): DownloadTaskInfo[] {
     const kw: string = this.searchKeyword.trim().toLowerCase();
     if (this.visibleCacheVersion === this.tasksVersion
@@ -1131,10 +1172,19 @@ export struct HomeTab {
     this.visibleCacheVersion = this.tasksVersion;
     this.visibleCacheSegment = this.segment;
     this.visibleCacheKeyword = kw;
+    // r542 探针：重算结果的（段位|可见数|首项 id）签名变了才打一行——
+    // 数据层每一拍到底算出了哪段的列表，日志可直接判读；若日志里签名
+    // 稳定而屏幕仍交替闪，问题即在渲染层而非数据层
+    const probeSig: string = `${this.segment}|${result.length}|${result.length > 0 ? result[0].id : ''}`;
+    if (probeSig !== this.lastVisibleProbeSig) {
+      this.lastVisibleProbeSig = probeSig;
+      logInfo(`r542探针 列表重算 seg=${this.segment} 可见=${result.length} 首项=${result.length > 0 ? result[0].id : '-'}`);
+    }
     return result;
   }
 
-  /** r355：两个分段计数共用一次遍历 + 版本号缓存（原为各自一次全量 filter） */
+  /** r355：两个分段计数共用一次遍历 + 版本号缓存（原为各自一次全量 filter）
+   * r542：签名回到 tasksVersion（与 visibleTasks 同因同式，见彼处 r542 注） */
   private refreshCountsCache(): void {
     if (this.countsCacheVersion === this.tasksVersion) {
       return;
@@ -1273,6 +1323,10 @@ export struct HomeTab {
     // 显示「等待中」，不显示假的 0 速度；标记清掉后自动恢复速度显示。
     if (task.sessionWaiting) {
       return '等待中';
+    }
+    // r543：只剩挂起片等回前台补抓——行尾速度位显示「等待补片」
+    if (task.parkedWaiting) {
+      return '等待补片';
     }
     const speed: number = task.isM3u8 ? this.hlsDisplaySpeed(task) : task.speed;
     return speed > 0 ? this.formatSpeedCompact(speed) : '';
@@ -1429,8 +1483,17 @@ export struct HomeTab {
    * r474：HLS 任务一并纳入（此前排除）——RegrabHost 按旧链类型对齐候选，
    * m3u8 任务只认新鲜 m3u8；换链后 HLS 侧有 r154 清单刷新与指纹守卫兜底，
    * 旧清单状态不会串进续传。
+   * r545：HLS 任务改走 retryFailedHlsTask（见下）——r474 纳入 Regrab 是
+   * 误判：RegrabHost 只在页面 HTML/DOM 里找静态直链，「播放器 JS 动态
+   * 出链」的页面（123av 类）根本没有静态清单地址，必然扑空并中止重试；
+   * 而自动重试走引擎 retryTask、复用落库的嗅探清单正文续传，两边口径
+   * 不一致。非 HLS 任务仍走下面 r401 的 DOM 重抓，一字不动。
    */
   private retryFailedTask(task: DownloadTaskInfo): void {
+    if (task.isM3u8) {
+      this.retryFailedHlsTask(task);
+      return;
+    }
     if (task.referer.length === 0 || task.referer === task.url) {
       this.engine.retryTask(task.id).catch((e: Error) => {
         logWarn(`重试失败: ${e.message}`);
@@ -1465,6 +1528,70 @@ export struct HomeTab {
       this.regrabBusy = false;
       logWarn(`拿不到新鲜链接: ${task.fileName}，${e.message}，已停止重试`);
       promptAction.showToast({ message: '拿不到新鲜链接：刷新出错，已停止重试' });
+    });
+  }
+
+  /**
+   * r545：HLS 失败任务的手动重试——与自动重试同口径，不再先 Regrab：
+   * 1) 落库里有可用的嗅探清单正文 → 直接 engine.retryTask，下载器自会
+   *    复用正文从已写盘分片数续下（与自动重试的日志口径完全一致）；
+   * 2) 正文不可用（缺失/形状异常）且有来源页可回 → 转宿主嗅探 Regrab
+   *    （CdpFetcher.capturePlaylistViaHost：宿主载入来源页、捕获播放器
+   *    实际发出的清单正文，与原始抓取同路），拿到后经
+   *    engine.updateTaskPlaylist 落账再重试；
+   * 3) 宿主嗅探也拿不到 → 按现行失败口径收尾，日志写明两段各自结果。
+   * 正文「可用」的判定是形状级：#EXTM3U 开头且含 #EXTINF（媒体清单）
+   * 或 #EXT-X-STREAM-INF（主清单）——存量正文是浏览器真捕获且本任务
+   * 已用它下过分片，形状正常即与下载器的解析口径对齐。
+   */
+  private retryFailedHlsTask(task: DownloadTaskInfo): void {
+    this.engine.getStoredPlaylistText(task.id).then(async (body: string) => {
+      const trimmed: string = body.trim();
+      const usable: boolean = trimmed.startsWith('#EXTM3U') &&
+        (trimmed.indexOf('#EXTINF') >= 0 || trimmed.indexOf('#EXT-X-STREAM-INF') >= 0);
+      if (usable) {
+        logInfo(`重试：复用嗅探清单正文续传（跳过 Regrab）: ${task.fileName}`);
+        this.engine.retryTask(task.id).catch((e: Error) => {
+          logWarn(`重试失败: ${e.message}`);
+        });
+        return;
+      }
+      const why: string = body.length === 0 ? '正文缺失' : '正文形状异常';
+      if (task.referer.length === 0 || task.referer === task.url) {
+        // 没有来源页可回：与非 HLS 的现行口径一致，直接重试（无正文的
+        // 任务由下载器现拉清单）
+        this.engine.retryTask(task.id).catch((e: Error) => {
+          logWarn(`重试失败: ${e.message}`);
+        });
+        return;
+      }
+      if (this.regrabBusy) {
+        promptAction.showToast({ message: '正在刷新链接…' });
+        return;
+      }
+      if (CdpPassiveSniffer.hasActiveSession()) {
+        // 宿主嗅探要载入来源页，会顶掉正在跑的旁听会话——先停下说明
+        logWarn(`拿不到新鲜链接: ${task.fileName}，存量清单不可用（${why}），旁听会话进行中未做宿主嗅探，已停止重试`);
+        promptAction.showToast({ message: '拿不到新鲜链接：旁听会话进行中，稍后再试' });
+        return;
+      }
+      this.regrabBusy = true;
+      promptAction.showToast({ message: '正在刷新链接…' });
+      logInfo(`重试：存量清单不可用（${why}），转宿主嗅探 Regrab: ${task.fileName}`);
+      const cap: CapturedPlaylist | null = await CdpFetcher.capturePlaylistViaHost(task.referer);
+      this.regrabBusy = false;
+      if (cap) {
+        await this.engine.updateTaskPlaylist(task.id, cap.url, cap.text);
+        logInfo(`重试前已刷新清单: ${task.fileName} ${maskUrlPassword(cap.url)}`);
+        this.engine.retryTask(task.id).catch((e: Error) => {
+          logWarn(`重试失败: ${e.message}`);
+        });
+      } else {
+        logWarn(`拿不到新鲜链接: ${task.fileName}，存量清单不可用（${why}），宿主嗅探未捕获到清单，已停止重试`);
+        promptAction.showToast({ message: '拿不到新鲜链接：宿主嗅探未捕获到清单，已停止重试' });
+      }
+    }).catch((e: Error) => {
+      logWarn(`重试失败: ${e.message}`);
     });
   }
 

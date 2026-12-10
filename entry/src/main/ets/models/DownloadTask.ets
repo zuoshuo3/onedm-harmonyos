@@ -146,6 +146,12 @@ export class DownloadTaskInfo {
    */
   sessionWaiting: boolean = false;
   /**
+   * r543：挂起待补中（运行时字段，不落库）：任务主体分片已下完、只剩
+   * 个别分片因浏览器组件在后台被分离而挂起，等回前台补抓期间为 true，
+   * 卡面据此显示「等待补片」；补齐或本轮收尾（暂停/完成/失败/取消）即清。
+   */
+  parkedWaiting: boolean = false;
+  /**
    * r491：单任务限速（KB/s，落库）；0 = 未设置（跟随全局/站点限速）。
    * 启动任务时经 Aria2Bridge 以 max-download-limit 下发（aria2 路径），
    * 非 aria2 路径由 SpeedLimiter 的单任务桶兜底（优先级 单任务 > 站点 > 全局）。
@@ -185,6 +191,7 @@ export class DownloadTaskInfo {
     c.interruptedByRestart = this.interruptedByRestart;
     c.pausedByWebView = this.pausedByWebView;
     c.sessionWaiting = this.sessionWaiting;
+    c.parkedWaiting = this.parkedWaiting;
     c.speedLimitKBps = this.speedLimitKBps;
     c.scheduledAt = this.scheduledAt;
     c.etag = this.etag;

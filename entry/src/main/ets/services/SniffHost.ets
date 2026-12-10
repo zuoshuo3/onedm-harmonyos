@@ -20,6 +20,16 @@
  * r521：新增 isOnPage / reloadPage（强制重载，不走同 URL 复用短路）——
  * 旁听 CDP 预挂载时序（先 enable 后导航/重载）与扫掠解死结（目标片已
  * 缓冲时重载逼请求）共用；等待者与导航锁机制与 loadPage 完全一致。
+ *
+ * r556：承载搬家——宿主 Web 的首选承载改为 EntryAbility WindowStage 的
+ * 独立子窗口（services/SniffHostWindow.ets + pages/SniffHostPage.ets），
+ * 与 MainTabs 页面生灭解耦；主界面根层实例降为备用槽（见 setController
+ * 的双槽登记）。另加 reactivate（切后台时调 WebviewController.onActive
+ * 再激活）与后台在场标记（探针阳性时刻，补抓起轮门据此放行）。
+ * 「独立第二 UIAbility」路线经官方口径证伪：UIAbility 按定义绑定
+ * WindowStage+主窗口、启动即成前台独立任务，没有隐藏/后台启动形态，
+ * 且拉起它必然使 EntryAbility 进 onBackground（本应用的前后台判定随之
+ * 翻转），与「零打扰常驻」目标自相矛盾——子窗口是官方模型内最强变体。
  */
 import webview from '@ohos.web.webview';
 import { logInfo, logWarn } from '../utils/Logger';
@@ -41,6 +51,18 @@ interface HostNavTextWaiter {
 export class SniffHost {
   private static controller: webview.WebviewController | null = null;
   private static attached: boolean = false;
+  /** r556：活动控制器的承载槽（'subwindow' 子窗口常驻 / 'maintabs' 主界面
+   * 根层兜底）。子窗口承载优先：它由 EntryAbility 的 WindowStage 持有，
+   * 与 MainTabs 页面（NavDestination 栈）的生灭无关；主界面根层实例只在
+   * 子窗口没建起来时作活动槽，子窗口在场时它降为备用槽。 */
+  private static activeSlot: string = '';
+  private static standbyController: webview.WebviewController | null = null;
+  private static standbySlot: string = '';
+  /** r556：后台在场标记——CdpPassiveSniffer.probeHostAlive 探针的最近
+   * 一次阳性时刻。后台补抓的起轮门/等待循环据此放行（同步查、带新鲜度
+   * 窗口），不再凭「应用在后台」一律推定宿主已死。 */
+  private static bgAliveAt: number = 0;
+  private static readonly BG_ALIVE_FRESH_MS: number = 90000;
   private static loadedUrl: string = '';
   private static waiter: HostLoadWaiter | null = null;
   private static navTextWaiter: HostNavTextWaiter | null = null;
@@ -52,10 +74,103 @@ export class SniffHost {
   /** 宿主目标页 URL 的片段标记：CDP 目标列表里据此认出宿主页 */
   static readonly URL_MARK: string = '#odh518';
 
-  static setController(c: webview.WebviewController): void {
-    SniffHost.controller = c;
-    SniffHost.attached = true;
-    logInfo('旁听：宿主 Web 已挂载（根层常驻）');
+  /**
+   * r556：按承载槽登记控制器。子窗口槽无条件接管活动位（原活动控制器
+   * 降备用）；主界面槽只在无活动控制器时接管、否则登记备用——两个实例
+   * 的页面回调靠 isActiveSlot 分流，只有活动槽的回调喂进本注册表。
+   */
+  static setController(c: webview.WebviewController, slot: string = 'maintabs'): void {
+    if (SniffHost.controller === c) {
+      return;
+    }
+    if (slot === 'subwindow') {
+      if (SniffHost.controller) {
+        SniffHost.standbyController = SniffHost.controller;
+        SniffHost.standbySlot = SniffHost.activeSlot;
+        // 活动实例换人：旧实例的页面状态（loadedUrl/在等加载的等待者）
+        // 对新实例全是假的，清掉防 loadPage 的同 URL 复用短路误判
+        SniffHost.loadedUrl = '';
+        SniffHost.failWaiter();
+        SniffHost.failNavTextWaiter();
+      }
+      SniffHost.controller = c;
+      SniffHost.activeSlot = slot;
+      SniffHost.attached = true;
+      logInfo('旁听：宿主 Web 已挂载（子窗口常驻承载）');
+      return;
+    }
+    if (!SniffHost.controller) {
+      SniffHost.controller = c;
+      SniffHost.activeSlot = slot;
+      SniffHost.attached = true;
+      logInfo('旁听：宿主 Web 已挂载（根层常驻）');
+    } else if (SniffHost.standbyController !== c) {
+      SniffHost.standbyController = c;
+      SniffHost.standbySlot = slot;
+      logInfo('旁听：宿主 Web 备用实例已登记（主界面根层）');
+    }
+  }
+
+  /** r556：某槽的组件销毁时清登记；活动槽被清且有备用时备用顶上。 */
+  static clearController(c: webview.WebviewController): void {
+    if (SniffHost.standbyController === c) {
+      SniffHost.standbyController = null;
+      SniffHost.standbySlot = '';
+    }
+    if (SniffHost.controller === c) {
+      logWarn(`旁听：宿主 Web 活动实例已卸载（槽=${SniffHost.activeSlot}）`);
+      SniffHost.controller = SniffHost.standbyController;
+      SniffHost.activeSlot = SniffHost.standbySlot;
+      SniffHost.standbyController = null;
+      SniffHost.standbySlot = '';
+      SniffHost.attached = SniffHost.controller !== null;
+      // 同 setController 换人清理：被卸实例的页面状态对顶上者全是假的
+      SniffHost.loadedUrl = '';
+      SniffHost.failWaiter();
+      SniffHost.failNavTextWaiter();
+      if (SniffHost.controller) {
+        logInfo(`旁听：宿主 Web 备用实例已顶上（槽=${SniffHost.activeSlot}）`);
+      }
+    }
+  }
+
+  /** r556：页面回调分流——只有活动槽实例的回调才喂进注册表。 */
+  static isActiveSlot(slot: string): boolean {
+    return SniffHost.attached && SniffHost.activeSlot === slot;
+  }
+
+  /**
+   * r556：主动再激活宿主 Web。官方口径（API 26 SDK @ohos.web.webview）：
+   * Web 组件进 inactive 时系统暂停可安全暂停的内容（动画等）但不暂停
+   * JavaScript，应用可调 WebviewController.onActive() 把它重新激活。
+   * 应用切后台时由 EntryAbility.onBackground 调一次；控制器已与组件
+   * 真分离时 onActive 抛 17100001（Init error）——正好作分离信号回给
+   * 调用方（探针/自愈据此判读），不吞。
+   */
+  static reactivate(): boolean {
+    const c: webview.WebviewController | null = SniffHost.controller;
+    if (!c) {
+      return false;
+    }
+    try {
+      c.onActive();
+      logInfo('旁听：宿主 Web 已调 onActive 再激活（后台续跑准备）');
+      return true;
+    } catch (e) {
+      logWarn(`旁听：宿主 Web onActive 再激活失败（疑已分离）: ${(e as Error).message}`);
+      return false;
+    }
+  }
+
+  /** r556：探针结果登记（CdpPassiveSniffer.probeHostAlive 每次探完都调）。 */
+  static markBackgroundAlive(alive: boolean): void {
+    SniffHost.bgAliveAt = alive ? Date.now() : 0;
+  }
+
+  /** r556：后台在场是否新鲜可信（探针阳性且在新鲜度窗口内）。 */
+  static isBackgroundAlive(): boolean {
+    return SniffHost.bgAliveAt > 0 &&
+      (Date.now() - SniffHost.bgAliveAt) < SniffHost.BG_ALIVE_FRESH_MS;
   }
 
   static hasController(): boolean {
@@ -306,6 +421,10 @@ export class SniffHost {
   /**
    * 释放宿主：置空页——播放器随页面销毁而停，不许留一个在后台偷偷播的
    * 播放器。会话结束（完成/暂停/取消/删除/判死）的统一出口都会调到这里。
+   * r539：置空的目标改成带标记的空白页（about:blank#odh518）——宿主自此
+   * 静息时也带着片段标记，下一轮旁听预挂载在 CDP 目标列表里能直接凭
+   * 标记认出它（旧版置纯 about:blank 后标记即丢、预挂载只剩「唯一空白
+   * 目标」一条路，而取流 Web 同样停在空白页、恒不唯一，见 r539 报告）。
    */
   static blank(reason: string): void {
     SniffHost.failWaiter();
@@ -315,12 +434,37 @@ export class SniffHost {
     SniffHost.loadedUrl = '';
     if (c && hadPage) {
       try {
-        c.loadUrl('about:blank');
+        c.loadUrl('about:blank' + SniffHost.URL_MARK);
         logInfo(`旁听：宿主已释放（${reason}）`);
       } catch (e) {
         logWarn(`旁听：宿主释放失败: ${(e as Error).message}`);
       }
     }
+  }
+
+  /**
+   * r539：身份握手——把正闲置的宿主拨到带标记的空白页，让随后 listTargets
+   * 能凭片段标记在目标列表里确定性认出宿主（预挂载用）。走导航串行锁，
+   * 与 loadPage/fetchTextViaNav 排队不互踩；只拨页不等加载完成（空白页
+   * 无网络往返）。宿主已带标记时空转。调用方（CdpPassiveSniffer 的
+   * preConnect）只在无会话、宿主闲置时调；宿主若正停在清单文档等别家
+   * 页面上，那页本就是一次性取正文的落点，拨走不丢任何状态。
+   */
+  static async pokeIdentityMark(): Promise<void> {
+    const c: webview.WebviewController | null = SniffHost.controller;
+    if (!c) {
+      return;
+    }
+    if (SniffHost.loadedUrl.indexOf(SniffHost.URL_MARK) >= 0) {
+      return;
+    }
+    await SniffHost.runNavExclusive<void>(async (): Promise<void> => {
+      try {
+        c.loadUrl('about:blank' + SniffHost.URL_MARK);
+      } catch (e) {
+        logWarn(`旁听：宿主身份握手拨页失败: ${(e as Error).message}`);
+      }
+    });
   }
 
   static onPageEnd(url: string): void {

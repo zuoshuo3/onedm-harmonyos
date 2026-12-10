@@ -53,6 +53,26 @@ interface PendingFetch {
   url: string;
 }
 
+/** r545：宿主嗅探 Regrab 捕获到的新鲜清单（播放器实际请求的地址 + 正文）。 */
+export interface CapturedPlaylist {
+  url: string;
+  text: string;
+}
+
+/**
+ * r545：清单捕获等待者——在宿主连接上旁观 Network 事件，命中的清单响应
+ * （requestId → 地址）等 loadingFinished 后取正文。媒体清单（含 #EXTINF）
+ * 一到立即兑现；只拿到主清单（#EXT-X-STREAM-INF）时先存 fallback，
+ * 等到截止时再兑现（播放器通常先拉主清单再拉媒体清单，给它留窗口）。
+ */
+interface PlaylistCaptureWaiter {
+  resolve: (r: CapturedPlaylist | null) => void;
+  timer: number;
+  candidates: Map<string, string>;
+  fallback: CapturedPlaylist | null;
+  settled: boolean;
+}
+
 export class CdpFetcher {
   /** DevTools 服务端口（0–1024 禁用，9222 是惯用端口）。 */
   private static readonly PORT: number = 9222;
@@ -71,6 +91,10 @@ export class CdpFetcher {
   private static pendingCommands: Map<number, PendingCommand> = new Map<number, PendingCommand>();
   private static pendingFetches: Map<string, PendingFetch> = new Map<string, PendingFetch>();
   private static pendingByRequestId: Map<string, string> = new Map<string, string>();
+  /** r545：进行中的清单捕获（同时只允许一个，见 capturePlaylistViaHost）。 */
+  private static playlistCapture: PlaylistCaptureWaiter | null = null;
+  /** r545：清单捕获总时限（宿主载页自带 25 秒上限，其余留给播放器起播拉清单）。 */
+  private static readonly CAPTURE_TIMEOUT_MS: number = 60000;
   /** r240 诊断：收到的前几条 WS 消息记下来（确认消息到底有没有到达、长什么样）。 */
   private static msgLogCount: number = 0;
 
@@ -198,6 +222,148 @@ export class CdpFetcher {
   }
 
   /**
+   * r545：宿主嗅探 Regrab——失败任务手动重试的兜底找链路。老 RegrabHost
+   * 只读 DOM <video> 地址与页面 HTML 里的明文 .m3u8，对「播放器 JS 动态
+   * 出链」的页面（123av 类）必然扑空。这里换原始抓取同路：把来源页载入
+   * 常驻宿主（强制重载，保证请求发生在 Network.enable 之后），在本连接的
+   * Network 事件里旁观播放器自己发出的清单响应，loadingFinished 后经
+   * getResponseBody 取正文——捕获到的是播放器真在用的新鲜清单（含签名）。
+   * 捕获不到（超时/载页失败/连接失败）返回 null，调用方按失败口径收尾。
+   * 调用前须确认没有旁听会话在跑（载页会顶掉会话的宿主页），由调用方查
+   * CdpPassiveSniffer.hasActiveSession() 把关。
+   */
+  static async capturePlaylistViaHost(referer: string): Promise<CapturedPlaylist | null> {
+    if (!CdpFetcher.debuggingEnabled) {
+      logWarn('宿主嗅探 Regrab：CDP 调试未开启');
+      return null;
+    }
+    if (!SniffHost.hasController()) {
+      logWarn('宿主嗅探 Regrab：宿主 Web 未挂载');
+      return null;
+    }
+    if (CdpFetcher.playlistCapture) {
+      logWarn('宿主嗅探 Regrab：已有捕获进行中');
+      return null;
+    }
+    const connected: boolean = await CdpFetcher.ensureConnected(referer, true);
+    if (!connected) {
+      logWarn('宿主嗅探 Regrab：CDP（宿主）连接失败');
+      return null;
+    }
+    logInfo(`宿主嗅探 Regrab：载入来源页捕获清单: ${referer.substring(0, 100)}`);
+    const result: CapturedPlaylist | null = await new Promise<CapturedPlaylist | null>(
+      (resolve: (r: CapturedPlaylist | null) => void) => {
+        const waiter: PlaylistCaptureWaiter = {
+          resolve: resolve,
+          timer: -1,
+          candidates: new Map<string, string>(),
+          fallback: null,
+          settled: false
+        };
+        waiter.timer = setTimeout(() => {
+          CdpFetcher.settlePlaylistCapture(null);
+        }, CdpFetcher.CAPTURE_TIMEOUT_MS);
+        CdpFetcher.playlistCapture = waiter;
+        // 先登记等待者再载页，别漏掉页面刚加载就发出的清单请求
+        SniffHost.reloadPage(referer).then((ok: boolean) => {
+          if (!ok) {
+            logWarn('宿主嗅探 Regrab：来源页载入失败');
+            CdpFetcher.settlePlaylistCapture(null);
+          }
+        }).catch((e: Error) => {
+          logWarn(`宿主嗅探 Regrab：来源页载入出错: ${e.message}`);
+          CdpFetcher.settlePlaylistCapture(null);
+        });
+      });
+    if (result) {
+      logInfo(`宿主嗅探 Regrab：捕获到清单正文: ${result.url.substring(0, 100)}（${result.text.length} 字符）`);
+    } else {
+      logWarn('宿主嗅探 Regrab：未捕获到清单正文');
+    }
+    return result;
+  }
+
+  /** r545：兑现清单捕获（只兑现一次）；result 为 null 时用已存的主清单 fallback 兜底。 */
+  private static settlePlaylistCapture(result: CapturedPlaylist | null): void {
+    const w: PlaylistCaptureWaiter | null = CdpFetcher.playlistCapture;
+    if (!w || w.settled) {
+      return;
+    }
+    w.settled = true;
+    clearTimeout(w.timer);
+    CdpFetcher.playlistCapture = null;
+    w.resolve(result !== null ? result : w.fallback);
+  }
+
+  /**
+   * r545：清单捕获的响应观察钩（onResponseReceived 分发前调用）——
+   * 地址去查询串以 .m3u8 结尾、或 mime 是 mpegurl 系的 2xx 响应记为候选。
+   * 只旁观登记，不碰在途取流的对账。
+   */
+  private static captureOnResponse(requestId: string, url: string, status: number, mimeType: string): void {
+    const w: PlaylistCaptureWaiter | null = CdpFetcher.playlistCapture;
+    if (!w || w.settled || requestId.length === 0) {
+      return;
+    }
+    if (status < 200 || status >= 300) {
+      return;
+    }
+    const bare: string = CdpFetcher.stripQuery(url).toLowerCase();
+    const mime: string = mimeType.toLowerCase();
+    if (bare.endsWith('.m3u8') || mime.indexOf('mpegurl') >= 0) {
+      w.candidates.set(requestId, url);
+    }
+  }
+
+  /**
+   * r545：候选清单响应就绪 → 取正文验形状。含 #EXTINF 的媒体清单立即
+   * 兑现；只有 #EXT-X-STREAM-INF 的主清单先存 fallback 继续等（播放器
+   * 随后会拉它选中的媒体清单，那份才是分片全表）。
+   */
+  private static captureOnFinished(requestId: string): void {
+    const w: PlaylistCaptureWaiter | null = CdpFetcher.playlistCapture;
+    if (!w || w.settled) {
+      return;
+    }
+    const url: string | undefined = w.candidates.get(requestId);
+    if (!url) {
+      return;
+    }
+    w.candidates.delete(requestId);
+    CdpFetcher.sendCommand('Network.getResponseBody',
+      `{"requestId":${JSON.stringify(requestId)}}`)
+      .then((msg: string) => {
+        const cur: PlaylistCaptureWaiter | null = CdpFetcher.playlistCapture;
+        if (!cur || cur.settled) {
+          return;
+        }
+        const base64: boolean = CdpFetcher.extractBool(msg, 'base64Encoded');
+        const body: string = CdpFetcher.extractString(msg, 'body');
+        let text: string = '';
+        try {
+          text = new util.TextDecoder().decodeToString(
+            new Uint8Array(CdpFetcher.decodeBody(body, base64)));
+        } catch (e) {
+          return;
+        }
+        const trimmed: string = text.trim();
+        if (!trimmed.startsWith('#EXTM3U')) {
+          return;
+        }
+        if (trimmed.indexOf('#EXTINF') >= 0) {
+          logInfo(`宿主嗅探 Regrab：命中媒体清单: ${url.substring(0, 100)}`);
+          CdpFetcher.settlePlaylistCapture({ url: url, text: text });
+        } else if (!cur.fallback) {
+          cur.fallback = { url: url, text: text };
+          logInfo(`宿主嗅探 Regrab：先收到主清单，继续等媒体清单: ${url.substring(0, 100)}`);
+        }
+      })
+      .catch((e: Error) => {
+        // 取不到这条的正文就当没捕获到，等下一条/超时
+      });
+  }
+
+  /**
    * 找播放器嵌套页（iframe）的地址：页面里 src 含 embed 的那个 iframe。
    * 找不到返回 ''。runJavaScript 的返回值是 JSON 编码的字符串（带引号、转义），按
    * NavWebFetcher 的做法解码；不用 JSON.parse（ArkTS 禁 unknown）。
@@ -257,6 +423,9 @@ export class CdpFetcher {
       clearTimeout(cmd.timer);
       cmd.reject(err);
     });
+    // r545：连接断了清单捕获也没法继续，按未捕获收尾（已读到的主清单
+    // fallback 仍有效，settle 内部会优先用它）
+    CdpFetcher.settlePlaylistCapture(null);
   }
 
   /**
@@ -278,7 +447,8 @@ export class CdpFetcher {
       // 等到的连接是另一种目标：继续往下断开重连
     }
     if (CdpFetcher.wsConnected && CdpFetcher.ws) {
-      if (CdpFetcher.pendingFetches.size > 0 || CdpFetcher.pendingCommands.size > 0) {
+      if (CdpFetcher.pendingFetches.size > 0 || CdpFetcher.pendingCommands.size > 0 ||
+        CdpFetcher.playlistCapture) {
         logWarn('CDP：切换目标时仍有在途取流，本级先按连接失败处理');
         return false;
       }
@@ -389,6 +559,11 @@ export class CdpFetcher {
   /** GET /json 列出 DevTools 目标（页面）。 */
   private static async listTargets(): Promise<CdpTarget[]> {
     const request: http.HttpRequest = http.createHttp();
+    // r538 诊断（只记日志、不改连接行为）：r537pre 真机出现整轮 CDP 在
+    // listTargets 这步超时（端点不应答），而连接路径代码与 406 逐字一致、
+    // 无从定位是端点未起还是请求被挂。失败时把阶段/耗时/错误码记全，
+    // 下一轮日志能直接判读；成功不记（避免刷屏，自检处单独记）。
+    const startedAt: number = Date.now();
     try {
       const response: http.HttpResponse = await request.request(
         `http://127.0.0.1:${CdpFetcher.PORT}/json`, {
@@ -401,9 +576,32 @@ export class CdpFetcher {
         throw new Error(`HTTP ${response.responseCode}`);
       }
       return CdpFetcher.parseTargets(response.result as string);
+    } catch (e) {
+      const be: BusinessError = e as BusinessError;
+      logWarn(`CDP 诊断：listTargets 失败（用时 ${Date.now() - startedAt}ms，错误码 ${be.code}，${be.message}）`);
+      throw new Error(be.message);
     } finally {
       request.destroy();
     }
+  }
+
+  /**
+   * r538 诊断：启动后一次性自检 DevTools 端点是否应答（EntryAbility 在
+   * enableDebugging 后调）。只发一次 /json 并记结果，不重试、不改任何
+   * 连接行为——用来区分「本进程端点根本没起来（运行态问题）」与
+   * 「端点在、是会话期掉线（连接问题）」。
+   */
+  static selfCheckDelayed(): void {
+    setTimeout(() => {
+      const startedAt: number = Date.now();
+      CdpFetcher.listTargets()
+        .then((targets: CdpTarget[]) => {
+          logInfo(`CDP 自检：端点应答正常（${targets.length} 个目标，用时 ${Date.now() - startedAt}ms）`);
+        })
+        .catch((e: Error) => {
+          logWarn(`CDP 自检：端点不应答（用时 ${Date.now() - startedAt}ms，${e.message}）——本进程 DevTools 端点可能未起来，CDP 各级会连不上，先强停应用重开再试`);
+        });
+    }, 4000);
   }
 
   /** /json 是 [{type,url,webSocketDebuggerUrl,...}]，手工提字段（不用 JSON.parse）。 */
@@ -667,6 +865,9 @@ export class CdpFetcher {
     if (requestId.length === 0 || url.length === 0) {
       return;
     }
+    // r545：清单捕获旁观登记（与在途取流对账互不影响，先于下面的早退）
+    CdpFetcher.captureOnResponse(requestId, url, status,
+      CdpFetcher.extractString(data, 'mimeType'));
     // r241：先按 requestId 找（requestWillBeSent 已对上，重定向后响应 URL 会变，
     // 按 URL 找就找不到了）；找不到再按 URL（精确或同路径）兜底。
     let pendingUrl: string | undefined = CdpFetcher.pendingByRequestId.get(requestId);
@@ -704,6 +905,8 @@ export class CdpFetcher {
     if (requestId.length === 0) {
       return;
     }
+    // r545：清单捕获的候选就绪处理（不依赖在途取流对账，先于下面的早退）
+    CdpFetcher.captureOnFinished(requestId);
     const url: string | undefined = CdpFetcher.pendingByRequestId.get(requestId);
     if (!url) {
       return;
@@ -749,6 +952,11 @@ export class CdpFetcher {
     const requestId: string = CdpFetcher.extractString(data, 'requestId');
     if (requestId.length === 0) {
       return;
+    }
+    // r545：清单捕获的候选失败就摘掉，别等它就绪
+    const cap: PlaylistCaptureWaiter | null = CdpFetcher.playlistCapture;
+    if (cap) {
+      cap.candidates.delete(requestId);
     }
     const url: string | undefined = CdpFetcher.pendingByRequestId.get(requestId);
     if (!url) {

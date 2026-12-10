@@ -16,15 +16,26 @@ import { NavStore } from '../services/NavStore';
 import { PageScrollers } from '../services/PageScrollers';
 
 /** r288 A6：HdsNavigation 目标页（原生标题栏给标题，返回走导航栈），不再是 @Entry 路由页 */
+/** r537：列表只渲染最近这么多条——缓冲有 800 条，整表渲染 + 每 1.5 秒
+ * 整表替换重排是滑动卡顿与文字重叠发花的来源；渲染截断只影响本页显示，
+ * 复制全部 / 导出仍按全量口径（见 copyAll / exportLogs，各自现取全量） */
+const LOG_RENDER_CAP: number = 300;
+
 @Component
 export struct Logs {
   @State logs: LogEntry[] = [];
+  /** r537：缓冲总条数（计数行显示这个，渲染列表只是它的最近一段） */
+  @State totalCount: number = 0;
   @State autoRefresh: boolean = true;
   /** 最近一次导出的文件路径（空 = 没导过） */
   @State exportPath: string = '';
   @State exporting: boolean = false;
   @StorageProp('topInsetVp') topInsetVp: number = 48;
   private timerId: number = -1;
+  /** r537：用户正在滚动/按住列表时暂停自动刷新（停稳后由 onScrollStop /
+   * 触摸抬手补刷一次），免得刷新重排和手指抢同一帧 */
+  private listScrolling: boolean = false;
+  private listTouching: boolean = false;
 
   aboutToAppear(): void {
     // 崩溃记录也在这一份日志里（EntryAbility.onCreate 已把历史崩溃倒进缓冲；
@@ -54,17 +65,23 @@ export struct Logs {
     }
   }
 
-  private refresh(): void {
+  private refresh(force: boolean = false): void {
+    // r537：滚动/按住期间不刷新（定时器路径）；按钮等显式动作传 force
+    if (!force && (this.listScrolling || this.listTouching)) {
+      return;
+    }
     // r249：取满缓冲（默认 800 条，以前只取 400 条，导出的文件也被卡在 400 条）
     const list: LogEntry[] = getRecentLogs();
-    // 新的在最上面，方便一眼看到刚发生的事
-    this.logs = list.slice().reverse();
+    this.totalCount = list.length;
+    // 新的在最上面，方便一眼看到刚发生的事；r537：渲染只留最近一段
+    this.logs = list.slice().reverse().slice(0, LOG_RENDER_CAP);
   }
 
   private copyAll(): void {
     const lines: string[] = [];
-    // 复制时按时间正序，读起来顺
-    for (const e of this.logs.slice().reverse()) {
+    // r537：复制全部仍是全量口径——现取满缓冲（getRecentLogs 本就是时间
+    // 正序），不依赖渲染列表（那份只剩最近一段）
+    for (const e of getRecentLogs()) {
       lines.push(`${e.time} ${e.level} ${e.msg}`);
     }
     const text: string = lines.join('\n');
@@ -101,7 +118,8 @@ export struct Logs {
         lineCount = persisted.split('\n').filter((l: string): boolean => l.length > 0).length;
       } else {
         const lines: string[] = [];
-        for (const e of this.logs.slice().reverse()) {
+        // r537：兜底路径同 copyAll——现取全量，不用渲染截断后的列表
+        for (const e of getRecentLogs()) {
           lines.push(`${e.time} ${e.level} ${e.msg}`);
         }
         if (lines.length === 0) {
@@ -163,7 +181,7 @@ export struct Logs {
   private logsCountRow(inList: boolean) {
     Row({ space: 8 }) {
       Blank()
-      Text(`${this.logs.length} 条`).fontSize(12).fontColor(Theme.muted())
+      Text(`${this.totalCount} 条`).fontSize(12).fontColor(Theme.muted())
     }.width('100%').padding({ left: inList ? 0 : 16, right: inList ? 0 : 16, top: 12, bottom: 8 })
   }
 
@@ -186,7 +204,7 @@ export struct Logs {
       Button(this.autoRefresh ? '自动刷新：开' : '自动刷新：关').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40).fontSize(13).layoutWeight(1)
         .onClick(() => {
           this.autoRefresh = !this.autoRefresh;
-          this.refresh();
+          this.refresh(true);
         }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)}.padding({ left: inList ? 0 : 16, right: inList ? 0 : 16, bottom: 6 })
   }
 
@@ -201,7 +219,7 @@ export struct Logs {
         clearLogs();
         // 崩溃记录文件也清掉，否则下次启动又会把旧的倒进来看起来没清干净
         CrashRecorder.clearFile();
-        this.refresh();
+        this.refresh(true);
         promptAction.showToast({ message: '已清空' });
       }).systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
     }.padding({ left: inList ? 0 : 16, right: inList ? 0 : 16, bottom: 8 })
@@ -270,11 +288,30 @@ export struct Logs {
                 .fontColor(e.level === 'E' ? '#D32F2F' : (e.level === 'W' ? '#EF6C00' : Theme.text()))
                 .width('100%')
             }.padding({ top: 4, bottom: 4 })
-          }, (e: LogEntry, index: number) => `${index}_${e.time}_${e.msg}`)
+            // r537：key 改条目自带发号（seq）——旧 key 含下标，新日志插到
+            // 表头时全表下标平移、key 全变、所有行销毁重建（滑动中重叠
+            // 发花）；seq 不随位置变，新行插入只增首行、旧行原地复用
+          }, (e: LogEntry) => `${e.seq}`)
         }
         .layoutWeight(1)
         .padding({ left: 16, right: 16 })
         .scrollBar(BarState.Auto)
+        // r537：滚动/按住期间 refresh() 自行跳过（见 refresh），停稳补刷
+        .onScrollStart(() => {
+          this.listScrolling = true;
+        })
+        .onScrollStop(() => {
+          this.listScrolling = false;
+          this.refresh();
+        })
+        .onTouch((event: TouchEvent) => {
+          if (event.type === TouchType.Down) {
+            this.listTouching = true;
+          } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+            this.listTouching = false;
+            this.refresh();
+          }
+        })
       }
     }
     .width('100%')

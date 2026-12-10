@@ -12,10 +12,25 @@
  * 进程崩溃的场景已经由 APP_CRASH 覆盖。
  *
  * 只记自己进程的事件，不需要任何系统权限；文件最多保留 60 行，不会越写越大。
+ *
+ * r547（崩溃取证补强，用户批准顺带件）：2026-12-10 一晨五崩，历史记录
+ * 却只有「APP_CRASH + time」一行——旧实现只从事件参数里摘 reason /
+ * app_process / time 三个字段，crash_type、异常对象（含 stack）等定案
+ * 材料全被丢掉。本轮两处补强：
+ * 1. 系统事件改全参数落盘：onReceive 里把 params 全部键值原样序列化
+ *    （对象走 JSON.stringify），详情上限单独放宽到 MAX_EVENT_DETAIL，
+ *    系统实际下发了什么就记什么，不再预设字段名。
+ * 2. JS 未捕获异常自捕获：用 errorManager.setDefaultErrorHandler
+ *    （API 21+；不用 on('error') 观察者——它捕获后应用不自动退出，
+ *    还得自己补退出动作）链式注册：先把错误 name/message/stack 经
+ *    record() 同步落盘，再把异常交回注册前的原 handler，崩溃行为与
+ *    不装捕获时逐字一致。native 崩溃走不到这里，仍靠 APP_CRASH 全参
+ *    数兜底。
  */
 import fs from '@ohos.file.fs';
 import common from '@ohos.app.ability.common';
 import hiAppEvent from '@ohos.hiviewdfx.hiAppEvent';
+import errorManager from '@ohos.app.ability.errorManager';
 import { logError, logWarn } from './Logger';
 
 const FILE_NAME: string = 'crash-log.txt';
@@ -23,6 +38,8 @@ const FILE_NAME: string = 'crash-log.txt';
 const MAX_LINES: number = 60;
 /** 单条详情最长多少字符（堆栈可能很长） */
 const MAX_DETAIL: number = 600;
+/** r547：系统崩溃事件 / JS 异常记录的详情上限（全参数 + 堆栈比摘要长得多） */
+const MAX_EVENT_DETAIL: number = 4000;
 
 export class CrashRecorder {
   private static started: boolean = false;
@@ -41,6 +58,33 @@ export class CrashRecorder {
       CrashRecorder.path = '';
     }
     CrashRecorder.registerSystemCrash();
+    CrashRecorder.registerJsErrorTrap();
+  }
+
+  /**
+   * r547：JS 未捕获异常自捕获——setDefaultErrorHandler 链式注册：先把
+   * 错误名/消息/堆栈同步落盘（record 写文件是同步的，赶在进程死前），
+   * 再交回注册前的原 handler 走默认崩溃流程，行为与未注册时一致。
+   * 注册失败只记一行警告，绝不影响启动。
+   */
+  private static registerJsErrorTrap(): void {
+    try {
+      let prevHandler: errorManager.ErrorHandler | undefined = undefined;
+      prevHandler = errorManager.setDefaultErrorHandler((err: Error): void => {
+        try {
+          const stack: string = err.stack !== undefined && err.stack !== null ? err.stack : '';
+          CrashRecorder.record('JS 未捕获异常',
+            `name=${err.name} message=${err.message} stack=${stack}`, MAX_EVENT_DETAIL);
+        } catch (e) {
+          // 记不下来也不能拦住原 handler
+        }
+        if (prevHandler) {
+          prevHandler(err);
+        }
+      });
+    } catch (e) {
+      logWarn(`注册 JS 错误捕获失败: ${(e as Error).message}`);
+    }
   }
 
   /** 进程崩溃 / 卡死：由系统在下次启动时回调，参数里带原因和进程名 */
@@ -59,22 +103,32 @@ export class CrashRecorder {
           try {
             for (const group of appEventGroups) {
               for (const info of group.appEventInfos) {
-                const params = info.params as Record<string, string>;
+                // r547：全参数原样落盘——系统下发什么记什么（crash_type /
+                // reason / 异常对象含 stack 都在其中），不再只摘三个字段；
+                // 值是对象的走 JSON.stringify，序列化失败退占位符
+                const params = info.params as Record<string, Object>;
                 let detail: string = '';
-                const reason: string = params.reason !== undefined ? params.reason : '';
-                const proc: string = params.app_process !== undefined ? params.app_process : '';
-                const when: string = params.time !== undefined ? `${params.time}` : '';
-                if (reason.length > 0) {
-                  detail += ` reason=${reason}`;
-                }
-                if (proc.length > 0) {
-                  detail += ` process=${proc}`;
-                }
-                if (when.length > 0) {
-                  detail += ` time=${when}`;
+                for (const k of Object.keys(params)) {
+                  const v: Object | undefined = params[k];
+                  if (v === undefined || v === null) {
+                    continue;
+                  }
+                  let vs: string = '';
+                  if (typeof v === 'string') {
+                    vs = v as string;
+                  } else if (typeof v === 'object') {
+                    try {
+                      vs = JSON.stringify(v);
+                    } catch (e) {
+                      vs = '[不可序列化]';
+                    }
+                  } else {
+                    vs = `${v}`;
+                  }
+                  detail += ` ${k}=${vs}`;
                 }
                 // 事件类型在 AppEventInfo 上（AppEventGroup 没有 eventType 字段），name 就是事件名
-                CrashRecorder.record(`系统事件 ${info.name}`, detail);
+                CrashRecorder.record(`系统事件 ${info.name}`, detail, MAX_EVENT_DETAIL);
               }
             }
           } catch (e) {
@@ -94,11 +148,12 @@ export class CrashRecorder {
       `${p2(d.getHours())}:${p2(d.getMinutes())}:${p2(d.getSeconds())}`;
   }
 
-  /** 写一条崩溃记录：文件（跨启动保留）+ 内存日志（当场可见） */
-  static record(title: string, detail: string): void {
+  /** 写一条崩溃记录：文件（跨启动保留）+ 内存日志（当场可见）。
+   * r547：cap 可放宽详情上限（系统事件全参数 / JS 异常堆栈用），默认仍 600。 */
+  static record(title: string, detail: string, cap: number = MAX_DETAIL): void {
     let text: string = detail.replace(/\r/g, ' ').replace(/\n/g, ' | ');
-    if (text.length > MAX_DETAIL) {
-      text = `${text.substring(0, MAX_DETAIL)}…`;
+    if (text.length > cap) {
+      text = `${text.substring(0, cap)}…`;
     }
     const line: string = `${CrashRecorder.fullTime()} | ${title} | ${text}`;
     CrashRecorder.appendLine(line);

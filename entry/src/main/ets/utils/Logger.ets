@@ -26,12 +26,20 @@ const MAX_FILE_BYTES: number = 2 * 1024 * 1024;
 /** 每追加这么多行才检查一次文件大小（别每行都 stat） */
 const ROTATE_CHECK_EVERY: number = 200;
 
-/** 一条日志（运行日志页用） */
+/** 一条日志（运行日志页用）
+ * r537：seq = 全局单调发号（remember 时领号；启动恢复的历史条目领负数号，
+ * 见 restoreFromFile），只作运行日志页 ForEach 的稳定 key——旧 key 含下标，
+ * 新日志一插队全表 key 全变、整表销毁重建（滑动中文字重叠发花的元凶） */
 export interface LogEntry {
   time: string;
   level: string;
   msg: string;
+  seq: number;
 }
+
+/** r537：日志发号器（新条目从 0 递增；恢复条目用负数段，永不相撞） */
+let nextLogSeq: number = 0;
+let restoreLogSeq: number = -1;
 
 const logBuffer: LogEntry[] = [];
 /** 落盘文件完整路径（init 之前为空，记日志只走内存） */
@@ -75,7 +83,7 @@ function restoreFromFile(): void {
     for (const raw of text.split('\n')) {
       const m: RegExpMatchArray | null = raw.match(/^(\d{2}:\d{2}:\d{2}) ([IWE]) (.*)$/);
       if (m) {
-        entries.push({ time: m[1], level: m[2], msg: m[3] });
+        entries.push({ time: m[1], level: m[2], msg: m[3], seq: restoreLogSeq-- });
       }
     }
     if (entries.length === 0) {
@@ -147,7 +155,7 @@ async function rotateIfNeeded(): Promise<void> {
 
 function remember(level: string, msg: string): void {
   const t: string = timeText();
-  logBuffer.push({ time: t, level: level, msg: msg });
+  logBuffer.push({ time: t, level: level, msg: msg, seq: nextLogSeq++ });
   if (logBuffer.length > MAX_LOGS) {
     logBuffer.splice(0, logBuffer.length - MAX_LOGS);
   }

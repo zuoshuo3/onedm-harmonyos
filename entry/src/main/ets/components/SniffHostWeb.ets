@@ -38,17 +38,28 @@ class SniffHostJsBridge {
 
 @Component
 export struct SniffHostWeb {
+  /** r556：承载槽——'maintabs' 主界面根层（兜底）/ 'subwindow' 子窗口
+   * （首选常驻）。只有活动槽实例的控制器登记与页面回调喂进 SniffHost。 */
+  slot: string = 'maintabs';
   private controller: webview.WebviewController = new webview.WebviewController();
   private jsBridge: SniffHostJsBridge = new SniffHostJsBridge();
 
   aboutToAppear(): void {
     // r519：与 SniffHost.setController 的「宿主 Web 已挂载」分开留痕——
     // 12:43 真机日志窗口里两行都没见，先分清是组件没建还是控制器没挂。
-    logInfo('旁听：宿主组件已创建（等待控制器挂载）');
+    logInfo(`旁听：宿主组件已创建（槽=${this.slot}，等待控制器挂载）`);
+  }
+
+  aboutToDisappear(): void {
+    // r556：组件销毁即清登记（活动槽被清时 SniffHost 内部让备用顶上）
+    SniffHost.clearController(this.controller);
   }
 
   build() {
-    Web({ src: 'about:blank', controller: this.controller })
+    // r539：初始页即带标记的空白页——宿主从挂载起在 CDP 目标列表里就可
+    // 凭 #odh518 认出（旧版纯 about:blank 与取流 Web 的空白页不可区分，
+    // 预挂载「唯一空白目标」规则恒不成立，见 r539 报告）
+    Web({ src: 'about:blank#odh518', controller: this.controller })
       .width(366)
       .height(400)
       .opacity(0)
@@ -75,9 +86,14 @@ export struct SniffHostWeb {
         } catch (e) {
           logWarn(`旁听：宿主 UA 设置失败: ${(e as Error).message}`);
         }
-        SniffHost.setController(this.controller);
+        SniffHost.setController(this.controller, this.slot);
       })
       .onPageEnd((event: OnPageEndEvent) => {
+        // r556：只有活动槽的页面事件才算宿主的（备用实例停在空白页，
+        // 它的 onPageEnd 若喂进去会把活动槽的 loadedUrl 冲掉）
+        if (!SniffHost.isActiveSlot(this.slot)) {
+          return;
+        }
         try {
           SniffHost.onPageEnd(event.url);
         } catch (e) {
@@ -85,6 +101,9 @@ export struct SniffHostWeb {
         }
       })
       .onErrorReceive((event: OnErrorReceiveEvent) => {
+        if (!SniffHost.isActiveSlot(this.slot)) {
+          return;
+        }
         try {
           const url: string = event.request.getRequestUrl();
           const code: number = event.error.getErrorCode();
@@ -95,6 +114,9 @@ export struct SniffHostWeb {
         }
       })
       .onHttpErrorReceive((event: OnHttpErrorReceiveEvent) => {
+        if (!SniffHost.isActiveSlot(this.slot)) {
+          return;
+        }
         try {
           const url: string = event.request.getRequestUrl();
           const code: number = event.response.getResponseCode();
