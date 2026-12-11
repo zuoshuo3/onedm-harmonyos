@@ -365,11 +365,11 @@ export class SettingsStore {
       await p.flush();
     } else {
       this.autoTranscodeMp4 = (await p.get('auto_transcode_mp4', true)) as boolean;
+    }
     this.keepFolderStructure = (await p.get('keep_folder_structure', false)) as boolean;
     this.advanceDownloadMethod = (await p.get('advance_download_method', false)) as boolean;
     this.autoMoveOnComplete = (await p.get('auto_move_on_complete', true)) as boolean;
     this.autoDownloadSubtitles = (await p.get('auto_download_subtitles', true)) as boolean;
-    }
     this.speedLimitKBps = (await p.get('speed_limit_kbps', 0)) as number;
     this.siteSpeedLimits = SettingsStore.parseJsonRecord(
       (await p.get('site_speed_limits', '{}')) as string);

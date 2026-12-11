@@ -140,7 +140,8 @@ export class SniffBackgroundKeepAlive {
           : notif.continuousTaskId;
         SniffBackgroundKeepAlive.taskUpgraded = true;
         SniffBackgroundKeepAlive.taskHeld = true;
-        logInfo(`后台保活：合并长时任务已生效（dataTransfer + audioPlayback，在持任务原地升级，任务 id=${SniffBackgroundKeepAlive.taskId}）`);
+        BackgroundRunner.setNotificationId(notif.notificationId);
+        logInfo(`后台保活：合并长时任务已生效（dataTransfer + audioPlayback，在持任务原地升级，任务 id=${SniffBackgroundKeepAlive.taskId}，系统通知 id=${notif.notificationId}）`);
       } else {
         const agent = await wantAgent.getWantAgent({
           wants: [{
@@ -157,7 +158,8 @@ export class SniffBackgroundKeepAlive {
           notif.continuousTaskId === undefined ? -1 : notif.continuousTaskId;
         SniffBackgroundKeepAlive.taskUpgraded = false;
         SniffBackgroundKeepAlive.taskHeld = true;
-        logInfo(`后台保活：合并长时任务已生效（dataTransfer + audioPlayback，本会话新建，任务 id=${SniffBackgroundKeepAlive.taskId}）`);
+        BackgroundRunner.setNotificationId(notif.notificationId);
+        logInfo(`后台保活：合并长时任务已生效（dataTransfer + audioPlayback，本会话新建，任务 id=${SniffBackgroundKeepAlive.taskId}，系统通知 id=${notif.notificationId}）`);
       }
     } catch (e) {
       logWarn(`后台保活：合并长时任务申请失败（降级，不影响会话）: ${(e as Error).message}`);
@@ -196,8 +198,10 @@ export class SniffBackgroundKeepAlive {
         logWarn('后台保活：应用上下文未绑定，跳过合并长时任务释放');
       } else if (taskUpgraded || BackgroundRunner.isRunning()) {
         try {
-          await backgroundTaskManager.updateBackgroundRunning(ctx, ['dataTransfer']);
-          logInfo('后台保活：合并长时任务已降级回 dataTransfer（交还 BackgroundRunner）');
+          const notif: backgroundTaskManager.ContinuousTaskNotification =
+            await backgroundTaskManager.updateBackgroundRunning(ctx, ['dataTransfer']);
+          BackgroundRunner.setNotificationId(notif.notificationId);
+          logInfo(`后台保活：合并长时任务已降级回 dataTransfer（交还 BackgroundRunner，系统通知 id=${notif.notificationId}）`);
         } catch (e) {
           logWarn(`后台保活：合并长时任务降级失败（暂留合并模式，待 BackgroundRunner 释放时一并停）: ${(e as Error).message}`);
         }

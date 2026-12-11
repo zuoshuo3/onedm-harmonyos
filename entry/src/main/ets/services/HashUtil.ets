@@ -5,9 +5,8 @@
  */
 import fs from '@ohos.file.fs';
 import cryptoFramework from '@ohos.security.cryptoFramework';
-import { logWarn } from '../utils/Logger';
 
-export type HashAlgorithm = 'MD5' | 'SHA256';
+type HashAlgorithm = 'MD5' | 'SHA256';
 
 /** r491：哈希计算的取消控制（调用方置 cancelled=true 即在下一块边界中止） */
 export class HashControl {

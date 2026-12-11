@@ -86,6 +86,10 @@ export struct TaskDetails {
   /** 状态栏高度（r255 同款：顶栏 top 留出状态栏，防与状态栏重叠） */
   @StorageProp('topInsetVp') topInsetVp: number = 48;
   private engine: DownloadEngine = DownloadEngine.getInstance();
+  /** r566：1 秒活同步节拍——与首页同因：只靠进度事件时事件间隙内
+   * 字节/分片/速度整段冻结；节拍把活对象对齐进 @State task 触发重
+   * 建，至多滞后 1 秒。aboutToAppear 起、aboutToDisappear 停 */
+  private liveTickTimer: number = -1;
   private chartCtx: CanvasRenderingContext2D = new CanvasRenderingContext2D();
   private deleteConfirmController: CustomDialogController | null = null;
   /** r401：隐藏 Web 重抓宿主（RegrabHost）经 registerRegrab 登记进来的重抓函数 */
@@ -134,9 +138,36 @@ export struct TaskDetails {
     this.engine.addProgressListener(this.progressListener);
     this.engine.addStatusListener(this.statusListener);
     this.engine.addRemoveListener(this.removeListener);
+    if (this.liveTickTimer < 0) {
+      this.liveTickTimer = setInterval((): void => {
+        const cur: DownloadTaskInfo | null = this.task;
+        if (!cur || cur.status !== TaskStatus.DOWNLOADING) {
+          return;
+        }
+        const live: DownloadTaskInfo | undefined = this.engine.getTask(cur.id);
+        if (!live) {
+          return;
+        }
+        const updated: DownloadTaskInfo = cur.clone();
+        updated.downloadedSize = live.downloadedSize;
+        updated.totalSize = live.totalSize;
+        updated.speed = live.speed;
+        updated.status = live.status;
+        updated.hlsDoneSegments = live.hlsDoneSegments;
+        updated.hlsBytesDone = live.hlsBytesDone;
+        this.task = updated;
+        if (live.downloadedSize !== cur.downloadedSize) {
+          this.pushSpeedSample(live.speed);
+        }
+      }, 1000);
+    }
   }
 
   aboutToDisappear(): void {
+    if (this.liveTickTimer >= 0) {
+      clearInterval(this.liveTickTimer);
+      this.liveTickTimer = -1;
+    }
     this.engine.removeProgressListener(this.progressListener);
     this.engine.removeStatusListener(this.statusListener);
     this.engine.removeRemoveListener(this.removeListener);
@@ -167,10 +198,19 @@ export struct TaskDetails {
         }
         const live: DownloadTaskInfo | undefined = this.engine.getTask(task.id);
         const written: number = live ? live.hlsBytesDone : 0;
-        if (prog.done > 0 && written > 0) {
-          const avgSeg: number = written / prog.done;
-          const partial: number = Math.min(Math.max(0, task.downloadedSize - written) / avgSeg, prog.total - prog.done);
-          return ((prog.done + partial) / prog.total) * 100;
+        const writtenSegs: number = live ? live.hlsDoneSegments : 0;
+        if (writtenSegs > 0 && written > 0) {
+          // r564：插值基数改已写盘片数——旧式以 prog.done（r542 起含
+          // 已到手未写盘片）为基数、又把未写字节折成 partial 叠加，
+          // 到手片被重复计数：批内百分比虚高、批尾写盘后回落，界面
+          // 看着「下一会停一会」。新式 effective = max(到手片数,
+          // 已写片数 + 未写字节折算)，逐片到达即涨、写盘不回落。
+          const avgSeg: number = written / writtenSegs;
+          const partial: number = Math.min(
+            Math.max(0, task.downloadedSize - written) / avgSeg, prog.total - writtenSegs);
+          const effective: number = Math.min(prog.total,
+            Math.max(prog.done, writtenSegs + partial));
+          return (effective / prog.total) * 100;
         }
         return (prog.done / prog.total) * 100;
       }
@@ -631,15 +671,16 @@ export struct TaskDetails {
       name = m4aPath.substring(m4aPath.lastIndexOf('/') + 1);
     }
     const lower: string = name.toLowerCase();
-    const hardToOpen: boolean = lower.endsWith('.ts') || lower.endsWith('.m2ts') ||
-      lower.endsWith('.flv') || lower.endsWith('.rmvb') || lower.endsWith('.vob');
+    const hardToOpen: boolean = lower.endsWith('.flv') ||
+      lower.endsWith('.rmvb') || lower.endsWith('.vob');
     if (hardToOpen) {
-      promptAction.showToast({ message: '这是 HLS 的 .ts，正在转成 MP4，转好后点“打开”即可播放' });
+      promptAction.showToast({ message: '这个格式系统多半播不了，正在转成 MP4，转好后点“打开”即可播放' });
       this.convertToMp4();
       return;
     }
-    // r295：视频改走内置播放器（长按快进/快退、横竖屏）；上面 hardToOpen 的
-    // .ts/.flv 等仍走原转码流程，不进播放器
+    // r295：视频改走内置播放器（长按快进/快退、横竖屏）。
+    // r568：.ts/.m2ts 不再强制先转码——与首页/文件页同路直接进内置播放器
+    // （系统无 .ts 关联时至少应用内能播）；转 MP4 改走基本信息区的显式按钮。
     if (MediaHelper.isVideoFile(name)) {
       // r296：详情页打开不建队列，只放单条；同时整表覆盖持有者，防止别处入口的旧队列串入
       const single: PlayerQueueItem = { filePath: path, fileName: name };
@@ -1020,6 +1061,11 @@ export struct TaskDetails {
               // 提音频（仅已完成视频任务）：转码进度
               if (this.task!.status === TaskStatus.COMPLETED && this.isVideoFile()) {
                 Row({ space: 8 }) {
+                  // r568：显式重新转封装入口——下载完成自动转 MP4 失败留下的
+                  // .ts（如 FC2 Invalid data）可在此重试（带裁坏头容错）
+                  this.actionButton('转 MP4', false, () => {
+                    this.convertToMp4();
+                  })
                   this.actionButton('提音频', false, () => {
                     this.extractAudio();
                   })

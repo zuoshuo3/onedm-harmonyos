@@ -1,14 +1,13 @@
 /**
  * 浏览页签（r254 布局改版新增）。
  * 首页：Search 大 logo（蓝圆 + 紫月牙 + "Search"，S 紫色其余按主题色）+“搜索全网资源”
- * 搜索框 + 历史记录 / 我的收藏两个按钮；右上角 ⋮ 菜单里有“无痕模式”。
+ * 搜索框 + 历史记录 / 我的收藏两个按钮（r582：右上角 ⋯ 菜单按用户指令删除，
+ * 原菜单“无痕模式/设置”分别由浏览器菜单隐私开关与底栏设置页签承接）。
  * 点搜索框提交后按现有设置解析输入（网址直开、关键词走默认搜索引擎），进现有 BrowserLite。
- * 无痕模式走现有浏览器 incognito 能力（带参 incognito=1，不改默认设置，不记历史）。
  */
 import { Theme } from '../services/Theme';
 import { NavStore } from '../services/NavStore';
 import { SettingsStore } from '../services/SettingsStore';
-import { GlassDialog } from '../components/GlassDialog';
 import { uiMaterial } from '@kit.ArkUI';
 
 @Component
@@ -16,7 +15,6 @@ export struct BrowseTab {
   /** 顶部安全区高度（vp）：沉浸式下顶栏避让状态栏用，照抄 BrowserLite 同款写法 */
   @StorageProp('topInsetVp') topInsetVp: number = 48;
   @State query: string = '';
-  private menuController: CustomDialogController | null = null;
   /** r476：起始页三钮（⋯ / 历史记录 / 我的收藏）原地真沉浸光感——华为
    * 2026-12-02 官方回复定案 Toggle 在页面全部区域可用沉浸光感，三钮宿主
    * 换 Toggle(ToggleType.Button) 原地挂材质（官方 demo 配方），r454「只能
@@ -46,7 +44,6 @@ export struct BrowseTab {
    * r369/r370 同款式加 themeListener + themeTick 让活页切换即时跟随；
    * 搜索壳内「搜索」小钮配色同批跟随主题（见 searchBtnBackground 注）。
    * 浅色全部渲染值与 r476–r480 逐字一致。 */
-  @State menuToggleOn: boolean = false;
   @State historyToggleOn: boolean = false;
   @State favToggleOn: boolean = false;
   @State searchToggleOn: boolean = false;
@@ -142,74 +139,10 @@ export struct BrowseTab {
     NavStore.push('BrowserLite', { url: url });
   }
 
-  /** 右上角 ⋮ 菜单：无痕模式 / 设置 */
-  private openMenu(): void {
-    this.menuController?.close();
-    this.menuController = new CustomDialogController({
-      builder: GlassDialog({
-        contentBuilder: () => {
-          this.menuContent();
-        },
-        onDismiss: () => {
-        }
-      }),
-      alignment: DialogAlignment.Center,
-      autoCancel: true,
-      customStyle: false,
-      backgroundColor: Color.Transparent,
-      cornerRadius: 24,
-      maskColor: 'rgba(0, 0, 0, 0.22)',
-      systemMaterial: Theme.materialOrFallback()
-    });
-    this.menuController.open();
-  }
-
-  @Builder
-  private menuContent() {
-    Column({ space: 10 }) {
-      Button('无痕模式').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40).borderRadius(20).fontSize(15)
-        .systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
-        .onClick(() => {
-          this.menuController?.close();
-          NavStore.push('BrowserLite', { incognito: '1' });
-        })
-      Button('设置').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40).borderRadius(20).fontSize(15)
-        .systemMaterial(Theme.material()).backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundBlurStyle(BlurStyle.Thin)
-        .onClick(() => {
-          this.menuController?.close();
-          NavStore.push('Settings');
-        })
-    }.padding(20).width('84%')
-  }
-
   build() {
     Column() {
-      // 顶部栏：右上角 ⋮
-      Row() {
-        Blank()
-        Toggle({ type: ToggleType.Button, isOn: $$this.menuToggleOn }) {
-          SymbolGlyph($r('sys.symbol.ellipsis_circle')).fontSize(18).fontColor([Theme.text()])
-        }.width(40).height(40).borderRadius(20).margin(0)
-        // r476：Toggle 承载原地真材质（材质取值见类头 currentStartBtnMaterial 注）。
-        // 支持时背景置透明交材质接管、systemMaterial 放在 backgroundColor 之后
-        // （官方 demo 口径）；不支持时 systemMaterial 为 undefined，
-        // 回落 r454 玻璃配方（glass 底 + Thin 模糊 + 描边）原样。
-        // r482：原指望材质生效时系统压掉模糊/描边，真机证明 Toggle 上压不
-        // 干净、与材质边缘光叠成双层边（深色尤显）——四钮统一改条件式：
-        // 支持时模糊 NONE、描边宽 0，轮廓只由材质一层绘制。
-        // r479：selectedColor 透明 + isOn $$ 绑定，防选中蓝残留（类头注）
-        .backgroundColor(this.startBtnMaterialSupported ? Color.Transparent : Theme.glass())
-        .backgroundBlurStyle(this.startBtnMaterialSupported ? BlurStyle.NONE : BlurStyle.Thin)
-        .border({ width: this.startBtnMaterialSupported ? 0 : 1, color: Theme.controlBorder() })
-        .systemMaterial(this.currentStartBtnMaterial())
-        .selectedColor(Color.Transparent)
-        .onChange((isOn: boolean) => {
-          this.menuToggleOn = false;
-          if (isOn) {
-            this.openMenu();
-          }
-        })
-      }.padding({ left: 16, right: 16, top: Math.max(this.topInsetVp, 36) + 12, bottom: 4 }).width('100%')
+      // r582：右上角 ⋯ 钮已删；保留等高顶部留白，logo/搜索框位置不变
+      Blank().height(Math.max(this.topInsetVp, 36) + 12 + 40 + 4).width('100%')
 
       Column({ space: 20 }) {
         // Search 大 logo：蓝圆 + 紫月牙 + "Search"（S 紫色，其余按主题色）

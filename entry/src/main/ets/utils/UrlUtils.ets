@@ -404,7 +404,7 @@ export function isStubMediaName(name: string): boolean {
  * 例：pornhub_720p_084432.ts
  */
 /** URL 的 4 位短码：同一次抓取里区分同名项（确定性，不随机） */
-export function shortUrlTag(url: string): string {
+function shortUrlTag(url: string): string {
   let h: number = 0;
   for (let i = 0; i < url.length; i++) {
     h = (h * 31 + url.charCodeAt(i)) >>> 0;
@@ -430,7 +430,7 @@ function entityChar(cp: number, raw: string): string {
   return String.fromCharCode(0xD800 + (v >> 10), 0xDC00 + (v & 0x3FF));
 }
 
-export function decodeHtmlEntities(text: string): string {
+function decodeHtmlEntities(text: string): string {
   if (!text || text.indexOf('&') < 0) {
     return text ?? '';
   }
@@ -619,7 +619,7 @@ export function isHlsTechName(name: string): boolean {
 }
 
 /** 地址里的画质标（如 1080P），取不到返回空串 */
-export function urlQualityLabel(url: string): string {
+function urlQualityLabel(url: string): string {
   const m: RegExpExecArray | null = /(\d{3,4})[pP]/.exec(url ?? '');
   return m ? `${m[1]}P` : '';
 }
@@ -629,7 +629,7 @@ export function urlQualityLabel(url: string): string {
  * （按 BANDWIDTH 选最高变体），画质取该变体的 RESOLUTION 高（如 1920x1080 → 1080P），
  * 没有 RESOLUTION 就取变体地址里的 1080p 这类标记；都取不到返回空串。
  */
-export function masterVariantQuality(playlistText: string): string {
+function masterVariantQuality(playlistText: string): string {
   if (!playlistText || !playlistText.includes('#EXT-X-STREAM-INF')) {
     return '';
   }

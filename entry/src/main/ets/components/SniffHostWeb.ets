@@ -38,8 +38,8 @@ class SniffHostJsBridge {
 
 @Component
 export struct SniffHostWeb {
-  /** r556：承载槽——'maintabs' 主界面根层（兜底）/ 'subwindow' 子窗口
-   * （首选常驻）。只有活动槽实例的控制器登记与页面回调喂进 SniffHost。 */
+  /** 承载槽——恒 'maintabs' 主界面根层（r581 子窗口已删）。只有活动槽
+   * 实例的控制器登记与页面回调喂进 SniffHost。 */
   slot: string = 'maintabs';
   private controller: webview.WebviewController = new webview.WebviewController();
   private jsBridge: SniffHostJsBridge = new SniffHostJsBridge();

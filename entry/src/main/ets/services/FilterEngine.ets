@@ -12,7 +12,6 @@
  * 大量 ||域名^ 规则（无通配符/分隔符）不用正则，用 host + 路径前缀直接比。
  */
 import util from '@ohos.util';
-import { logInfo, logWarn } from '../utils/Logger';
 
 /** 资源类型（ABP/uBlock 的 $ 选项名） */
 export type ResourceType = 'script' | 'image' | 'stylesheet' | 'xmlhttprequest' | 'subdocument' |

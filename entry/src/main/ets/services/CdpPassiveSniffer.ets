@@ -205,6 +205,7 @@ import { SniffHost } from './SniffHost';
 import { SniffBackgroundKeepAlive } from './SniffBackgroundKeepAlive';
 import { taskpool } from '@kit.ArkTS';
 import { sniffBodyToFile, SniffBodyResult } from './SniffBodyWorker';
+import { encodeCp1252Block } from './SniffBodyCodec';
 import { BrowserGateHosts } from './BrowserGateHosts';
 
 /** 旁听需要的分片信息（HlsDownloader 从解析好的清单里给） */
@@ -317,6 +318,13 @@ export interface DiagTakeoverVerdict {
   utlsCookie: string;
   /** 探针目标分片序号（判读用） */
   probeSegIndex: number;
+  /** r564：播放器实际取片主机（探针目标 URL 的主机——探针目标本就是
+   * 捕获到的播放器分片请求地址，P1/P7 的 200 正是打在这台主机上）；
+   * 解析不出为空串。HlsDownloader 接管改打此主机（见 maybeStartTakeover） */
+  playerHost: string;
+  /** r564：清单首片主机（diagExpectHost）；与 playerHost 不同时接管
+   * 分片 URL 改写到播放器主机（同路径同 query），相同/为空则不改写 */
+  playlistHost: string;
 }
 
 /**
@@ -673,7 +681,7 @@ export class CdpPassiveSniffer {
     // 「浏览器页面不在，无从旁听」判死自此作废）。
     // r556：r518 那句「应用切后台时全部 Web 组件被分离」是未经实测的
     // 推定，本版正式推翻——后台时先探针（CDP 目标列表里宿主目标在场
-    // 即活，子窗口常驻承载 + 切后台 onActive 再激活后通常在场），不
+    // 即活，根层常驻承载 + 切后台 onActive 再激活后通常在场，r561），不
     // 在场先自愈（SniffHost.reactivate 再激活后复探一次），两探皆空
     // 才回旧口径的「旁听等待」让调用方降级/挂起，不判死。
     if (!WebViewFetcher.isAppForeground()) {
@@ -2733,7 +2741,12 @@ export class CdpPassiveSniffer {
       utlsUa: CdpPassiveSniffer.diagCapturedValue(captured, 'user-agent'),
       utlsReferer: CdpPassiveSniffer.diagCapturedValue(captured, 'referer'),
       utlsCookie: p0['Cookie'] === undefined ? '' : p0['Cookie'],
-      probeSegIndex: segIdx
+      probeSegIndex: segIdx,
+      // r564：url 即捕获到的播放器分片请求地址——其主机是播放器实际
+      // 取片主机，探针 P1/P7 也打在它上面；清单主机取会话期望值。
+      // 两者交给 HlsDownloader 决定接管是否改打播放器主机。
+      playerHost: CdpPassiveSniffer.diagHostOf(url).toLowerCase(),
+      playlistHost: s.diagExpectHost.toLowerCase()
     };
     s.diagVerdict = verdict;
     CdpPassiveSniffer.verdicts.set(s.taskId, verdict);
@@ -3769,8 +3782,8 @@ export class CdpPassiveSniffer {
     if (text.length === 0) {
       return new ArrayBuffer(0);
     }
-    const u8: Uint8Array = new util.TextEncoder().encodeInto(text);
-    return u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
+    // r569：文本支是 cp1252 解码串，逆映射回原始字节（勿 UTF-8 编码）
+    return encodeCp1252Block(text);
   }
 
   private static unescapeJsonString(s: string): string {

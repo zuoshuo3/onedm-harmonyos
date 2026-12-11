@@ -40,7 +40,7 @@ export class FilterSource {
 }
 
 /** 内置种子规则源（对应原 1DM 建库时预置的订阅源） */
-export const SEED_FILTER_SOURCES: FilterSource[] = [
+const SEED_FILTER_SOURCES: FilterSource[] = [
   new FilterSource('https://easylist.to/easylist/easylist.txt', 'EasyList'),
   new FilterSource('https://easylist.to/easylist/easyprivacy.txt', 'EasyPrivacy'),
   new FilterSource('https://filters.adtidy.org/windows/filters/2.txt', 'AdGuard Base'),

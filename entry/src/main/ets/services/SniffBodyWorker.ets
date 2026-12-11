@@ -33,7 +33,7 @@
  */
 import fs from '@ohos.file.fs';
 import {
-  BODY_BLOCK_CHARS, decodeBase64Block, encodeTextBlock, extractBool,
+  BODY_BLOCK_CHARS, decodeBase64Block, encodeCp1252Block, extractBool,
   findBodyRange, unescapeBlock, writeBodyBlock
 } from './SniffBodyCodec';
 
@@ -78,12 +78,13 @@ export function sniffBodyToFile(msg: string, tmpPath: string): SniffBodyResult {
           pos = blockEnd;
         }
       } else {
-        // 文本正文：逐块 unescape（尾部残缺转义结转下一块）→ 逐块 UTF-8
-        // 编码写盘；块界若恰落在代理对中间，高代理先结转、与下块文本
-        // 拼合后再编码，保证与全量 encodeInto 逐字一致
+        // 文本正文：逐块 unescape（尾部残缺转义结转下一块）→ 逐块逆映射
+        // 写盘。r569：base64Encoded=false 时正文是浏览器按 windows-1252
+        // 解码原始字节得到的字符串，必须逐字逆映射回原始字节；旧口径
+        // UTF-8 编码使高位字节全部膨胀变形（0xff→c3bf、0x80→e282ac），
+        // 旁听抄取的分片整片损坏（2026-12-11 FC2 文件头定性）。
         let pos: number = start;
         let rawCarry: string = '';
-        let textCarry: string = '';
         while (true) {
           const hasRaw: boolean = pos < end;
           const blockEnd: number = hasRaw ? Math.min(pos + BODY_BLOCK_CHARS, end) : pos;
@@ -92,17 +93,9 @@ export function sniffBodyToFile(msg: string, tmpPath: string): SniffBodyResult {
           const isFinal: boolean = blockEnd >= end;
           const parts: string[] = unescapeBlock(rawBlock, isFinal);
           rawCarry = parts[1];
-          let text: string = textCarry + parts[0];
-          textCarry = '';
-          if (!isFinal && text.length > 0) {
-            const lastCode: number = text.charCodeAt(text.length - 1);
-            if (lastCode >= 0xD800 && lastCode <= 0xDBFF) {
-              textCarry = text.charAt(text.length - 1);
-              text = text.substring(0, text.length - 1);
-            }
-          }
+          const text: string = parts[0];
           if (text.length > 0) {
-            const buf: ArrayBuffer = encodeTextBlock(text);
+            const buf: ArrayBuffer = encodeCp1252Block(text);
             writeBodyBlock(fd, buf);
             bytes += buf.byteLength;
           }

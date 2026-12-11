@@ -29,13 +29,6 @@ import { SettingsStore } from '../services/SettingsStore';
 import { formatSize, maskUrlPassword } from '../utils/UrlUtils';
 import { logInfo, logWarn } from '../utils/Logger';
 
-export interface FileListViewOptions {
-  /** 底部操作条离底部的距离（vp）：文件页要避开底部页签栏，详细信息页不用 */
-  bottomOffset?: number;
-  /** 点卡片后的默认行为：'detailsPage'（文件页→详细信息视图）或 'dialog'（详细信息视图内→详情弹窗） */
-  tapMode?: string;
-}
-
 /** r282：文件名 → UTD（ShareKit 分享记录与系统文件图标都用它）；按扩展名查，认不出时用通用文件类型 */
 function utdOfFileName(fileName: string): string {
   const dot: number = fileName.lastIndexOf('.');

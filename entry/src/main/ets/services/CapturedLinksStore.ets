@@ -68,12 +68,28 @@ export class CapturedLinksStore {
     logInfo(`CapturedLinksStore 初始化完成，已存 ${this.links.length} 条`);
   }
 
+  /** r577：保存合并——嗅探密集时每条 add 都全量 JSON 序列化 200 条 + flush，
+   * 在浏览滚动期抢主线程。改 800ms 窗口合并落盘，内存数据即时可用，
+   * 进程被杀最多丢最后一窗的捕获记录（可接受）。 */
+  private saveTimer: number = -1;
+
   private async save(): Promise<void> {
     if (!this.prefs) {
       return;
     }
-    await this.prefs.put('links', JSON.stringify(this.links));
-    await this.prefs.flush();
+    if (this.saveTimer !== -1) {
+      return;
+    }
+    this.saveTimer = setTimeout(() => {
+      this.saveTimer = -1;
+      const prefs = this.prefs;
+      if (!prefs) {
+        return;
+      }
+      prefs.put('links', JSON.stringify(this.links)).then(() => prefs.flush()).catch(() => {
+        // 忽略保存失败
+      });
+    }, 800);
   }
 
   /** 记一条捕获（同地址已存在时只补记新信息） */

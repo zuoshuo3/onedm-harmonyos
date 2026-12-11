@@ -21,11 +21,11 @@
  * 旁听 CDP 预挂载时序（先 enable 后导航/重载）与扫掠解死结（目标片已
  * 缓冲时重载逼请求）共用；等待者与导航锁机制与 loadPage 完全一致。
  *
- * r556：承载搬家——宿主 Web 的首选承载改为 EntryAbility WindowStage 的
- * 独立子窗口（services/SniffHostWindow.ets + pages/SniffHostPage.ets），
- * 与 MainTabs 页面生灭解耦；主界面根层实例降为备用槽（见 setController
- * 的双槽登记）。另加 reactivate（切后台时调 WebviewController.onActive
- * 再激活）与后台在场标记（探针阳性时刻，补抓起轮门据此放行）。
+ * r556：另加 reactivate（切后台时调 WebviewController.onActive 再激活）
+ * 与后台在场标记（探针阳性时刻，补抓起轮门据此放行）。
+ * r561/r581：子窗口承载真机证伪（永不显示的窗口内页面不运行，旁听
+ * 0/973，2026-12-11 09:22），承载恒为 MainTabs 根层，子窗口代码已删。
+ * reactivate/探针标记/补抓后台放行保留（已验有效）。
  * 「独立第二 UIAbility」路线经官方口径证伪：UIAbility 按定义绑定
  * WindowStage+主窗口、启动即成前台独立任务，没有隐藏/后台启动形态，
  * 且拉起它必然使 EntryAbility 进 onBackground（本应用的前后台判定随之
@@ -51,10 +51,7 @@ interface HostNavTextWaiter {
 export class SniffHost {
   private static controller: webview.WebviewController | null = null;
   private static attached: boolean = false;
-  /** r556：活动控制器的承载槽（'subwindow' 子窗口常驻 / 'maintabs' 主界面
-   * 根层兜底）。子窗口承载优先：它由 EntryAbility 的 WindowStage 持有，
-   * 与 MainTabs 页面（NavDestination 栈）的生灭无关；主界面根层实例只在
-   * 子窗口没建起来时作活动槽，子窗口在场时它降为备用槽。 */
+  /** 活动控制器的承载槽，恒为 'maintabs'（主界面根层，r581 子窗口已删）。 */
   private static activeSlot: string = '';
   private static standbyController: webview.WebviewController | null = null;
   private static standbySlot: string = '';
@@ -75,28 +72,12 @@ export class SniffHost {
   static readonly URL_MARK: string = '#odh518';
 
   /**
-   * r556：按承载槽登记控制器。子窗口槽无条件接管活动位（原活动控制器
-   * 降备用）；主界面槽只在无活动控制器时接管、否则登记备用——两个实例
-   * 的页面回调靠 isActiveSlot 分流，只有活动槽的回调喂进本注册表。
+   * 按承载槽登记控制器。根层（maintabs）为唯一活动承载（r581 子窗口
+   * 代码已删）；第二个根层实例只作备用。页面回调靠 isActiveSlot 分流，
+   * 只有活动槽的回调喂进本注册表。
    */
   static setController(c: webview.WebviewController, slot: string = 'maintabs'): void {
     if (SniffHost.controller === c) {
-      return;
-    }
-    if (slot === 'subwindow') {
-      if (SniffHost.controller) {
-        SniffHost.standbyController = SniffHost.controller;
-        SniffHost.standbySlot = SniffHost.activeSlot;
-        // 活动实例换人：旧实例的页面状态（loadedUrl/在等加载的等待者）
-        // 对新实例全是假的，清掉防 loadPage 的同 URL 复用短路误判
-        SniffHost.loadedUrl = '';
-        SniffHost.failWaiter();
-        SniffHost.failNavTextWaiter();
-      }
-      SniffHost.controller = c;
-      SniffHost.activeSlot = slot;
-      SniffHost.attached = true;
-      logInfo('旁听：宿主 Web 已挂载（子窗口常驻承载）');
       return;
     }
     if (!SniffHost.controller) {

@@ -49,7 +49,7 @@ export class SiteSettings {
 }
 
 /** 序列化用的站点设置（存偏好时用） */
-export interface SiteSettingsJson {
+interface SiteSettingsJson {
   adblock: boolean | null;
   desktopMode: boolean | null;
   javascript: boolean | null;

@@ -24,6 +24,8 @@ export class DownloadNotifier {
   private static instance: DownloadNotifier | null = null;
   /** 上次更新通知的时间（任务 ID → 毫秒），用于节流 */
   private lastUpdate: Map<string, number> = new Map<string, number>();
+  /** r574：上次已发进度百分比，用于 ≥1% 变化提前更新 */
+  private lastPercent: Map<string, number> = new Map<string, number>();
   /** 任务 ID → 通知 ID */
   private notificationIds: Map<string, number> = new Map<string, number>();
   private nextId: number = NOTIFICATION_ID_BASE;
@@ -31,6 +33,11 @@ export class DownloadNotifier {
   private authorized: boolean | null = null;
   /** 已经提示过“通知没授权”的用户，避免每次下载都弹 */
   private warned: boolean = false;
+  /** r580：系统实况窗发布模式（0 全量/1 无模板/2 最小参数），成功后记住 */
+  private liveViewMode: number = 0;
+  /** r580：实况窗连续全模式失败次数与下次重试时刻（退避防刷屏） */
+  private liveViewFailStreak: number = 0;
+  private liveViewNextRetryAt: number = 0;
 
   static getInstance(): DownloadNotifier {
     if (!DownloadNotifier.instance) {
@@ -64,30 +71,43 @@ export class DownloadNotifier {
 
   /** 下载进度通知（每秒最多更新一次） */
   async notifyProgress(taskId: string, fileName: string, downloaded: number, total: number,
-    speed: number = 0): Promise<void> {
+    speed: number = 0, percentOverride: number = -1, segmentText: string = ''): Promise<void> {
     const settings: SettingsStore = SettingsStore.getInstance();
     if (!settings.notificationsEnabled || !settings.showPersistentNotification) {
       return;
     }
-    // 后台保活开着时，系统已经挂了一条“正在运行数据传输任务”的通知，
-    // 再发我们这条就是通知栏两条重复，所以这里直接跳过（进度看应用内）。
-    if (BackgroundRunner.isRunning()) {
-      return;
-    }
+    // r575：进度合并进系统长时任务通知（同 id 实况窗发布原地更新），
+    // 通知中心只留一条；保活未开/系统通知 id 未知时才退回应用自有通知。
     const now: number = Date.now();
     const last: number = this.lastUpdate.get(taskId) ?? 0;
-    // 2 秒一次（原来 1 秒）：频繁 publish 会让系统反复唤醒通知面板，
-    // 部分机型还会跟着响铃/振动，既是打扰也是耗电
-    if (now - last < 2000) {
+    const percent: number = percentOverride >= 0 ? Math.min(99, Math.floor(percentOverride))
+      : (total > 0 ? Math.min(99, Math.floor((downloaded / total) * 100)) : -1);
+    const lastPct: number = this.lastPercent.get(taskId) ?? -1;
+    // 节流：2 秒一次，或百分比变化 ≥1% 且距上次 ≥500ms（防高频 publish 唤醒面板）
+    if (now - last < 2000 && !(percent - lastPct >= 1 && now - last >= 500)) {
       return;
     }
     this.lastUpdate.set(taskId, now);
-    const percent: number = total > 0 ? Math.floor((downloaded / total) * 100) : 0;
+    this.lastPercent.set(taskId, percent);
     const speedText: string = speed > 0 ? ` · ${formatSize(speed)}/s` : '';
-    const text: string = total > 0
-      ? `下载中 ${percent}% · ${formatSize(downloaded)}/${formatSize(total)}${speedText}`
-      : `下载中 · ${formatSize(downloaded)}${speedText}`;
-    await this.publish(taskId, fileName, text, true);
+    const segText: string = segmentText.length > 0 ? ` · ${segmentText}` : '';
+    const text: string = percent >= 0
+      ? (total > 0
+        ? `下载中 ${percent}% · ${formatSize(downloaded)}/${formatSize(total)}${segText}${speedText}`
+        : `下载中 ${percent}% · ${formatSize(downloaded)}${segText}${speedText}`)
+      : `下载中 · ${formatSize(downloaded)}${segText}${speedText}`;
+    const sysId: number = BackgroundRunner.notificationId();
+    if (sysId > 0) {
+      // 已有应用自有进度通知（保活后开等时序）先撤，避免双条
+      if (this.notificationIds.has(taskId)) {
+        await this.cancel(taskId);
+        this.lastUpdate.set(taskId, now);
+        this.lastPercent.set(taskId, percent);
+      }
+      await this.publishSystemLiveView(sysId, fileName, text, percent);
+      return;
+    }
+    await this.publish(taskId, fileName, text, true, false, 'openHome', percent);
   }
 
   /** 下载完成通知 */
@@ -141,6 +161,34 @@ export class DownloadNotifier {
     this.notificationIds.delete(taskId);
   }
 
+  /** r574：暂停时把常驻进度通知更新为“已暂停”（非 ongoing，可划掉） */
+  async notifyPaused(taskId: string, fileName: string, downloaded: number, total: number,
+    percentOverride: number = -1): Promise<void> {
+    const settings: SettingsStore = SettingsStore.getInstance();
+    if (!settings.notificationsEnabled || !settings.showPersistentNotification) {
+      await this.cancel(taskId);
+      return;
+    }
+    if (!this.notificationIds.has(taskId)) {
+      // r575：合并口径下进度在系统通知里；暂停后无活动任务时长时任务释放、
+      // 系统通知随之撤下，不另发暂停通知（保持一条）。仍有其他任务在下时
+      // 系统通知继续显示那个任务的进度。
+      this.lastUpdate.delete(taskId);
+      this.lastPercent.delete(taskId);
+      return;
+    }
+    this.lastUpdate.delete(taskId);
+    this.lastPercent.delete(taskId);
+    const percent: number = percentOverride >= 0 ? Math.min(99, Math.floor(percentOverride))
+      : (total > 0 ? Math.min(99, Math.floor((downloaded / total) * 100)) : -1);
+    const text: string = percent >= 0
+      ? (total > 0
+        ? `已暂停 ${percent}% · ${formatSize(downloaded)}/${formatSize(total)}`
+        : `已暂停 ${percent}% · ${formatSize(downloaded)}`)
+      : `已暂停 · ${formatSize(downloaded)}`;
+    await this.publish(taskId, fileName, text, false, false, 'openHome', percent);
+  }
+
   /** 取消某任务的通知 */
   async cancel(taskId: string): Promise<void> {
     const id: number | undefined = this.notificationIds.get(taskId);
@@ -154,10 +202,81 @@ export class DownloadNotifier {
     }
     this.notificationIds.delete(taskId);
     this.lastUpdate.delete(taskId);
+    this.lastPercent.delete(taskId);
+  }
+
+  /**
+   * r575：同 id 更新系统长时任务实况窗通知（官方口径：三方不能直接建
+   * 实况窗，系统代理创建后同 id 发布更新指定内容；数据传输进度更新必须
+   * 为实况窗）。typeCode 8 = 数据传输场景（官方示例口径），title/text
+   * 必填非空，进度条走 downloadTemplate（title/fileName/progressValue）。
+   * 发布失败只留痕，下轮进度再试，不退回双条。
+   */
+  private async publishSystemLiveView(sysId: number, title: string, text: string,
+    percent: number): Promise<void> {
+    // r580：真机 Aria2 单文件任务（总量未知 percent=-1、长中文文件名）每轮
+    // Invalid parameter 刷屏。参数合法化：标题/文本截断、百分比钳制、
+    // 总量未知也给 progress 0（不再传 undefined 字段）；失败按模式降级
+    // （全量→无模板→最小参数）逐级试，成功记住模式；全模式连续失败
+    // 3 次后退避 60 秒且只记一行，不再每 2 秒刷日志。
+    const now: number = Date.now();
+    if (now < this.liveViewNextRetryAt) {
+      return;
+    }
+    const safeTitle: string = title.length > 60 ? `${title.substring(0, 57)}…` : title;
+    const safeText: string = text.length > 120 ? `${text.substring(0, 117)}…` : text;
+    const pct: number = Math.min(99, Math.max(0, percent));
+    for (let mode: number = this.liveViewMode; mode <= 2; mode++) {
+      const request: notificationManager.NotificationRequest = {
+        id: sysId,
+        notificationSlotType: notificationManager.SlotType.LIVE_VIEW,
+        content: {
+          notificationContentType: notificationManager.ContentType.NOTIFICATION_CONTENT_SYSTEM_LIVE_VIEW,
+          systemLiveView: {
+            typeCode: 8,
+            title: mode >= 2 ? 'OneDM' : safeTitle,
+            text: safeText,
+            progress: { maxValue: 100, currentValue: pct, isPercentage: true }
+          }
+        },
+        isOngoing: true
+      };
+      if (mode === 0 && percent >= 0) {
+        request.template = {
+          name: 'downloadTemplate',
+          data: {
+            title: safeTitle,
+            fileName: safeText,
+            progressValue: pct
+          }
+        };
+      }
+      try {
+        await notificationManager.publish(request);
+        if (mode !== this.liveViewMode) {
+          logInfo(`系统长时任务通知进度已降级模式 ${mode} 发布成功`);
+          this.liveViewMode = mode;
+        }
+        this.liveViewFailStreak = 0;
+        return;
+      } catch (e) {
+        if (mode === 2) {
+          this.liveViewFailStreak++;
+          if (this.liveViewFailStreak >= 3) {
+            this.liveViewNextRetryAt = now + 60000;
+            this.liveViewFailStreak = 0;
+            this.liveViewMode = 0;
+            logWarn(`更新系统长时任务通知进度连续失败，退避 60 秒: ${(e as Error).message}`);
+          } else {
+            logWarn(`更新系统长时任务通知进度失败（第 ${this.liveViewFailStreak} 次）: ${(e as Error).message}`);
+          }
+        }
+      }
+    }
   }
 
   private async publish(taskId: string, title: string, text: string, ongoing: boolean,
-    playSound: boolean = false, action: string = ''): Promise<void> {
+    playSound: boolean = false, action: string = '', progressPercent: number = -1): Promise<void> {
     let id: number | undefined = this.notificationIds.get(taskId);
     if (id === undefined) {
       id = this.nextId++;
@@ -195,6 +314,20 @@ export class DownloadNotifier {
     if (slotType !== undefined) {
       request.notificationSlotType = slotType;
     }
+    // r574：官方下载进度模板（Notification Kit downloadTemplate，API 8 起；
+    // SDK notificationTemplate.d.ts：name 固定 downloadTemplate，data 含
+    // title/fileName/progressValue 0-100，系统渲染进度条/进度环）。
+    // 总量未知（progressPercent<0）时不挂模板，只发文本。
+    if (progressPercent >= 0) {
+      request.template = {
+        name: 'downloadTemplate',
+        data: {
+          title: title,
+          fileName: text,
+          progressValue: Math.min(99, Math.max(0, progressPercent))
+        }
+      };
+    }
     // r382：终态通知（完成/失败）挂 WantAgent——此前 request 完全没带 wantAgent，
     // 点通知毫无反应（用户 2026-11-26 报）。点完成通知应打开已下载文件、点失败
     // 通知应进任务详情：Want 只带 notifyAction + taskId 两个参数回 EntryAbility，
@@ -203,11 +336,16 @@ export class DownloadNotifier {
     // 创建失败只降级为“通知照发、点击无动作”，不能让通知本身发不出去。
     if (action.length > 0) {
       try {
+        const params: Record<string, Object> = {};
+        if (action !== 'openHome') {
+          params['notifyAction'] = action;
+          params['taskId'] = taskId;
+        }
         request.wantAgent = await wantAgent.getWantAgent({
           wants: [{
             bundleName: 'com.example.onedm.lite',
             abilityName: 'EntryAbility',
-            parameters: { notifyAction: action, taskId: taskId }
+            parameters: params
           }],
           operationType: wantAgent.OperationType.START_ABILITY,
           requestCode: id,

@@ -49,7 +49,10 @@ const MIN_SEGMENT_SIZE = 256 * 1024;
 const MAX_SEGMENTS = 16;
 
 function newTaskId(): string {
-  return `${Date.now()}_${Math.floor(Math.random() * 100000)}`;
+  // r558：换 UUID——旧口径毫秒时间戳+5 位随机同毫秒连发理论可碰撞，
+  // 且碰撞是静默串话（主键冲突被忽略、新任务劫持旧记录）。全树无人
+  // 解析 ID 结构，新旧格式混存无碍。
+  return util.generateRandomUUID(true);
 }
 
 /** 单个 worker 的错误收集（一个 worker 失败不要立刻中断其它 worker 的写盘） */
@@ -80,6 +83,9 @@ export class DownloadEngine {
   private resumeRequested: Set<string> = new Set<string>();
   /** r432：“网页无媒体”终局失败的任务 id（内存集合；落库的 errorMessage 是跨重启的同一标记） */
   private pageNoMediaTasks: Set<string> = new Set<string>();
+  /** r580：入队去重命中已完成任务时记下，紧随的 startTask 跳过一次
+   * （调用方建完照例 startTask，不能把已完成文件重下） */
+  private dedupeSkipStart: Set<string> = new Set<string>();
   // r465：直链 Aria2 下载的运行代次取消键（任务id → “任务id#代次”），与
   // HlsDownloader.runKeys 同款：tryAria2DirectVideo 每轮开跑先换新键登记，
   // pauseTask/cancelTask/deleteTask 按当前键调 bridge.cancelDownload 掐断
@@ -100,6 +106,10 @@ export class DownloadEngine {
   private statusListeners: Array<(task: DownloadTaskInfo) => void> = [];
   private removeListeners: Array<(taskId: string) => void> = [];
   private lastEmitTime: Map<string, number> = new Map<string, number>();
+  /** r564：进度节流的尾随发送定时器（任务 id → timer）——500ms 窗口
+   * 内被节流掉的逐片到达进度不再直接丢弃，窗口到期补发一次最新值，
+   * 界面逐片涨、不等下一批写盘事件才跳 */
+  private pendingEmitTimers: Map<string, number> = new Map<string, number>();
   private lastEmitBytes: Map<string, number> = new Map<string, number>();
   /** r342：速度滑动窗口采样（{时刻, 已下载字节}）——与下方速度历史是两套数据：
    * 窗口采样只为算实时速率，历史存的是算好的速率值本身 */
@@ -333,7 +343,21 @@ export class DownloadEngine {
     // 500ms 一次（r4 曾提到 1 秒：列表每刷新一次都要重算整屏进度条/文字，
     // 多任务同时下载时高频重绘占 CPU；但用户反馈 1 秒看着不实时，改回 500ms）。
     if (!force && now - lastTime < 500) {
+      // r564：尾随补发——节流窗口内只挂一个定时器，到期以最新
+      // downloadedSize 补发（emitProgress 读的是 task 活对象）
+      if (!this.pendingEmitTimers.has(task.id)) {
+        const timer: number = setTimeout((): void => {
+          this.pendingEmitTimers.delete(task.id);
+          this.emitProgress(task, false);
+        }, 500 - (now - lastTime));
+        this.pendingEmitTimers.set(task.id, timer);
+      }
       return;
+    }
+    const pendingTimer: number | undefined = this.pendingEmitTimers.get(task.id);
+    if (pendingTimer !== undefined) {
+      clearTimeout(pendingTimer);
+      this.pendingEmitTimers.delete(task.id);
     }
     // r342：速度改滑动窗口——旧口径按上次 emit 以来的增量算，500ms 窗口太短，
     // 数字在 0 与尖峰之间跳（用户：「速度要实时的」）。改成每次 emit 落一个
@@ -406,8 +430,15 @@ export class DownloadEngine {
     }
     // 下载进度通知（内部节流到 1 秒一次）
     if (task.status === TaskStatus.DOWNLOADING) {
+      // r575：总量未知时用 HLS 片数进度算百分比（已下片/总片），通知带片数
+      const segPct: number = task.totalSize > 0 ? -1
+        : (task.hlsTotalSegments > 0
+          ? Math.floor((task.hlsDoneSegments / task.hlsTotalSegments) * 100) : -1);
+      const segText: string = task.hlsTotalSegments > 0
+        ? `${task.hlsDoneSegments}/${task.hlsTotalSegments} 片` : '';
       DownloadNotifier.getInstance().notifyProgress(
-        task.id, task.fileName, task.downloadedSize, task.totalSize, task.speed).catch(() => {
+        task.id, task.fileName, task.downloadedSize, task.totalSize, task.speed,
+        segPct, segText).catch(() => {
         // 通知失败不影响下载
       });
     }
@@ -442,6 +473,26 @@ export class DownloadEngine {
     contentType?: string, uiContext?: common.UIAbilityContext): Promise<DownloadTaskInfo> {
     if (!this.store || !this.context) {
       throw new Error('DownloadEngine 未初始化');
+    }
+    // r580：入队去重（引擎层统一口径，此前只有分享解析派发有去重，抓取
+    // 入队没有——真机同文件建了三个任务）。去重键规范化：scheme://host/path
+    // 去签名 query/fragment（签名参数每轮变化，全串比对拦不住）。同键任务
+    // 进行中/排队/暂停/已完成 → 返回既有任务不新建；失败/取消允许重建。
+    const dedupeKey: string = DownloadEngine.normalizedUrlKey(url);
+    if (dedupeKey.length > 0) {
+      for (const existing of this.tasks.values()) {
+        if (existing.status === TaskStatus.FAILED ||
+          existing.status === TaskStatus.CANCELED) {
+          continue;
+        }
+        if (DownloadEngine.normalizedUrlKey(existing.url) === dedupeKey) {
+          logInfo(`入队去重：同址任务已存在（${existing.fileName}，状态=${existing.status}），跳过新建`);
+          if (existing.status === TaskStatus.COMPLETED) {
+            this.dedupeSkipStart.add(existing.id);
+          }
+          return existing;
+        }
+      }
     }
     // r171：每次新下载都新取一次公共目录 URI（DOWNLOAD 模式临时授权不能跨多次写复用，
     // r170 的会话内复用正好撞上这一点；新取是静默的、无弹窗）。
@@ -753,10 +804,35 @@ export class DownloadEngine {
   }
 
   /** 开始（或继续）一个任务；没空位就排队等着 */
+  /** r580：去重键——scheme://host/path（host 小写，去 query/fragment 签名） */
+  private static normalizedUrlKey(url: string): string {
+    const noFrag: string = url.split('#')[0];
+    const noQuery: string = noFrag.split('?')[0];
+    const schemeEnd: number = noQuery.indexOf('://');
+    if (schemeEnd < 0) {
+      return '';
+    }
+    const rest: string = noQuery.substring(schemeEnd + 3);
+    const slash: number = rest.indexOf('/');
+    if (slash < 0) {
+      return noQuery.toLowerCase();
+    }
+    return `${noQuery.substring(0, schemeEnd).toLowerCase()}://` +
+      `${rest.substring(0, slash).toLowerCase()}${rest.substring(slash)}`;
+  }
+
   async startTask(taskId: string): Promise<void> {
     const task: DownloadTaskInfo | undefined = this.tasks.get(taskId);
     if (!task) {
       return;
+    }
+    // r580：去重命中已完成任务后调用方照例 startTask——跳过一次不重下
+    if (this.dedupeSkipStart.has(taskId)) {
+      this.dedupeSkipStart.delete(taskId);
+      if (task.status === TaskStatus.COMPLETED) {
+        logInfo(`入队去重：已完成任务不重新下载: ${task.fileName}`);
+        return;
+      }
     }
     // r432：“网页无媒体”是终局失败——不启动下载（调用方建完任务照例调 startTask，
     // 不能把这个失败又冲掉）；自动重试走 retryTask，那边也拦，这里是双保险。
@@ -1243,6 +1319,12 @@ export class DownloadEngine {
     task.speed = 0;
     await this.persistTask(task);
     this.emitStatus(task);
+    // r574：进度通知即时标“已暂停”，不等 worker 排空后的 onTaskPaused
+    DownloadNotifier.getInstance().notifyPaused(
+      task.id, task.fileName, task.downloadedSize, task.totalSize,
+      task.totalSize > 0 ? -1
+        : (task.hlsTotalSegments > 0
+          ? Math.floor((task.hlsDoneSegments / task.hlsTotalSegments) * 100) : -1)).catch(() => {});
   }
 
   /**
@@ -1499,6 +1581,11 @@ export class DownloadEngine {
     }
     this.lastEmitTime.delete(taskId);
     this.lastEmitBytes.delete(taskId);
+    const pendingEmit: number | undefined = this.pendingEmitTimers.get(taskId);
+    if (pendingEmit !== undefined) {
+      clearTimeout(pendingEmit);
+      this.pendingEmitTimers.delete(taskId);
+    }
     // r342：速度窗口采样与历史一并清，并立即落盘防止文件里的旧条目复活
     this.speedSamples.delete(taskId);
     this.speedHistory.delete(taskId);
@@ -1745,6 +1832,11 @@ export class DownloadEngine {
     await this.persistTask(task);
     this.emitStatus(task);
     this.refreshBackgroundState();
+    DownloadNotifier.getInstance().notifyPaused(
+      task.id, task.fileName, task.downloadedSize, task.totalSize,
+      task.totalSize > 0 ? -1
+        : (task.hlsTotalSegments > 0
+          ? Math.floor((task.hlsDoneSegments / task.hlsTotalSegments) * 100) : -1)).catch(() => {});
     logInfo(`下载已暂停: ${task.fileName}`);
   }
 
@@ -1947,9 +2039,36 @@ export class DownloadEngine {
     this.emitStatus(task);
   }
 
+  /**
+   * r558：非 HLS 任务的薄版失败归因——onTaskFailed 是全任务类型共用
+   * 入口，直链/Aria2/分段/单次各通道在此汇合、无法事后区分实际死在
+   * 哪条通道，故只写可确证的字段（类型/协议/已下/分段数/错误原文），
+   * 不拼 HLS 专属字段、不编造通道。
+   */
+  private static thinFailureAttribution(task: DownloadTaskInfo, error: string): string {
+    const protoMatch: RegExpExecArray | null = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\//.exec(task.url);
+    const proto: string = protoMatch ? protoMatch[1].toLowerCase() : '';
+    const parts: string[] = [`类型=${proto === 'ftp' ? 'FTP' : '直链'}`];
+    if (proto.length > 0) {
+      parts.push(`协议=${proto}`);
+    }
+    if (task.totalSize > 0) {
+      parts.push(`已下=${task.downloadedSize}/${task.totalSize}`);
+    } else if (task.downloadedSize > 0) {
+      parts.push(`已下=${task.downloadedSize}`);
+    }
+    if (task.segments.length > 0) {
+      parts.push(`分段=${task.segments.length}`);
+    }
+    const flat: string = error.replace(/\s+/g, ' ').trim();
+    parts.push(`错误=${flat.length > 240 ? `${flat.substring(0, 240)}…` : flat}`);
+    return `归因：${parts.join(' ')}`;
+  }
+
   private async onTaskFailed(task: DownloadTaskInfo, error: string): Promise<void> {
     task.sessionWaiting = false; task.parkedWaiting = false; // r473：收尾清会话等待标记
     this.hostBusyWaits.delete(task.id); // r521：落真失败，宿主等待代次一并清掉
+    let attribution: string = '';
     if (this.pauseFlags.has(task.id) || this.cancelFlags.has(task.id)) {
       task.status = TaskStatus.PAUSED;
       task.errorMessage = '';
@@ -1961,11 +2080,30 @@ export class DownloadEngine {
       task.errorMessage = error.indexOf('403') >= 0
         ? `${error}（站点限速/风控，建议等 10–30 分钟再点重试，或换 Wi-Fi/流量）`
         : error;
+      // r558：终局失败一行结构化归因拼进 errorMessage（复用现有字段、
+      // 零 schema 改动；本轮口径、自动重试每轮覆盖）。HLS 走
+      // HlsDownloader 只读汇总，状态拿不到/异常时安全降级薄版；非
+      // HLS 直接薄版。例外：「网页无媒体」靠 errorMessage 精确相等
+      // 识别终局（startTask/retryTask 双拦），拼接会破相等——该错误
+      // 只打日志归因、不拼进字段。
+      try {
+        attribution = task.isM3u8
+          ? HlsDownloader.getInstance().failureAttribution(task, error)
+          : DownloadEngine.thinFailureAttribution(task, error);
+      } catch (e) {
+        attribution = DownloadEngine.thinFailureAttribution(task, error);
+      }
+      if (error !== ERR_PAGE_NO_MEDIA) {
+        task.errorMessage = `${task.errorMessage}\n${attribution}`;
+      }
     }
     task.speed = 0;
     await this.persistTask(task);
     this.emitStatus(task);
     logWarn(`下载失败: ${task.fileName} - ${error}`);
+    if (attribution.length > 0) {
+      logWarn(attribution);
+    }
     this.refreshBackgroundState();
     SpeedLimiter.getInstance().clear(task.id);
     if (task.status === TaskStatus.FAILED) {

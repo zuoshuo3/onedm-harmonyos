@@ -243,6 +243,42 @@ export class MediaHelper {
     }
   }
 
+
+  /**
+   * r573：文件是否已在公共下载目录（系统媒体扫描会索引它，「所有视频」里
+   * 能看到这一份）。2026-12-11 真机截图实证：公共目录正本 + createAsset
+   * 相册副本同时被「所有视频」索引，每个视频成对出现、大小时长全同。
+   * 双份的两个实际路径：① Download/com.example.onedm.lite/<文件名>
+   * （下载落盘/自动移动的正本，任务 filePath 指向它）；② photoAccessHelper
+   * .createAsset 在媒体库建的资产副本（registerVideo/ImageInGallery 拷入）。
+   * SDK 无「登记已有文件触发扫描」API（photoAccessHelper 只有 createAsset
+   * 建新资产），故单一正本口径：正本在公共目录时不再拷相册副本，靠系统
+   * 扫描索引正本；正本还在沙箱（公共目录未确立/自动移动关）时系统扫不到，
+   * 保留 createAsset 副本作为唯一可见份。存量双份不自动删（映射保留，
+   * 删任务时同步删副本口径不变，用户也可在「所有视频」里手动删一份）。
+   */
+  private static isInPublicDownloadDir(filePath: string): boolean {
+    const pub: string = PublicDownloadDir.resolveDir();
+    if (pub.length > 0 && (filePath === pub || filePath.startsWith(pub + '/'))) {
+      return true;
+    }
+    // resolveDir 未确立时按已知公共目录形状兜底判读
+    return filePath.includes('/Download/com.example.onedm.lite/');
+  }
+
+  /** r573：登记前去重门——公共目录正本跳过副本；已有映射（登记过）跳过重登 */
+  private static shouldSkipGalleryCopy(filePath: string, fileName: string): boolean {
+    if (MediaHelper.isInPublicDownloadDir(filePath)) {
+      logInfo(`相册登记跳过（单一正本，公共下载目录文件由系统媒体扫描索引）: ${fileName}`);
+      return true;
+    }
+    if (MediaHelper.loadGalleryMap().has(filePath)) {
+      logInfo(`相册登记跳过（已登记过，不重复建副本）: ${fileName}`);
+      return true;
+    }
+    return false;
+  }
+
   /**
    * r223：把下好的 mp4 视频登记进系统相册。
    * 只写到公共下载目录不够：相册读的是媒体库索引，应用用 fs 直接写盘不会触发
@@ -268,6 +304,10 @@ export class MediaHelper {
     }
     if (!exists) {
       return false;
+    }
+    // r573：单一正本去重（见 shouldSkipGalleryCopy）
+    if (MediaHelper.shouldSkipGalleryCopy(filePath, fileName)) {
+      return true;
     }
     try {
       // 先拿相册写入权限（已授权不再弹窗）
@@ -339,6 +379,10 @@ export class MediaHelper {
     }
     if (!exists) {
       return false;
+    }
+    // r573：单一正本去重（见 shouldSkipGalleryCopy）
+    if (MediaHelper.shouldSkipGalleryCopy(filePath, fileName)) {
+      return true;
     }
     try {
       // 与视频共用同一个相册写入权限（已授权不再弹窗）
@@ -1088,6 +1132,13 @@ export class MediaHelper {
     }
     if (lower.endsWith('.webm')) {
       return 'video/webm';
+    }
+    if (lower.endsWith('.ts') || lower.endsWith('.m2ts')) {
+      // r568：此前 .ts 落通配 */*，系统打开必报无关联应用
+      return 'video/mp2t';
+    }
+    if (lower.endsWith('.mov')) {
+      return 'video/quicktime';
     }
     if (lower.endsWith('.mp3')) {
       return 'audio/mpeg';

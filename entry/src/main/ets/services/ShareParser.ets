@@ -189,7 +189,7 @@ export class TwGqlOutcome {
  * no-media），HomeTab 据此继续落 GraphQL 会话路线。此通道不带任何
  * 用户凭证（纯第三方公开接口），没有终局文案概念。
  */
-export class TwFxOutcome {
+class TwFxOutcome {
   result: ShareParseResult | null = null;
   miss: string = '';
 }
@@ -210,7 +210,7 @@ export class TwWebImage {
 }
 
 /** r506：隐藏 Web 轮询脚本读回的一个 video 元素（地址可能为空或 blob，poster 是封面地址） */
-export class TwWebVideo {
+class TwWebVideo {
   url: string = '';
   poster: string = '';
 }

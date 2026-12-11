@@ -40,7 +40,6 @@ import { CrashRecorder } from '../utils/CrashRecorder';
 import { MountTrace } from '../utils/MountTrace';
 import { MediaConverter } from '../services/MediaConverter';
 import { LegacyCookieCleanup } from '../services/LegacyCookieCleanup';
-import { SniffHostWindow } from '../services/SniffHostWindow';
 import { SniffHost } from '../services/SniffHost';
 import { CdpPassiveSniffer } from '../services/CdpPassiveSniffer';
 
@@ -199,10 +198,10 @@ export default class EntryAbility extends UIAbility {
       if (SettingsStore.getInstance().followLightSensor) {
         LightSensor.start(this.context);
       }
-      // r556：旁听宿主搬进本舞台的独立子窗口（与 MainTabs 页面解耦）；
-      // 异步建窗不阻塞启动，失败自动降级回主界面根层承载（SniffHostWindow
-      // 内部记日志），这里不 await。
-      SniffHostWindow.attach(windowStage);
+      // r561/r581：子窗口承载真机证伪（永不显示的窗口内页面不运行，
+      // 旁听 0/973，2026-12-11 09:22），宿主恒由主界面根层承载，子窗口
+      // 代码已删；探针实测/onActive 再激活/补抓后台放行保留。
+      logInfo('旁听：宿主承载=主界面根层（子窗口已删，r581）');
       logInfo('EntryAbility 初始化完成');
     } catch (e) {
       logError(`初始化失败: ${(e as Error).message}`);
@@ -385,8 +384,7 @@ export default class EntryAbility extends UIAbility {
   }
 
   onWindowStageDestroy(): void {
-    // r556：舞台销毁时子窗口随之销毁（宿主承载的存活边界就是本 Ability）
-    SniffHostWindow.detach();
+    // r561：子窗口已停用（见 onWindowStageCreate 注），无窗口需销毁
     logInfo('EntryAbility onWindowStageDestroy');
   }
 

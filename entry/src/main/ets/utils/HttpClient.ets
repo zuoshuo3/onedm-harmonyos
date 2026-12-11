@@ -64,7 +64,7 @@ export function isWebViewUnavailableError(msg: string): boolean {
 }
 
 /** HEAD/Range 探测结果 */
-export interface ProbeResult {
+interface ProbeResult {
   totalSize: number;
   acceptRanges: boolean;
   contentType: string;
@@ -75,7 +75,7 @@ export interface ProbeResult {
 }
 
 /** 超时（毫秒）：连接固定 15s，读超时取设置里的 downloadTimeoutSec */
-export interface Timeouts {
+interface Timeouts {
   connect: number;
   read: number;
 }
@@ -87,6 +87,11 @@ export class HttpClient {
    * Pixel UA、浏览器发鸿蒙默认 UA，两边对不上就 403。有值时它优先于自定义 UA。
    */
   static webUserAgent: string = '';
+
+  /** r580：抓取候选探测熔断（host → 连续失败数/熔断到期/已汇总日志数） */
+  private static probeFailStreak: Map<string, number> = new Map<string, number>();
+  private static probeCircuitUntil: Map<string, number> = new Map<string, number>();
+  private static probeSuppressedLogs: Map<string, number> = new Map<string, number>();
 
   /** 默认请求头。UA 与浏览器保持一致（Chrome 131，见 SettingsStore.DEFAULT_USER_AGENT）。 */
   static defaultHeaders: Record<string, string> = {
@@ -128,15 +133,56 @@ export class HttpClient {
     return (e.message ?? '').indexOf('HTTP 403') >= 0;
   }
 
+  /** r579：把任意抛出物转成可读 Error。@ohos.net.http 失败抛的是
+   * BusinessError 普通对象（{code,message}，不是 Error 实例），旧口径
+   * `new Error(`${e}`)` 把它吞成 [object Object]、(e as Error).message
+   * 只剩无码的「Internal error」，失败定性全丢。本函数统一提取
+   * code/message/name，Error 实例原样返回。 */
+  static normalizeError(e: Object): Error {
+    if (e instanceof Error) {
+      return e;
+    }
+    const o: Record<string, Object> = e as Record<string, Object>;
+    const code: Object | undefined = o['code'];
+    const msg: Object | undefined = o['message'];
+    const name: Object | undefined = o['name'];
+    const parts: string[] = [];
+    if (name !== undefined && `${name}`.length > 0 && `${name}` !== 'Error') {
+      parts.push(`${name}`);
+    }
+    if (code !== undefined && `${code}`.length > 0 && `${code}` !== '0') {
+      parts.push(`code=${code}`);
+    }
+    if (msg !== undefined && `${msg}`.length > 0) {
+      parts.push(`${msg}`);
+    }
+    return new Error(parts.length > 0 ? parts.join(' ') : `${e}`);
+  }
+
+  /** r579：是不是 TLS 握手类失败（Aria2 的 SSL/TLS handshake failure、
+   * 原生栈的 ssl/tls/certificate 报错）。这类失败是客户端 TLS 指纹/
+   * 协议被 CDN 拒绝，同路线重试无意义，应直接降级到换指纹的路线
+   * （uTLS / 浏览器上下文）。check-certificate=false 只关证书校验，
+   * 握手在校验之前被对端掐断时照样 protocol error。 */
+  static isTlsError(e: Error): boolean {
+    const m: string = (e.message ?? '').toLowerCase();
+    return m.indexOf('ssl') >= 0 || m.indexOf('tls') >= 0 ||
+      m.indexOf('handshake') >= 0 || m.indexOf('certificate') >= 0;
+  }
+
   /** 是不是连接层失败（超时 / 连不上）：CDN 按 TLS 指纹拦原生客户端时就是这个表现——
-   * 连接直接挂住、一个字节都不回，直到读超时。原生重试多少次都没用，改走 WebView（浏览器指纹）才行。 */
+   * 连接直接挂住、一个字节都不回，直到读超时。原生重试多少次都没用，改走 WebView（浏览器指纹）才行。
+   * r579 扩：TLS 握手类 + 原生 http 的「Internal error」（BusinessError
+   * message，2026-12-11 15:06 phncdn 分片实证：Aria2 握手失败后原生
+   * 同样 Internal error，旧口径不归类、兜底尾巴进不去）一并算连接层。 */
   static isConnectionError(e: Error): boolean {
     const m: string = (e.message ?? '').toLowerCase();
     return m.indexOf('timeout') >= 0 || m.indexOf('timed out') >= 0 ||
       m.indexOf('failed to connect') >= 0 || m.indexOf('connection refused') >= 0 ||
       m.indexOf('connection reset') >= 0 || m.indexOf('connection abort') >= 0 ||
       m.indexOf('connection closed') >= 0 || m.indexOf('network') >= 0 ||
-      m.indexOf('econnrefused') >= 0 || m.indexOf('econnreset') >= 0;
+      m.indexOf('econnrefused') >= 0 || m.indexOf('econnreset') >= 0 ||
+      m.indexOf('internal error') >= 0 || HttpClient.isTlsError(e);
   }
 
   /**
@@ -287,6 +333,8 @@ export class HttpClient {
         throw new Error(`HTTP ${response.responseCode}`);
       }
       return response.result as string;
+    } catch (e) {
+      throw HttpClient.normalizeError(e as Object);
     } finally {
       request.destroy();
     }
@@ -308,6 +356,8 @@ export class HttpClient {
         throw new Error(`HTTP ${response.responseCode}`);
       }
       return response.result as ArrayBuffer;
+    } catch (e) {
+      throw HttpClient.normalizeError(e as Object);
     } finally {
       request.destroy();
     }
@@ -336,6 +386,8 @@ export class HttpClient {
         throw new Error(`HTTP ${response.responseCode}`);
       }
       return response.result as ArrayBuffer;
+    } catch (e) {
+      throw HttpClient.normalizeError(e as Object);
     } finally {
       request.off('dataReceiveProgress', progressHandler);
       request.destroy();
@@ -418,41 +470,91 @@ export class HttpClient {
           `${ERR_REMOTE_CHANGED}: 远端文件大小已变化（${expectedTotal} → ${contentRangeTotal}）`);
       }
       return buffer;
+    } catch (e) {
+      throw HttpClient.normalizeError(e as Object);
     } finally {
       request.off('dataReceiveProgress', progressHandler);
       request.destroy();
     }
   }
 
-  /** HEAD 探测：总大小、是否支持 Range、内容类型、ETag。失败时改用 Range 0-0 探测。 */
-  static async probe(url: string, extraHeaders?: Record<string, string>): Promise<ProbeResult> {
+  /**
+   * HEAD 探测：总大小、是否支持 Range、内容类型、ETag。失败时改用 Range 0-0 探测。
+   * r580：forGrab（抓取弹窗候选探测）走熔断口径——同 host 连续失败 2 次后
+   * 熔断 5 分钟，本轮候选直接未知大小展示，不再逐条 HEAD+Range 双撞
+   * （真机 phncdn 批量 Internal error/timeout 拖慢弹窗且刷屏）；探测超时
+   * 收紧到 5 秒；失败日志按 host 汇总计数。任务建单探测不走熔断。
+   */
+  static async probe(url: string, extraHeaders?: Record<string, string>,
+    forGrab: boolean = false): Promise<ProbeResult> {
+    const host: string = hostOf(url);
+    if (forGrab && Date.now() < (HttpClient.probeCircuitUntil.get(host) ?? 0)) {
+      return emptyProbe();
+    }
+    const result: ProbeResult = await HttpClient.probeInner(url, extraHeaders, forGrab);
+    if (forGrab) {
+      if (result.totalSize >= 0 || result.contentType.length > 0) {
+        HttpClient.probeFailStreak.delete(host);
+      } else {
+        const streak: number = (HttpClient.probeFailStreak.get(host) ?? 0) + 1;
+        HttpClient.probeFailStreak.set(host, streak);
+        if (streak >= 2) {
+          HttpClient.probeCircuitUntil.set(host, Date.now() + 300000);
+          HttpClient.probeFailStreak.delete(host);
+          const suppressed: number = HttpClient.probeSuppressedLogs.get(host) ?? 0;
+          HttpClient.probeSuppressedLogs.delete(host);
+          logWarn(`抓取探测熔断: ${host} 连续失败，5 分钟内候选跳过探测` +
+            (suppressed > 0 ? `（此前汇总 ${suppressed} 条失败日志）` : ''));
+        }
+      }
+    }
+    return result;
+  }
+
+  private static async probeInner(url: string, extraHeaders?: Record<string, string>,
+    forGrab: boolean = false): Promise<ProbeResult> {
     const request: http.HttpRequest = http.createHttp();
     const t: Timeouts = HttpClient.timeouts();
+    const timeout: number = forGrab ? Math.min(t.connect, 5000) : t.connect;
     try {
       const response: http.HttpResponse = await request.request(url, {
         method: http.RequestMethod.HEAD,
         header: HttpClient.mergeHeaders(HttpClient.defaultHeaders, extraHeaders),
-        connectTimeout: t.connect,
-        readTimeout: t.connect
+        connectTimeout: timeout,
+        readTimeout: timeout
       });
       if (response.responseCode === 200 || response.responseCode === 206) {
         const headers: Record<string, string> = response.header as Record<string, string>;
         return HttpClient.probeResultFromHeaders(headers, response.responseCode === 206);
       }
-      logWarn(`HEAD 探测返回 ${response.responseCode}，改用 Range 探测: ${maskUrlPassword(url)}`);
-      return await HttpClient.probeByRange(url, extraHeaders);
+      if (!forGrab) {
+        logWarn(`HEAD 探测返回 ${response.responseCode}，改用 Range 探测: ${maskUrlPassword(url)}`);
+      }
+      return await HttpClient.probeByRange(url, extraHeaders, forGrab);
     } catch (e) {
-      logWarn(`HEAD 探测失败，改用 Range 探测: ${maskUrlPassword(url).substring(0, 120)} | ${(e as Error).message}`);
-      return await HttpClient.probeByRange(url, extraHeaders);
+      if (forGrab) {
+        HttpClient.noteProbeFailure(hostOf(url));
+      } else {
+        logWarn(`HEAD 探测失败，改用 Range 探测: ${maskUrlPassword(url).substring(0, 120)} | ${(e as Error).message}`);
+      }
+      return await HttpClient.probeByRange(url, extraHeaders, forGrab);
     } finally {
       request.destroy();
     }
   }
 
+  /** r580：抓取探测失败日志汇总（每 host 只记计数，熔断时一行报出） */
+  private static noteProbeFailure(host: string): void {
+    HttpClient.probeSuppressedLogs.set(host,
+      (HttpClient.probeSuppressedLogs.get(host) ?? 0) + 1);
+  }
+
   /** 用 Range bytes=0-0 探测（部分服务器不支持 HEAD） */
-  private static async probeByRange(url: string, extraHeaders?: Record<string, string>): Promise<ProbeResult> {
+  private static async probeByRange(url: string, extraHeaders?: Record<string, string>,
+    forGrab: boolean = false): Promise<ProbeResult> {
     const request: http.HttpRequest = createHttpSafe();
     const t: Timeouts = HttpClient.timeouts();
+    const timeout: number = forGrab ? Math.min(t.connect, 5000) : t.connect;
     try {
       const headers: Record<string, string> = HttpClient.mergeHeaders(HttpClient.defaultHeaders, extraHeaders);
       headers['Range'] = 'bytes=0-0';
@@ -460,8 +562,8 @@ export class HttpClient {
         method: http.RequestMethod.GET,
         header: headers,
         expectDataType: http.HttpDataType.ARRAY_BUFFER,
-        connectTimeout: t.connect,
-        readTimeout: t.connect
+        connectTimeout: timeout,
+        readTimeout: timeout
       });
       const respHeaders: Record<string, string> = response.header as Record<string, string>;
       const result: ProbeResult = HttpClient.probeResultFromHeaders(respHeaders, response.responseCode === 206);
@@ -470,7 +572,11 @@ export class HttpClient {
       }
       return result;
     } catch (e) {
-      logWarn(`Range 探测失败: ${maskUrlPassword(url).substring(0, 120)} | ${(e as Error).message}`);
+      if (forGrab) {
+        HttpClient.noteProbeFailure(hostOf(url));
+      } else {
+        logWarn(`Range 探测失败: ${maskUrlPassword(url).substring(0, 120)} | ${(e as Error).message}`);
+      }
       return emptyProbe();
     } finally {
       request.destroy();

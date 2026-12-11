@@ -114,8 +114,14 @@ export struct Logs {
       let lineCount: number = 0;
       const persisted: string = await readPersistedLogText();
       if (persisted.length > 0) {
-        content = persisted;
-        lineCount = persisted.split('\n').filter((l: string): boolean => l.length > 0).length;
+        // r571：导出尾部优先——落盘文件可达 2MB，超 800 行只留最新 800 行，
+        // 保证崩溃前最后一行必在导出里（旧口径全量导出，最新行埋在文件尾）。
+        const allLines: string[] = persisted.split('\n')
+          .filter((l: string): boolean => l.length > 0);
+        const keptLines: string[] = allLines.length > 800
+          ? allLines.slice(allLines.length - 800) : allLines;
+        content = keptLines.join('\n');
+        lineCount = keptLines.length;
       } else {
         const lines: string[] = [];
         // r537：兜底路径同 copyAll——现取全量，不用渲染截断后的列表

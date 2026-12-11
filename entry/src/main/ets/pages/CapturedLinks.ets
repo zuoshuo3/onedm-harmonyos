@@ -6,9 +6,10 @@
 import promptAction from '@ohos.promptAction';
 import { CapturedLinksStore, CapturedLink } from '../services/CapturedLinksStore';
 import { Grabber, GrabbedLink } from '../services/Grabber';
+import { sanitizeGrabQueueLinks, GrabQueueSanitizeResult } from '../services/GrabQueueSanitizer';
+import { SettingsStore } from '../services/SettingsStore';
 import { Theme } from '../services/Theme';
-import { formatSize } from '../utils/UrlUtils';
-import { logWarn } from '../utils/Logger';
+import { logInfo, logWarn } from '../utils/Logger';
 import { Immersive } from '../services/Immersive';
 import common from '@ohos.app.ability.common';
 
@@ -80,7 +81,16 @@ export struct CapturedLinks {
   /** 下载一条（用抓取时记下的 Referer/请求头/清单正文，认浏览器身份） */
   private downloadOne(link: CapturedLink): void {
     const grabbed: GrabbedLink = new GrabbedLink(link.url, link.headersJson, link.playlistText);
-    Grabber.getInstance().addAllToQueue([grabbed], link.pageUrl, getContext(this) as common.UIAbilityContext).then((count: number) => {
+    // r560：旧捕获库里可能留有网页候选，入队前同样过滤；单条未知无后缀
+    // 候选不拦（可能是唯一真流），只拦确定是网页/非媒体的。
+    const sanitized: GrabQueueSanitizeResult = sanitizeGrabQueueLinks(
+      [grabbed], link.pageUrl, SettingsStore.getInstance().sniffExtraTypes);
+    if (sanitized.links.length === 0) {
+      logInfo(`已捕获链接入队过滤: 网页/非媒体候选不建任务: ${link.url.substring(0, 120)}`);
+      promptAction.showToast({ message: '这条是网页地址，不是可下载媒体' });
+      return;
+    }
+    Grabber.getInstance().addAllToQueue(sanitized.links, link.pageUrl, getContext(this) as common.UIAbilityContext).then((count: number) => {
       promptAction.showToast({ message: count > 0 ? '已加入下载' : '加入下载失败' });
     }).catch((e: Error) => {
       logWarn(`下载失败: ${e.message}`);
@@ -95,7 +105,18 @@ export struct CapturedLinks {
     if (grabbed.length === 0) {
       return;
     }
-    Grabber.getInstance().addAllToQueue(grabbed, '', getContext(this) as common.UIAbilityContext).then((count: number) => {
+    // r560：全部下载同样先过滤网页/非媒体候选并按 URL 去重。
+    const sanitized: GrabQueueSanitizeResult = sanitizeGrabQueueLinks(
+      grabbed, '', SettingsStore.getInstance().sniffExtraTypes);
+    if (sanitized.filtered > 0 || sanitized.deduped > 0) {
+      logInfo(`已捕获链接入队过滤: 原 ${grabbed.length} 条，过滤网页/非媒体 ` +
+        `${sanitized.filtered} 条，同址去重 ${sanitized.deduped} 条，入队 ${sanitized.links.length} 条`);
+    }
+    if (sanitized.links.length === 0) {
+      promptAction.showToast({ message: '没有可下载的媒体链接' });
+      return;
+    }
+    Grabber.getInstance().addAllToQueue(sanitized.links, '', getContext(this) as common.UIAbilityContext).then((count: number) => {
       promptAction.showToast({ message: `已加入 ${count} 个下载任务` });
     });
   }

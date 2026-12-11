@@ -134,31 +134,6 @@ export struct History {
     return list;
   }
 
-  private sortLabel(): string {
-    if (this.sortMode === 'date_desc') {
-      return '日期↓';
-    }
-    if (this.sortMode === 'date_asc') {
-      return '日期↑';
-    }
-    if (this.sortMode === 'title_desc') {
-      return '标题↓';
-    }
-    return '标题↑';
-  }
-
-  private nextSort(): void {
-    if (this.sortMode === 'date_desc') {
-      this.sortMode = 'date_asc';
-    } else if (this.sortMode === 'date_asc') {
-      this.sortMode = 'title_asc';
-    } else if (this.sortMode === 'title_asc') {
-      this.sortMode = 'title_desc';
-    } else {
-      this.sortMode = 'date_desc';
-    }
-  }
-
   /** r288 A6：返回改走导航栈的原生返回（标题栏隐藏时同样有效），
    * 原自研边缘右滑返回已删——它和导航的原生侧滑返回会同一次手势触发两次 pop */
 

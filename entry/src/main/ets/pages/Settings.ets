@@ -1202,28 +1202,6 @@ export struct Settings {
     }.padding(20).width('84%')
   }
 
-  /** r254：清空使用记录（全部历史记录） */
-  private confirmClearHistory(): void {
-    this.confirmController?.close();
-    this.confirmController = new CustomDialogController({
-      builder: GlassDialog({
-        contentBuilder: () => {
-          this.clearHistoryConfirmContent();
-        },
-        onDismiss: () => {
-        }
-      }),
-      alignment: DialogAlignment.Center,
-      autoCancel: true,
-      customStyle: false,
-      backgroundColor: Color.Transparent,
-      cornerRadius: 24,
-      maskColor: 'rgba(0, 0, 0, 0.22)',
-      systemMaterial: Theme.materialOrFallback()
-    });
-    this.confirmController.open();
-  }
-
   /** r253：下拉菜单改真 CustomDialog（沉浸光感磨砂玻璃）。
    * 之前 bindPopup + menuContent 是实心白卡：bindPopup 的 systemMaterial 不渲染，
    * menuContent 的半透明白底又把材质盖住。改成 GlassDialog + Controller 后，
@@ -1346,20 +1324,6 @@ export struct Settings {
       return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
     }
     return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
-  }
-
-  private addSiteLimit(): void {
-    const domain: string = this.siteLimitDomain.trim().toLowerCase();
-    const limit: number = parseInt(this.siteLimitValue, 10);
-    if (domain.length === 0 || isNaN(limit) || limit < 0) {
-      promptAction.showToast({ message: '请填域名和限速值' });
-      return;
-    }
-    this.siteLimits = this.siteLimits.filter((x) => x.domain !== domain);
-    const item: SiteLimit = { domain: domain, limit: limit };
-    this.siteLimits = [...this.siteLimits, item];
-    this.siteLimitDomain = '';
-    this.siteLimitValue = '';
   }
 
   private cleanTemp(): void {

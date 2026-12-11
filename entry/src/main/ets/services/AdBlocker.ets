@@ -64,7 +64,7 @@ for (const d of BUILTIN_ALLOW_DOMAINS) {
 const PREFS_NAME = 'onedm_lite_adblock';
 
 /** 拦截统计（本次启动） */
-export interface AdBlockStats {
+interface AdBlockStats {
   blockedCount: number;
   blockedDomains: string[];
 }

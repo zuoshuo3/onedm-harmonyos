@@ -17,7 +17,6 @@ import common from '@ohos.app.ability.common';
 import fs from '@ohos.file.fs';
 import { systemShare } from '@kit.ShareKit';
 import { filePreview } from '@kit.PreviewKit';
-import { hdsMaterial } from '@kit.UIDesignKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import uniformTypeDescriptor from '@ohos.data.uniformTypeDescriptor';
 import { NavStore } from '../services/NavStore';
@@ -236,6 +235,15 @@ export struct HomeTab {
    * 它读过的 @State 变化触发，memo 命中路径只比对本字段、不读 tasks，于是无人
    * 重跑、卡片冻在旧快照；改 @State 后每次自增即触发重算（与 r370 themeTick 同理） */
   @State tasksVersion: number = 0;
+  /** r566：1 秒节拍计数（onStallTick 每拍自增）。r567 改挂法：r566 把
+   * 节拍塞进 ForEach 复合 key，下载中项身份每秒变化、列表 remove/
+   * insert 动画致卡片双影重叠（真机录屏实证）。改由卡面表达式内部读
+   * 本字段挂响应式依赖（progressPercent / taskMetaText / taskSpeedText
+   * 下载中分支开头读，见 stallTickDep）——节拍自增只重算读过它的
+   * 进度条/副文案/速度表达式，ForEach key 恢复稳定、项不重建、无
+   * 增删动画。表达式重算时经 liveTask 读引擎活对象，不吃闭包里的
+   * 旧克隆快照 */
+  @State stallTickCount: number = 0;
   /** r542：r537 在此加的 shapeVersion（构成变化才自增的第二失效键）已整套
    * 撤除——复盘定案：visibleTasks / 计数缓存的失效键回到 tasksVersion 单键
    * （406 原式）。r537 的问题不在缓存算错，而在把 tasksVersion 换出缓存签
@@ -253,9 +261,6 @@ export struct HomeTab {
   private countsCacheVersion: number = -1;
   private dlCountCache: number = 0;
   private compCountCache: number = 0;
-  /** r542 探针：visibleTasks 上次打过日志的重算签名（段位|可见数|首项 id），
-   * 只在签名变化时打一行，判读法见 visibleTasks 内的探针注 */
-  private lastVisibleProbeSig: string = '';
   /** 多选模式（r291：变化时同步 AppStorage 'homeMultiSelect'，供 MainTabs.onBackPress 判断返回手势是否先退出多选） */
   @Watch('onMultiSelectChanged') @State multiSelect: boolean = false;
   /** r364：选中集每次整表重赋值都经此 Watch 把计数发布给标题栏（本页所有写入点均为整表赋值，无漏报） */
@@ -540,18 +545,6 @@ export struct HomeTab {
       this.syncSegmentButton();
       // r386：同 progressListener——改完数据后整体赋值一次，触发列表重绘
       this.tasks = this.tasks.slice();
-      // r542 探针：删除落点实证——删后即打两段计数，与随后 visibleTasks
-      // 的「列表重算」探针行对照，可判读删后残留/闪回出在数据层还是渲染层
-      let probeDl: number = 0;
-      let probeComp: number = 0;
-      for (const t of this.tasks) {
-        if (t.status === TaskStatus.COMPLETED) {
-          probeComp++;
-        } else {
-          probeDl++;
-        }
-      }
-      logInfo(`r542探针 removeListener id=${taskId} 删后计数 下载中=${probeDl} 已完成=${probeComp}`);
     }
     // r475：被删的可能是最后一个 DOWNLOADING 任务，校准停滞节拍定时器启停
     this.syncStallTickTimer();
@@ -829,45 +822,6 @@ export struct HomeTab {
     this.publishBarNumber('homeBarSegmentIndex', index === 1 ? 1 : 0);
   }
 
-  /** r358 诊断探针（aboutToAppear 里调一次）：r357 真机上 SegmentButton 分段
-   * 与多选 Chip 双双无材质、回落平板默认底，头号嫌疑是 Theme.immersive() 被
-   * supportsMaterial() 探针门控、在本机返回了 undefined。此行把探针原值、
-   * HDS 支持类型、全局算力档位、门控版 immersive() 的实际产出与它会用的
-   * style 一次打全；每个 API 调用各自 try/catch，失败记 err(代码) 不崩。
-   * style 为 ImmersiveStyle 枚举值（0=ULTRA_THIN 1=THIN 2=REGULAR 3=THICK
-   * 4=ULTRA_THICK）；globalLevel 为 MaterialLevel（0=EXQUISITE 1=GENTLE
-   * 2=SMOOTH）；hdsTypes 为 MaterialType 枚举逗号拼接（100=ADAPTIVE
-   * 101=IMMERSIVE）。导出日志里搜 MaterialProbe 即可 */
-  private logMaterialProbe(): void {
-    let supported: string = 'err';
-    try {
-      supported = `${uiMaterial.isImmersiveMaterialSupported()}`;
-    } catch (e) {
-      supported = `err(${(e as BusinessError).code})`;
-    }
-    let hdsTypes: string = 'err';
-    try {
-      const types: Array<hdsMaterial.MaterialType> = hdsMaterial.getSystemMaterialTypes();
-      hdsTypes = types.join(',');
-    } catch (e) {
-      hdsTypes = `err(${(e as BusinessError).code})`;
-    }
-    let globalLevel: string = 'n/a';
-    try {
-      globalLevel = `${uiMaterial.getGlobalMaterialLevel()}`;
-    } catch (e) {
-      globalLevel = `err(${(e as BusinessError).code})`;
-    }
-    const immersiveWas: string = Theme.immersive() !== undefined ? 'instance' : 'undefined';
-    let style: string = 'err';
-    try {
-      style = `${Theme.styleOf(Theme.materialStrength())}`;
-    } catch (e) {
-      style = `err(${(e as BusinessError).code})`;
-    }
-    logInfo(`MaterialProbe supported=${supported} hdsTypes=${hdsTypes} globalLevel=${globalLevel} immersiveWas=${immersiveWas} style=${style}`);
-  }
-
   /** r379：引擎/主题监听的幂等挂载——先全摘再全挂，调几次都恰好一份。
    * aboutToAppear 与 onHomeShown 共用：目标页被压栈页盖住再回来时
    * aboutToDisappear 已摘监听而 aboutToAppear 不重跑，靠重挂复活。 */
@@ -1074,7 +1028,6 @@ export struct HomeTab {
   }
 
   aboutToAppear(): void {
-    this.logMaterialProbe();
     // r475：进页即可见（定时器启停由下方 resyncFromEngine 内统一校准）
     this.homeTabShown = true;
     AppStorage.setOrCreate<boolean>('homeMultiSelect', this.multiSelect);
@@ -1172,14 +1125,6 @@ export struct HomeTab {
     this.visibleCacheVersion = this.tasksVersion;
     this.visibleCacheSegment = this.segment;
     this.visibleCacheKeyword = kw;
-    // r542 探针：重算结果的（段位|可见数|首项 id）签名变了才打一行——
-    // 数据层每一拍到底算出了哪段的列表，日志可直接判读；若日志里签名
-    // 稳定而屏幕仍交替闪，问题即在渲染层而非数据层
-    const probeSig: string = `${this.segment}|${result.length}|${result.length > 0 ? result[0].id : ''}`;
-    if (probeSig !== this.lastVisibleProbeSig) {
-      this.lastVisibleProbeSig = probeSig;
-      logInfo(`r542探针 列表重算 seg=${this.segment} 可见=${result.length} 首项=${result.length > 0 ? result[0].id : '-'}`);
-    }
     return result;
   }
 
@@ -1233,7 +1178,34 @@ export struct HomeTab {
   // ---------------- 进度 ----------------
 
   /** 进度百分比（0-100）；m3u8 用分片进度，总大小未知时用分片数 */
-  private progressPercent(task: DownloadTaskInfo): number {
+  /** r567：节拍依赖锚——卡面表达式（进度条/副文案/速度）求值时经本
+   * 方法读 @State stallTickCount，细粒度渲染把依赖记在该表达式上，
+   * 节拍每秒自增即重算表达式（与 tasksVersion 锚 visibleTasks、themeTick
+   * 锚根底色同理；taskCard 内 multiSelect/selectedTaskIds 的 @State 读取
+   * 一直靠同一机制驱动卡面更新）。非下载中不读、不挂依赖 */
+  private stallTickDep(task: DownloadTaskInfo): void {
+    if (task.status === TaskStatus.DOWNLOADING) {
+      const tick: number = this.stallTickCount;
+      if (tick < 0) {
+        return;
+      }
+    }
+  }
+
+  /** r567：下载中卡面读引擎活对象——ForEach key 稳定后 item builder
+   * 不再随进度事件重跑，闭包里的 task 是挂载时克隆快照，字节/速度/
+   * 总量/等待标记必须现读活对象才不冻在旧值；非下载中原样返回 */
+  private liveTask(task: DownloadTaskInfo): DownloadTaskInfo {
+    if (task.status !== TaskStatus.DOWNLOADING) {
+      return task;
+    }
+    const live: DownloadTaskInfo | undefined = this.engine.getTask(task.id);
+    return live ? live : task;
+  }
+
+  private progressPercent(taskIn: DownloadTaskInfo): number {
+    this.stallTickDep(taskIn);
+    const task: DownloadTaskInfo = this.liveTask(taskIn);
     if (task.isM3u8) {
       const prog = HlsDownloader.getInstance().getSegmentProgress(task.id);
       if (prog && prog.total > 0) {
@@ -1248,10 +1220,19 @@ export struct HomeTab {
         }
         const live: DownloadTaskInfo | undefined = this.engine.getTask(task.id);
         const written: number = live ? live.hlsBytesDone : 0;
-        if (prog.done > 0 && written > 0) {
-          const avgSeg: number = written / prog.done;
-          const partial: number = Math.min(Math.max(0, task.downloadedSize - written) / avgSeg, prog.total - prog.done);
-          return ((prog.done + partial) / prog.total) * 100;
+        const writtenSegs: number = live ? live.hlsDoneSegments : 0;
+        if (writtenSegs > 0 && written > 0) {
+          // r564：插值基数改已写盘片数——旧式以 prog.done（r542 起含
+          // 已到手未写盘片）为基数、又把未写字节折成 partial 叠加，
+          // 到手片被重复计数：批内百分比虚高、批尾写盘后回落，界面
+          // 看着「下一会停一会」。新式 effective = max(到手片数,
+          // 已写片数 + 未写字节折算)，逐片到达即涨、写盘不回落。
+          const avgSeg: number = written / writtenSegs;
+          const partial: number = Math.min(
+            Math.max(0, task.downloadedSize - written) / avgSeg, prog.total - writtenSegs);
+          const effective: number = Math.min(prog.total,
+            Math.max(prog.done, writtenSegs + partial));
+          return (effective / prog.total) * 100;
         }
         return (prog.done / prog.total) * 100;
       }
@@ -1273,7 +1254,8 @@ export struct HomeTab {
    * （hlsBytesDone）：downloadedSize 含在途批次字节、暂停后还会涨，看着像
    * 没停住；在途字节落盘前若应用被杀会丢弃，本就不该算已下载。落盘字节与
    * 已下分片都为 0（从没下过）时回落 downloadedSize（同为 0）。下载中不变 */
-  private displayDownloadedBytes(task: DownloadTaskInfo): number {
+  private displayDownloadedBytes(taskIn: DownloadTaskInfo): number {
+    const task: DownloadTaskInfo = this.liveTask(taskIn);
     if (task.isM3u8 && task.status === TaskStatus.PAUSED) {
       const live: DownloadTaskInfo | undefined = this.engine.getTask(task.id);
       const written: number = live ? live.hlsBytesDone : task.hlsBytesDone;
@@ -1291,7 +1273,8 @@ export struct HomeTab {
    * 只剩「分片 120/388 · 已下载 …」、速度看不见）；速度改由 taskSpeedText
    * 单独成 Text 钉在副文案行尾（见 taskCard），本串只留可截元素且把重要项
    * 前置：已下载字节在前、分片数放尾任截 */
-  private progressText(task: DownloadTaskInfo): string {
+  private progressText(taskIn: DownloadTaskInfo): string {
+    const task: DownloadTaskInfo = this.liveTask(taskIn);
     let base = '';
     if (task.isM3u8) {
       const prog = HlsDownloader.getInstance().getSegmentProgress(task.id);
@@ -1315,7 +1298,9 @@ export struct HomeTab {
    * r459：格式改紧凑（见 formatSpeedCompact）——中列约 190vp 内要同时放下
    * 已下载大小 + 分片数 + 速度，r458 撤 ETA 后仍截（用户截图复证），用户
    * 拍板「整行改紧凑格式，三项都留」，位置与卡高不动 */
-  private taskSpeedText(task: DownloadTaskInfo): string {
+  private taskSpeedText(taskIn: DownloadTaskInfo): string {
+    this.stallTickDep(taskIn);
+    const task: DownloadTaskInfo = this.liveTask(taskIn);
     if (task.status !== TaskStatus.DOWNLOADING) {
       return '';
     }
@@ -1378,14 +1363,18 @@ export struct HomeTab {
     // r475：停滞判定（窗口修剪之后、算平均之前）——样本非空时 newestT 即
     // 末点时刻，与 last.t 同值；样本被修剪殆尽时 newestT 必然 >30 秒、
     // 同样命中。正常流动时样本间隔约 1 秒，永不误触
-    if (now - newestT > 4000) {
+    // r566：停滞归零门槛 4 秒→10 秒，且平均速度的分母改「窗口起点
+    // 到此刻」而非「首末样本间隔」——旧式在无新样本的间隙里速度纹丝
+    // 不动、满 4 秒突然消失；新式随节拍逐秒平滑衰减（稳态流动时末
+    // 样本≈此刻，与旧值一致），真停滞 10 秒才归零
+    if (now - newestT > 10000) {
       return 0;
     }
     if (samples.length >= 2) {
       const first: HlsSpeedSample = samples[0];
       const last: HlsSpeedSample = samples[samples.length - 1];
-      if (last.t - first.t >= 3000 && last.bytes > first.bytes) {
-        return Math.floor((last.bytes - first.bytes) * 1000 / (last.t - first.t));
+      if (now - first.t >= 3000 && last.bytes > first.bytes) {
+        return Math.floor((last.bytes - first.bytes) * 1000 / (now - first.t));
       }
     }
     return task.speed;
@@ -1418,12 +1407,50 @@ export struct HomeTab {
       this.syncStallTickTimer();
       return;
     }
+    // r566：每拍先把下载中任务的克隆与引擎活对象对齐（字节/速度/
+    // 状态/总量）——进度事件万一被节流吞掉或监听漏接，卡面至多滞后
+    // 1 秒自愈，不再等下一批结算事件；字节真变了才补速度采样（与
+    // progressListener 同口径，防重复点把尾部平均压低）
+    for (let i: number = 0; i < this.tasks.length; i++) {
+      const cur: DownloadTaskInfo = this.tasks[i];
+      if (cur.status !== TaskStatus.DOWNLOADING) {
+        continue;
+      }
+      const live: DownloadTaskInfo | undefined = this.engine.getTask(cur.id);
+      if (!live) {
+        continue;
+      }
+      if (live.downloadedSize !== cur.downloadedSize || live.speed !== cur.speed ||
+        live.status !== cur.status || live.totalSize !== cur.totalSize) {
+        const updated: DownloadTaskInfo = cur.clone();
+        updated.downloadedSize = live.downloadedSize;
+        updated.speed = live.speed;
+        updated.status = live.status;
+        updated.totalSize = live.totalSize;
+        this.tasks.splice(i, 1, updated);
+        if (live.isM3u8 && live.downloadedSize !== cur.downloadedSize) {
+          const now: number = Date.now();
+          let samples: HlsSpeedSample[] | undefined = this.hlsSpeedSamples.get(cur.id);
+          if (samples === undefined) {
+            samples = [];
+            this.hlsSpeedSamples.set(cur.id, samples);
+          }
+          samples.push({ t: now, bytes: live.downloadedSize });
+          while (samples.length > 0 && (now - samples[0].t > 30000 || samples.length > 40)) {
+            samples.shift();
+          }
+        }
+      }
+    }
+    this.stallTickCount++;
     this.tasksVersion++;
     this.tasks = this.tasks.slice();
   }
 
   /** 卡片副文案（不含速度——r455 起速度由 taskSpeedText 行尾单挂，见 taskCard） */
-  private taskMetaText(task: DownloadTaskInfo): string {
+  private taskMetaText(taskIn: DownloadTaskInfo): string {
+    this.stallTickDep(taskIn);
+    const task: DownloadTaskInfo = this.liveTask(taskIn);
     if (task.status === TaskStatus.COMPLETED) {
       return task.totalSize > 0
         ? `总大小 ${formatSize(task.totalSize)} · 已完成`
@@ -3589,11 +3616,14 @@ export struct HomeTab {
             }
             // r355 改稳定 id key 是误判——数据对象是普通类（非 @Observed）时，
             // V1 ForEach 对同 key 的项直接复用、item builder 不重跑，新克隆对象
-            // 永远进不了卡片，进度事件再勤卡片也不动（r387 诊断日志实证：监听
-            // 与 visibleTasks 重算全程正常，唯独卡片不刷新；切分段能刷新只是
-            // 因为项被卸载重挂）。r388 改复合 key：id+状态+已下载+速度+总大小
-            // ——这些值不变的任务 key 不变、不重建；下载中的任务每个进度事件
-            // 换 key 重建该卡（引擎事件已节流到 500ms，开销可控）
+            // 永远进不了卡片，进度事件再勤卡片也不动（r387 诊断日志实证）。
+            // r388 起复合 key 带字节/速度靠换 key 重建卡面；r566 又把 1 秒
+            // 节拍塞进 key，下载中项身份每秒变化、remove/insert 动画致
+            // 卡片双影重叠（真机录屏实证）。r567 key 恢复稳定：id+状态，
+            // 非下载中附字节/总量/定时/错误段（只在真实数据变化时换
+            // key，如暂停后字节落定）；下载中卡面刷新改走表达式内节拍
+            // 依赖 + 活对象现读（见 stallTickDep / liveTask），项不重建、
+            // 无增删动画，进度仍逐秒重算
             ForEach(this.visibleTasks(), (task: DownloadTaskInfo) => {
               // r348：列表行改回 ArkUI ListItem（撤 r284 的 HdsListItem，原因见
               // taskSwipeEndActions 注）：卡片内容仍走 taskCard，左滑走
@@ -3611,7 +3641,9 @@ export struct HomeTab {
                   h: this.areaNum(newArea.height)
                 });
               })
-            }, (task: DownloadTaskInfo) => `${task.id}|${task.status}|${task.downloadedSize}|${task.speed}|${task.totalSize}`)
+            }, (task: DownloadTaskInfo) => task.status === TaskStatus.DOWNLOADING
+              ? `${task.id}|${task.status}`
+              : `${task.id}|${task.status}|${task.downloadedSize}|${task.totalSize}|${task.scheduledAt}|${task.errorMessage}`)
           }.width('100%').height('100%').padding({ left: 16, right: 16, bottom: 0 })
           // r406：多选时列表底部留白 = 弹窗操作条壳高 58 + 距底（页签栏同式
           // max(bottomInsetVp, 28) + 8）+ 间隙 8——操作条改弹窗悬浮覆盖后

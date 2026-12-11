@@ -15,6 +15,20 @@ import { logInfo, logWarn } from '../utils/Logger';
 
 export class BackgroundRunner {
   private static running: boolean = false;
+  /** r575：系统长时任务通知 id（实况窗）。进度更新同 id 发布即原地刷新
+   *  系统那条通知，不再另发应用进度通知，通知中心只留一条。-1=未知。 */
+  private static notifId: number = -1;
+
+  static notificationId(): number {
+    return BackgroundRunner.notifId;
+  }
+
+  /** 旁听合并任务升级/新建/降级后同步最新通知 id（dataTransfer 那条） */
+  static setNotificationId(id: number): void {
+    if (id > 0) {
+      BackgroundRunner.notifId = id;
+    }
+  }
 
   /** 有下载在跑就申请常驻任务（重复调用无副作用） */
   /** 当前是否持有后台常驻任务（通知栏那条系统“数据传输任务”通知就是它带来的） */
@@ -41,10 +55,14 @@ export class BackgroundRunner {
         requestCode: 0,
         wantAgentFlags: [wantAgent.WantAgentFlags.UPDATE_PRESENT_FLAG]
       });
-      await backgroundTaskManager.startBackgroundRunning(context,
-        backgroundTaskManager.BackgroundMode.DATA_TRANSFER, agent);
+      // r575：数组形式申请才回 ContinuousTaskNotification（含通知 id），
+      // 进度靠同 id 实况窗发布更新系统通知（官方口径：数据传输进度更新
+      // 通知类型必须为实况窗；SlotType.LIVE_VIEW 同 id 发布即更新）。
+      const notif: backgroundTaskManager.ContinuousTaskNotification =
+        await backgroundTaskManager.startBackgroundRunning(context, ['dataTransfer'], agent);
+      BackgroundRunner.notifId = notif.notificationId;
       BackgroundRunner.running = true;
-      logInfo('已申请后台数据传输常驻任务');
+      logInfo(`已申请后台数据传输常驻任务（系统通知 id=${notif.notificationId}，进度合并进该条）`);
     } catch (e) {
       // r524：申请失败先查实情——旁听会话的合并长时任务（dataTransfer +
       // audioPlayback）在持时，本侧再申请必撞 9800005，但数据传输保活其实
@@ -54,8 +72,13 @@ export class BackgroundRunner {
       try {
         const infos: backgroundTaskManager.ContinuousTaskInfo[] =
           await backgroundTaskManager.getAllContinuousTasks(context);
-        covered = infos.some((info: backgroundTaskManager.ContinuousTaskInfo) =>
-          info.backgroundModes.includes('dataTransfer'));
+        const hit: backgroundTaskManager.ContinuousTaskInfo | undefined = infos.find(
+          (info: backgroundTaskManager.ContinuousTaskInfo) =>
+            info.backgroundModes.includes('dataTransfer'));
+        covered = hit !== undefined;
+        if (hit !== undefined) {
+          BackgroundRunner.notifId = hit.notificationId;
+        }
       } catch (qe) {
         covered = false;
       }
@@ -100,6 +123,7 @@ export class BackgroundRunner {
     } finally {
       // 释放失败也把标志清掉，否则下次 start() 以为还在运行直接返回，后台就再也保不住了
       BackgroundRunner.running = false;
+      BackgroundRunner.notifId = -1;
     }
   }
 }

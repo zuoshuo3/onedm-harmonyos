@@ -32,6 +32,7 @@ import { BusinessError } from '@ohos.base';
 import { logInfo, logWarn } from '../utils/Logger';
 import { WebViewFetcher } from './WebViewFetcher';
 import { SniffHost } from './SniffHost';
+import { encodeCp1252Block } from './SniffBodyCodec';
 import { isWebViewUnavailableError, makeWebViewUnavailableError } from '../utils/HttpClient';
 
 interface CdpTarget {
@@ -979,7 +980,10 @@ export class CdpFetcher {
     p.reject(new Error(`CDP 加载失败: ${errText.length > 0 ? errText : '网络错误'}${reason}${cancelMark}`));
   }
 
-  /** getResponseBody 的正文：base64 解码，或 JSON 转义文本按 UTF-8 编码。 */
+  /** getResponseBody 的正文：base64 解码，或 JSON 转义文本逆映射回原始字节。
+   * r569：base64Encoded=false 时正文是浏览器按 windows-1252 解码原始字节
+   * 的字符串，UTF-8 编码写盘会使高位字节膨胀变形（旁听抄片同病定性），
+   * 必须逐字逆映射（encodeCp1252Block）。 */
   private static decodeBody(body: string, base64Encoded: boolean): ArrayBuffer {
     if (base64Encoded) {
       if (body.length === 0) {
@@ -992,9 +996,7 @@ export class CdpFetcher {
     if (text.length === 0) {
       return new ArrayBuffer(0);
     }
-    // encodeInto 空串返回 undefined，已在上面拦住；非空串必有值。
-    const u8: Uint8Array = new util.TextEncoder().encodeInto(text);
-    return u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
+    return encodeCp1252Block(text);
   }
 
   /** 解 JSON 字符串转义（\" \\ \n \r \t \/ \b \f \uXXXX）。 */

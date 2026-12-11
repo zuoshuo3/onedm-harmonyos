@@ -4,8 +4,8 @@
  * 与 CdpPassiveSniffer 内的同名实现逐字同口径（那边还要给其他小消息用，
  * 保留不动；这边是纯函数复刻，不共享任何状态）。
  *
- * r548：新增流式原语（findBodyRange / decodeBase64Block / unescapeBlock /
- * encodeTextBlock），worker 改走「定位正文区间 → 分块解码 → 逐块写盘」，
+ * r548：新增流式原语（findBodyRange / decodeBase64Block / unescapeBlock），
+ * worker 改走「定位正文区间 → 分块解码 → 逐块写盘」，
  * 不再把多 MB 正文全量提取成串、全量解码。动因（2026-12-10 真机六次
  * APP_CRASH 定案）：旧 decodeBody 在 worker 内同时持有 msg 原文、提取出的
  * body 全串、解码输出与 slice 拷贝四份大对象，文本支的 unescapeJsonString
@@ -97,8 +97,8 @@ export function decodeBody(body: string, base64Encoded: boolean): ArrayBuffer {
   if (text.length === 0) {
     return new ArrayBuffer(0);
   }
-  const u8: Uint8Array = new util.TextEncoder().encodeInto(text);
-  return u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
+  // r569：文本支是 cp1252 解码串，逆映射回原始字节（勿 UTF-8 编码）
+  return encodeCp1252Block(text);
 }
 
 /**
@@ -168,11 +168,77 @@ export function decodeBase64Block(block: string): ArrayBuffer {
   return u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
 }
 
-/** r548：一小块文本按 UTF-8 编码（与 decodeBody 文本支的 encodeInto 同
- * 调用），返回精确大小的 ArrayBuffer。 */
-export function encodeTextBlock(text: string): ArrayBuffer {
-  const u8: Uint8Array = new util.TextEncoder().encodeInto(text);
-  return u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
+/**
+ * r569：Windows-1252 码点 → 原始字节（无对应返回 -1）。
+ * CDP Network.getResponseBody 在 base64Encoded=false 时，正文是浏览器把
+ * 原始字节按 windows-1252（无 charset 时的默认文本解码）解成的字符串：
+ * 0xff→U+00FF、0x80→U+20AC（€）、0x93→U+201C 等。把这种字符串再按
+ * UTF-8 编码写盘，高位字节全部膨胀变形（0xff→c3bf、0x80→e282ac）——
+ * 2026-12-11 FC2 成品文件头定性实证，旁听抄取的分片整片如此损坏
+ * （首片原 610248 B、抄到 951871 B）。逆映射逐字还原原始字节：
+ * U+0000–U+00FF 恒等（含 cp1252 未定义位 0x81/0x8D/0x8F/0x90/0x9D
+ * 按 WHATWG 口径映射到同值 C1 码点），0x80–0x9F 的可打印字形按下表。
+ */
+export function cp1252ByteForCodePoint(cp: number): number {
+  if (cp >= 0 && cp <= 0xFF) {
+    return cp;
+  }
+  switch (cp) {
+    case 0x20AC: return 0x80;
+    case 0x201A: return 0x82;
+    case 0x0192: return 0x83;
+    case 0x201E: return 0x84;
+    case 0x2026: return 0x85;
+    case 0x2020: return 0x86;
+    case 0x2021: return 0x87;
+    case 0x02C6: return 0x88;
+    case 0x2030: return 0x89;
+    case 0x0160: return 0x8A;
+    case 0x2039: return 0x8B;
+    case 0x0152: return 0x8C;
+    case 0x017D: return 0x8E;
+    case 0x2018: return 0x91;
+    case 0x2019: return 0x92;
+    case 0x201C: return 0x93;
+    case 0x201D: return 0x94;
+    case 0x2022: return 0x95;
+    case 0x2013: return 0x96;
+    case 0x2014: return 0x97;
+    case 0x02DC: return 0x98;
+    case 0x2122: return 0x99;
+    case 0x0161: return 0x9A;
+    case 0x203A: return 0x9B;
+    case 0x0153: return 0x9C;
+    case 0x017E: return 0x9E;
+    case 0x0178: return 0x9F;
+    default: return -1;
+  }
+}
+
+/**
+ * r569：把 getResponseBody 文本支的字符串逐字逆映射回原始字节。
+ * 无法映射的码点（不应出现在 cp1252 解码串里，如服务端真声明了
+ * charset=utf-8 的文本）退回 UTF-8 编码该字，保底不丢内容。
+ */
+export function encodeCp1252Block(text: string): ArrayBuffer {
+  const bytes: number[] = [];
+  for (let i: number = 0; i < text.length; i++) {
+    const cp: number = text.charCodeAt(i);
+    const b: number = cp1252ByteForCodePoint(cp);
+    if (b >= 0) {
+      bytes.push(b);
+    } else {
+      const u8: Uint8Array = new util.TextEncoder().encodeInto(text.charAt(i));
+      for (let k: number = 0; k < u8.length; k++) {
+        bytes.push(u8[k]);
+      }
+    }
+  }
+  const out: Uint8Array = new Uint8Array(bytes.length);
+  for (let i: number = 0; i < bytes.length; i++) {
+    out[i] = bytes[i];
+  }
+  return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
 }
 
 /**
