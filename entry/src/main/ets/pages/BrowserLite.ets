@@ -22,7 +22,7 @@ import preferences from '@ohos.data.preferences';
 import fs from '@ohos.file.fs';
 import common from '@ohos.app.ability.common';
 import { Grabber, GrabbedLink } from '../services/Grabber';
-import { sanitizeGrabQueueLinks, GrabQueueSanitizeResult } from '../services/GrabQueueSanitizer';
+import { sanitizeGrabQueueLinks, GrabQueueSanitizeResult, isCaptureNoiseUrl } from '../services/GrabQueueSanitizer';
 import { SettingsStore, SEARCH_ENGINES, SearchEngine } from '../services/SettingsStore';
 import { AdBlocker } from '../services/AdBlocker';
 import { FilterMatch, ResourceType } from '../services/FilterEngine';
@@ -1110,10 +1110,12 @@ struct GrabListDialog {
   onPreview: (link: GrabbedLink) => void = () => {};
   /** r181 M-09：是否显示预览按钮（跟设置里的 previewVideo 开关） */
   previewEnabled: boolean = true;
-  /** r192 M-51：导出链接清单（把当前抓取结果的全部链接存成 txt） */
-  onExport: () => void = () => {};
+  /** r588：展开诊断时回调页面，对清单为空的候选补拉一次清单（尽量不靠播放就拿到时长） */
+  onRefreshPlaylists: () => void = () => {};
   onDismiss: () => void = () => {};
   @State localItems: GrabItem[] = [];
+  /** r584：诊断详情开关——展开后每条候选显示来源/请求头/清单/评分，便于定位哪条源没进来 */
+  @State showDiagnostics: boolean = false;
 
   aboutToAppear(): void {
     this.localItems = this.items.slice();
@@ -1152,6 +1154,43 @@ struct GrabListDialog {
     return item.link.domVideo && !item.link.adLike;
   }
 
+  /** r584/r588：诊断行——来源/请求头数/清单长度/时长/评分/主源标记，帮助定位哪条源没进来。
+   *  r588：时长为 0 不再干巴巴写“0s”让人以为坏了，而是标注真实原因：
+   *   - 主清单(#EXT-X-STREAM-INF 无 EXTINF)：必须等播放器请求子清单才有时长 → “主清单·待播放出时长”
+   *   - 清单还没正文：→ “清单未取到”
+   *   - 非 m3u8 直链：本来就没有 EXTINF → “直链无时长”
+   */
+  private diagnosticText(item: GrabItem, index: number): string {
+    const l: GrabbedLink = item.link;
+    const src: string = l.domVideo ? 'DOM播放器源' :
+      (l.isM3u8 ? 'HLS清单' : (l.contentType.length > 0 ? `类型:${l.contentType}` : '网络嗅探'));
+    let headerCount: number = 0;
+    if (l.headersJson.length > 0) {
+      try {
+        const obj: object = JSON.parse(l.headersJson) as object;
+        headerCount = Object.keys(obj).length;
+      } catch (e) {
+        headerCount = -1;
+      }
+    }
+    const playlistLen: number = l.playlistText.length;
+    const primary: string = this.isPrimary(item, index) ? '★主' : '';
+    const ad: string = l.adLike ? ' · 广告' : '';
+    // 时长状态：0 秒时说明原因，避免误读为诊断失效
+    let durationLabel: string;
+    if (l.durationSec > 0) {
+      durationLabel = `${l.durationSec}s`;
+    } else if (playlistLen === 0) {
+      durationLabel = l.isM3u8 ? '清单未取到' : '直链无时长';
+    } else if (l.playlistText.includes('#EXT-X-STREAM-INF')) {
+      durationLabel = '主清单·待播放出时长';
+    } else {
+      durationLabel = '子清单无EXTINF';
+    }
+    return `${primary}${primary.length > 0 ? ' · ' : ''}来源:${src} · 头:${headerCount} · ` +
+      `清单:${playlistLen} · 时长:${durationLabel} · 评分:${grabVideoScore(l)}${ad}`;
+  }
+
   private selectedUrls(): string[] {
     return this.localItems.filter((it: GrabItem) => it.selected).map((it: GrabItem) => it.link.url);
   }
@@ -1178,19 +1217,19 @@ struct GrabListDialog {
     Column() {
       Row({ space: 8 }) {
         Text('抓取结果').fontSize(18).fontWeight(FontWeight.Bold).fontColor($r('sys.color.font_primary'))
+        Text(`已选 ${this.selectedUrls().length} 个`).fontColor($r('sys.color.font_primary')).fontSize(12)
         Blank()
-        Button('全选').border({ width: 1, color: Theme.controlBorder() }).systemMaterial(Theme.material()).padding({ left: 18, right: 18 }).height(32).fontSize(13)
+        Button('全选').border({ width: 1, color: Theme.controlBorder() }).systemMaterial(Theme.material()).padding({ left: 12, right: 12 }).height(30).fontSize(12)
           .backgroundColor('rgba(128, 128, 128, 0.18)').fontColor($r('sys.color.font_primary')).borderRadius(20)
           .onClick(() => {
             this.setAll(true);
           })
-        Button('全不选').border({ width: 1, color: Theme.controlBorder() }).systemMaterial(Theme.material()).padding({ left: 18, right: 18 }).height(32).fontSize(13)
+        Button('全不选').border({ width: 1, color: Theme.controlBorder() }).systemMaterial(Theme.material()).padding({ left: 12, right: 12 }).height(30).fontSize(12)
           .backgroundColor('rgba(128, 128, 128, 0.18)').fontColor($r('sys.color.font_primary')).borderRadius(20)
           .onClick(() => {
             this.setAll(false);
           })
-        Text(`已选 ${this.selectedUrls().length} 个`).fontColor($r('sys.color.font_primary'))
-      }.padding({ left: 16, right: 16, top: 12, bottom: 12 })
+      }.padding({ left: 16, right: 16, top: 10, bottom: 6 })
 
       if (this.loading || this.hint.length > 0) {
         Row({ space: 8 }) {
@@ -1225,6 +1264,28 @@ struct GrabListDialog {
                   .fontColor($r('sys.color.font_primary'))
                   .maxLines(1)
                   .textOverflow({ overflow: TextOverflow.Ellipsis })
+                if (this.showDiagnostics) {
+                  // r588：诊断文字放大 + 深色胶囊底 + 高对比浅黄字，浅色毛玻璃背景下也看得清。
+                  Text(this.diagnosticText(item, index))
+                    .fontSize(12)
+                    .fontColor('#FFE9A8')
+                    .fontWeight(FontWeight.Medium)
+                    .maxLines(3)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .backgroundColor('rgba(28, 26, 20, 0.82)')
+                    .borderRadius(8)
+                    .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+                    .margin({ top: 2 })
+                  Text(item.link.url.substring(0, 120))
+                    .fontSize(10)
+                    .fontColor('#E8E8E8')
+                    .backgroundColor('rgba(28, 26, 20, 0.72)')
+                    .borderRadius(8)
+                    .padding({ left: 8, right: 8, top: 2, bottom: 2 })
+                    .maxLines(2)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .margin({ top: 2 })
+                }
               }.layoutWeight(1).alignItems(HorizontalAlign.Start)
               // r181 M-09：预览按钮（只给非 HLS 的视频，Video 组件不支持 m3u8）；
               // r253：主视频那行不显示（星标已经说明它是主视频，“预览”按钮会让人以为它是预览片），广告/预览照旧
@@ -1241,23 +1302,22 @@ struct GrabListDialog {
         })
       }.layoutWeight(1).padding({ left: 16, right: 16 })
       Row({ space: 8 }) {
-        Button(`下载选中（${this.selectedUrls().length}）`).border({ width: 1, color: Theme.controlBorder() }).systemMaterial(Theme.material()).padding({ left: 18, right: 18 }).height(40).fontSize(15)
-          .backgroundColor('rgba(128, 128, 128, 0.18)').fontColor($r('sys.color.font_primary')).borderRadius(20)
+        Button(`下载选中（${this.selectedUrls().length}）`).border({ width: 1, color: Theme.controlBorder() }).systemMaterial(Theme.material()).height(40).fontSize(14)
+          .backgroundColor('rgba(128, 128, 128, 0.18)').fontColor($r('sys.color.font_primary')).borderRadius(20).layoutWeight(1)
           .onClick(() => {
             this.onDownload(this.localItems.filter((it: GrabItem) => it.selected).map((it: GrabItem) => it.link));
           })
-        Button('全部加入').border({ width: 1, color: Theme.controlBorder() }).systemMaterial(Theme.material()).padding({ left: 18, right: 18 }).height(40).fontSize(15)
-          .backgroundColor('rgba(128, 128, 128, 0.18)').fontColor($r('sys.color.font_primary')).borderRadius(20)
+        // r587：删“全部加入/导出”（用户从不使用），腾出的位置放诊断开关。
+        Button(this.showDiagnostics ? '收起诊断' : '展开诊断').border({ width: 1, color: Theme.controlBorder() }).systemMaterial(Theme.material()).height(40).fontSize(14)
+          .backgroundColor(this.showDiagnostics ? 'rgba(230, 168, 23, 0.25)' : 'rgba(128, 128, 128, 0.18)').fontColor($r('sys.color.font_primary')).borderRadius(20).layoutWeight(1)
           .onClick(() => {
-            this.onDownload(this.localItems.map((it: GrabItem) => it.link));
+            this.showDiagnostics = !this.showDiagnostics;
+            // r588：展开时主动补拉一次空清单，尽量不靠播放就拿到时长
+            if (this.showDiagnostics) {
+              this.onRefreshPlaylists();
+            }
           })
-        // r192 M-51：导出链接清单（全部链接存成 txt，不关弹窗）
-        Button('导出').border({ width: 1, color: Theme.controlBorder() }).systemMaterial(Theme.material()).padding({ left: 18, right: 18 }).height(40).fontSize(15)
-          .backgroundColor('rgba(128, 128, 128, 0.18)').fontColor($r('sys.color.font_primary')).borderRadius(20)
-          .onClick(() => {
-            this.onExport();
-          })
-      }.padding({ left: 16, right: 16, top: 12, bottom: 12 })
+      }.width('100%').padding({ left: 16, right: 16, top: 10, bottom: 12 })
     }
     .width('100%')
     .height(520)
@@ -3972,10 +4032,20 @@ export struct BrowserLite {
     this.sniffLogCount = 0;
     this.sniffSuppressedCount = 0;
     this.sniffSummaryLogged = false;
+    this.captureNoiseCount = 0;
     this.subFailCount = 0;
     this.adBlockCount = 0;
     this.adBlockLogged = 0;
     this.sniffPageUrl = url;
+  }
+
+  /** r562：入口噪声过滤命中——节流记日志（第 1 条 + 每 20 条），别逐条刷屏；
+   * 只记被噪声规则拦下且无强证据的地址，真流不会走到这里。 */
+  private noteCaptureNoise(url: string): void {
+    this.captureNoiseCount++;
+    if (this.captureNoiseCount === 1 || this.captureNoiseCount % 20 === 0) {
+      logInfo(`嗅探噪声过滤：本页已拦 ${this.captureNoiseCount} 条（样例 ${url.substring(0, 120)}）`);
+    }
   }
 
   /** 页面加载完后用控制器拿真实地址，同步地址栏和标签页（站内跳转后地址栏会变） */
@@ -4386,6 +4456,17 @@ export struct BrowserLite {
     if (url.length === 0) {
       return;
     }
+    // r561：入口即拦确定性噪声端点（埋点/统计/RPC/静态资源），别让它们
+    // 写进已捕获库、刷日志、触发空拉清单和误弹"发现视频"。
+    // 证据白名单优先：带清单正文、媒体 Content-Type、domVideo、媒体后缀
+    // 的一律放行——签名地址即使路径撞上 /api/ 也不误杀。
+    const hasStrongEvidence: boolean = playlistText.length > 0 ||
+      domSrc || isMediaContentType(contentType) ||
+      /\.(m3u8|mp4|ts|m4s|webm|mov|mpd)(\?|#|$)/i.test(url);
+    if (!hasStrongEvidence && isCaptureNoiseUrl(url)) {
+      this.noteCaptureNoise(url);
+      return;
+    }
     // 本站关了捕获（按站点设置），就不记嗅探结果
     if (!this.effectiveCaptureEnabled()) {
       return;
@@ -4576,6 +4657,44 @@ export struct BrowserLite {
     }
   }
 
+  /**
+   * r588：诊断面板“展开诊断”时调用——对抓取列表里清单为空的 m3u8 候选补拉一次正文，
+   * 尽量不靠播放器播放（等子清单）就算出时长。复用 fetchPlaylistTextForLink 的双通道与并发闸门。
+   * 补拉是直接改 GrabItem.link（引用），完成后重建数组触发弹窗 @Watch 刷新诊断行。
+   */
+  private async refreshPlaylistsForDiagnostics(): Promise<void> {
+    const hlsItems: GrabItem[] = this.grabItems.filter((it: GrabItem) =>
+      it.link.isM3u8 || it.link.url.indexOf('.m3u8') >= 0);
+    if (hlsItems.length === 0) {
+      return;
+    }
+    // r589：分两种情况都覆盖——
+    //  (1) 清单正文为空的：趁签名新鲜补拉一次（双通道，复用 fetchPlaylistTextForLink）；
+    //  (2) 清单正文早就有、但 durationSec 还是 0 的（某些时机漏算）：直接重算。
+    // 真机反馈“清单 77017 字符却显示时长:子清单无EXTINF”就是第 (2) 种。
+    const emptyItems: GrabItem[] = hlsItems.filter((it: GrabItem) => it.link.playlistText.length === 0);
+    if (emptyItems.length > 0) {
+      logInfo(`诊断补拉清单: ${emptyItems.length} 条候选正文为空`);
+      await Promise.all(emptyItems.map((it: GrabItem) => this.fetchPlaylistTextForLink(it.link)));
+    }
+    // 所有 m3u8 候选：正文非空就重算时长，修正漏算的 0 秒
+    let recalculated: number = 0;
+    for (const it of hlsItems) {
+      if (it.link.playlistText.length > 0) {
+        const d: number = playlistDurationSeconds(it.link.playlistText);
+        if (d > 0 && it.link.durationSec !== d) {
+          it.link.durationSec = d;
+          recalculated++;
+        }
+      }
+    }
+    if (recalculated > 0 || emptyItems.length > 0) {
+      // 重建数组让 @Prop @Watch(items) 触发，诊断行即时刷新
+      this.grabItems = [...this.grabItems];
+      logInfo(`诊断刷新完成: 重算时长 ${recalculated} 条，补拉 ${emptyItems.length} 条`);
+    }
+  }
+
   /** 抓取列表开着时嗅探到新视频：同一视频（同 key）只留最优的一条（新地址更优才替换），不同视频都列出来让用户挑 */
   private addFoundMediaToGrabList(url: string, headersJson: string = '', playlistText: string = '', contentType: string = '', domVideo: boolean = false): void {
     const existingItem: GrabItem | undefined =
@@ -4600,6 +4719,16 @@ export struct BrowserLite {
           existingItem.link.isM3u8 = true;
         }
       }
+      return;
+    }
+    // r561：展示层再过一道噪声过滤——这条路径也会被静态抓取/补抓调用，
+    // 不只走 onMediaFound。证据白名单：带清单正文/媒体类型/domVideo/媒体
+    // 后缀的一律放行，签名地址路径撞上埋点关键词也不误杀。
+    const showEvidence: boolean = playlistText.length > 0 || domVideo ||
+      isMediaContentType(contentType) ||
+      /\.(m3u8|mp4|ts|m4s|webm|mov|mpd)(\?|#|$)/i.test(url);
+    if (!showEvidence && isCaptureNoiseUrl(url)) {
+      this.noteCaptureNoise(url);
       return;
     }
     const link: GrabbedLink = new GrabbedLink(url, headersJson, playlistText, this.grabPageTitle(), contentType);
@@ -4779,6 +4908,10 @@ export struct BrowserLite {
         items: this.grabItems,
         hint: this.grabHint,
         loading: this.grabLoading,
+        // r588：展开诊断时补拉空清单，尽量不靠播放就算出时长
+        onRefreshPlaylists: () => {
+          this.refreshPlaylistsForDiagnostics();
+        },
         onDownload: (links: GrabbedLink[]) => {
           this.closeGrabDialog();
           this.addGrabUrlsToQueue(links);
@@ -4792,10 +4925,6 @@ export struct BrowserLite {
           }
           // r467：用户定版——点下载只关弹窗、留在当前浏览器页，不再跳首页；
           // r395 的点击即跳与 r466 的 popToRoot 跳转均已作废，整套跳转删除。
-        },
-        // r192 M-51：导出链接清单（不关弹窗，导完继续选）
-        onExport: () => {
-          this.exportGrabLinks();
         },
         // r181 M-09：预览视频（关抓取弹窗、开预览层，直接播不下载）
         previewEnabled: SettingsStore.getInstance().previewVideo,
@@ -4862,32 +4991,6 @@ export struct BrowserLite {
       } catch (e) {
         logWarn(`关闭抓取弹窗失败: ${(e as Error).message}`);
       }
-    }
-  }
-
-  /**
-   * r192 M-51：抓取器导出链接清单——把当前抓取结果的全部链接（每行一个 URL）存成 txt，
-   * 文件名沿用原版前缀 1DM_Grabber_export_，经保存选择器让用户选位置。
-   */
-  private async exportGrabLinks(): Promise<void> {
-    const urls: string[] = this.grabItems.map((it: GrabItem) => it.link.url).filter((u: string) => u.length > 0);
-    if (urls.length === 0) {
-      promptAction.showToast({ message: '没有可导出的链接' });
-      return;
-    }
-    const context: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
-    const fileName: string = `1DM_Grabber_export_${Date.now()}.txt`;
-    const text: string = urls.join('\n') + '\n';
-    try {
-      const tmpPath: string = `${context.filesDir}/${fileName}`;
-      const f: fs.File = fs.openSync(tmpPath, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
-      fs.writeSync(f.fd, text);
-      fs.closeSync(f);
-      await MediaHelper.exportViaSavePicker(context, tmpPath, fileName);
-      promptAction.showToast({ message: `已导出 ${urls.length} 条链接` });
-    } catch (e) {
-      logWarn(`导出抓取链接失败: ${(e as Error).message}`);
-      promptAction.showToast({ message: '导出链接失败' });
     }
   }
 
@@ -5412,6 +5515,8 @@ export struct BrowserLite {
   /** 本页被嗅探限流略去的条数与“已略去”汇总是否记过（只记一次，别让汇总本身刷屏） */
   private sniffSuppressedCount: number = 0;
   private sniffSummaryLogged: boolean = false;
+  /** r562：本页被入口噪声过滤（埋点/统计/RPC）拦下的条数，节流记日志，便于验证修复是否生效 */
+  private captureNoiseCount: number = 0;
   /** 嗅探记录属于哪个页面（抓到视频时的 currentUrl）：广告跳转/跟踪中间页不清空记录，
    * 回到这个页面也不清；真正换到别的页面才清（r221 修 hotntubes 主视频被广告跳转清掉） */
   private sniffPageUrl: string = '';

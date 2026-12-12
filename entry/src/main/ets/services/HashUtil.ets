@@ -60,6 +60,22 @@ export class HashUtil {
     return a.length > 0 && a === b;
   }
 
+  /**
+   * r609：算一段 ASCII 文本的 SHA-1（小写十六进制），用于 YouTube SAPISIDHASH。
+   * SAPISID / 时间戳 / origin 都是纯 ASCII，逐字符转字节即可，避免 TextEncoder
+   * 在此处的 API 差异；不会用于非 ASCII 文本。
+   */
+  static async sha1Text(text: string): Promise<string> {
+    const bytes: Uint8Array = new Uint8Array(text.length);
+    for (let i = 0; i < text.length; i++) {
+      bytes[i] = text.charCodeAt(i) & 0xff;
+    }
+    const md = cryptoFramework.createMd('SHA1');
+    await md.update({ data: bytes });
+    const digest = await md.digest();
+    return HashUtil.bytesToHex(new Uint8Array(digest.data));
+  }
+
   private static bytesToHex(bytes: Uint8Array): string {
     let hex = '';
     for (let i = 0; i < bytes.length; i++) {

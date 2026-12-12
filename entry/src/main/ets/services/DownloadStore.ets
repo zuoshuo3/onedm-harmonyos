@@ -27,7 +27,7 @@ const CREATE_TASK_TABLE: string =
   'cookies TEXT, additional_headers TEXT, playlist_text TEXT, transcode_error TEXT, ' +
   'etag TEXT, last_modified TEXT, hls_done_segments INTEGER, ' +
   'hls_playlist_key TEXT, hls_bytes_done INTEGER, hls_total_segments INTEGER, ' +
-  'speed_limit_kb INTEGER, scheduled_at INTEGER)';
+  'speed_limit_kb INTEGER, scheduled_at INTEGER, audio_url TEXT)';
 
 const CREATE_SEGMENT_TABLE: string =
   'CREATE TABLE IF NOT EXISTS segments (' +
@@ -88,7 +88,8 @@ export class DownloadStore {
     const addedColumns: string[] = ['referer TEXT', 'cookies TEXT', 'additional_headers TEXT',
       'playlist_text TEXT', 'transcode_error TEXT', 'etag TEXT', 'last_modified TEXT',
       'hls_done_segments INTEGER', 'hls_playlist_key TEXT', 'hls_bytes_done INTEGER',
-      'hls_total_segments INTEGER', 'speed_limit_kb INTEGER', 'scheduled_at INTEGER'];
+      'hls_total_segments INTEGER', 'speed_limit_kb INTEGER', 'scheduled_at INTEGER',
+      'audio_url TEXT'];
     for (const col of addedColumns) {
       try {
         await this.rdbStore.executeSql(`ALTER TABLE downloads ADD COLUMN ${col}`);
@@ -138,7 +139,8 @@ export class DownloadStore {
       hls_bytes_done: task.hlsBytesDone,
       hls_total_segments: task.hlsTotalSegments,
       speed_limit_kb: task.speedLimitKBps,
-      scheduled_at: task.scheduledAt
+      scheduled_at: task.scheduledAt,
+      audio_url: task.audioUrl
     };
     // 清单正文只在确实持有它时才写，避免用空串覆盖库里已有的值
     if (includePlaylist) {
@@ -348,6 +350,11 @@ export class DownloadStore {
     const scheduledCol: number = resultSet.getColumnIndex('scheduled_at');
     if (scheduledCol >= 0) {
       task.scheduledAt = resultSet.getLong(scheduledCol);
+    }
+    // r598：YouTube 分离流的音频地址，按列名读（老库缺列保持默认空串）
+    const audioUrlCol: number = resultSet.getColumnIndex('audio_url');
+    if (audioUrlCol >= 0) {
+      task.audioUrl = resultSet.getString(audioUrlCol) ?? '';
     }
     if (withPlaylist) {
       task.playlistText = resultSet.getString(24) ?? '';

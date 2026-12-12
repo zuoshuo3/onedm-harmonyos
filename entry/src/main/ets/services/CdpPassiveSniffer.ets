@@ -203,6 +203,7 @@ import { resolveUrl } from '../utils/UrlUtils';
 import { WebViewFetcher } from './WebViewFetcher';
 import { SniffHost } from './SniffHost';
 import { SniffBackgroundKeepAlive } from './SniffBackgroundKeepAlive';
+import { BackgroundRunner } from './BackgroundRunner';
 import { taskpool } from '@kit.ArkTS';
 import { sniffBodyToFile, SniffBodyResult } from './SniffBodyWorker';
 import { encodeCp1252Block } from './SniffBodyCodec';
@@ -1358,11 +1359,22 @@ export class CdpPassiveSniffer {
    * 与 preConnect 的 r539 ③同口径）。探针结果同步登记进 SniffHost 的
    * 后台在场标记（markBackgroundAlive），供补抓泵起轮门等同步判读者
    * 现查；端点不应答/列表失败一律判不在场（保守，不误放行）。
+   *
+   * r591（后台续跑兜底）：CDP 端点在后台偶发 2300028 Operation timeout
+   * （真机见 5s/36s 两次），此时 listTargets 失败、本探针判不在场，四道
+   * 下游门（会话门/补抓泵起轮门/挂起补片门/切后台日志）随之全关，后台补片
+   * 彻底停摆——哪怕进程其实被 长时任务 保活、宿主 Web 仍在后台取片。
+   * 兜底：后台 + 长时任务在持（=系统允许后台跑、保活开关已开）时，CDP
+   * 探针失败不再直接判死，而是"暂判在场"放行下游门继续尝试；真拿不到片
+   * 由挂起补片既有的"连续 6 轮真尝试零进展"安全阀收口，不会无限空转。
+   * 前台行为、保活关闭（无长时任务）行为一律不变。
    */
   static async probeHostAlive(): Promise<boolean> {
     let alive: boolean = false;
+    let endpointOk: boolean = false;
     try {
       const targets: CdpTargetInfo[] = await CdpPassiveSniffer.listTargets();
+      endpointOk = true;
       for (const t of targets) {
         if (t.url.indexOf(SniffHost.URL_MARK) >= 0) {
           alive = true;
@@ -1375,6 +1387,13 @@ export class CdpPassiveSniffer {
       }
     } catch (e) {
       alive = false;
+    }
+    // r591：端点不应答（超时类失败）且处于后台、长时任务在持 → 暂判在场兜底。
+    // 只在"端点根本没应答"时兜底：端点正常应答但列表里确实没有宿主标记，
+    // 说明宿主 Web 真分离了，那是一次诚实的不在场，不放行。
+    if (!alive && !endpointOk && !WebViewFetcher.isAppForeground() && BackgroundRunner.isRunning()) {
+      logWarn('旁听：后台 CDP 端点超时但长时任务在持，暂判宿主在场兜底放行补片（r591）');
+      alive = true;
     }
     SniffHost.markBackgroundAlive(alive);
     return alive;

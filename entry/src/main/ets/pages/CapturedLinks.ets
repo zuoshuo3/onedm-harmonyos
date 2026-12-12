@@ -53,6 +53,11 @@ export struct CapturedLinks {
                 Text(`${link.type === 'm3u8' ? 'HLS 视频' : '视频'} · ${CapturedLinks.timeText(link.capturedAt)}`)
                   .fontSize(12)
                   .fontColor(Color.Gray)
+                if (CapturedLinksStore.isLikelyExpired(link)) {
+                  Text('签名可能已过期，建议回源页重新播放后再下载')
+                    .fontSize(11)
+                    .fontColor('#E6A817')
+                }
                 Text(`来源：${link.pageUrl}`)
                   .fontSize(12)
                   .fontColor(Color.Gray)

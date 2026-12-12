@@ -88,6 +88,12 @@ export class DownloadTaskInfo {
   m3u8KeyHex: string = '';
   /** HLS 解密 IV（十六进制字符串） */
   m3u8IvHex: string = '';
+  /**
+   * r598：YouTube 分离流的音频地址（videoOnly 任务才有）。视频流下完后引擎拉这个音频，
+   * 用 FFmpeg 流复制合并进同一个 mp4，产出带声音的成品。空 = 无音频可合（普通任务）。
+   * 落库：应用重启/后台续跑后仍能拿到音频地址补合并。
+   */
+  audioUrl: string = '';
   /** 抓取来源页地址（下载时作为 Referer 发给 CDN，很多视频站防盗链，没它会 403） */
   referer: string = '';
   /** 浏览器里该地址的 Cookie（下载时带上，1DM 的做法；很多 CDN 靠它认是不是浏览器在拉流） */
@@ -183,6 +189,7 @@ export class DownloadTaskInfo {
     c.isM3u8Encrypted = this.isM3u8Encrypted;
     c.m3u8KeyHex = this.m3u8KeyHex;
     c.m3u8IvHex = this.m3u8IvHex;
+    c.audioUrl = this.audioUrl;
     c.referer = this.referer;
     c.cookies = this.cookies;
     c.additionalHeaders = this.additionalHeaders;

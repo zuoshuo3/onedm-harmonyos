@@ -105,9 +105,16 @@ function logTlsShapingInfoOnce(): void {
 export async function download(url: string, outPath: string,
   headers: Record<string, string>, range?: string,
   onProgress?: Aria2ProgressCallback, cancelKey?: string,
-  onSessionWait?: Aria2SessionWaitCallback, perTaskLimitKBps?: number): Promise<void> {
+  onSessionWait?: Aria2SessionWaitCallback, perTaskLimitKBps?: number,
+  parallelSmallStream?: boolean): Promise<void> {
   await downloadOrThrow(url, outPath, headers, range, onProgress, cancelKey, onSessionWait,
-    perTaskLimitKBps);
+    perTaskLimitKBps, parallelSmallStream);
+}
+
+/** r603：主动把某次下载留下的 aria2.log 尾部记进运行日志（超时/取消等
+ *  native 未走失败收尾的路径也能拿到底层原因）。读不到不阻塞。 */
+export function dumpLogTail(outPath: string): void {
+  dumpAria2LogTail(outPath);
 }
 
 /** r491：把会话选项串里的 max-download-limit 行换成单任务限速值（KB/s → aria2 的 NK） */
@@ -270,7 +277,8 @@ function dumpAria2LogTail(outPath: string): void {
 async function downloadOrThrow(url: string, outPath: string,
   headers: Record<string, string>, range?: string,
   onProgress?: Aria2ProgressCallback, cancelKey?: string,
-  onSessionWait?: Aria2SessionWaitCallback, perTaskLimitKBps?: number): Promise<void> {
+  onSessionWait?: Aria2SessionWaitCallback, perTaskLimitKBps?: number,
+  parallelSmallStream?: boolean): Promise<void> {
   // r473：占用记账——本调用在途期间计数在册（fetchArrayBuffer/fetchBytes
   // 也经此路，一并计入占用，但它们不带等待回调、不报等待）。
   const track: Aria2SessionTrack = aria2SessionEnter(onSessionWait);
@@ -284,10 +292,32 @@ async function downloadOrThrow(url: string, outPath: string,
       }
     };
   try {
+    // r599：googlevideo（YouTube 流）强制 IPv4——用户 IPv6 出口段被 googlevideo
+    // 网络层封禁（HEAD 探测与 aria2 双双 403），disable-ipv6 让它只走 IPv4 A 记录，
+    // 与已强制 IPv4 的 player 请求同出口族（URL 里的 ip= 是签名的一部分，须同族）。
+    const forceIPv4: boolean = url.indexOf('googlevideo.com') >= 0;
     // r491：单任务限速只改 max-download-limit 一行，其余选项与全局口径逐字一致
-    const baseOptions: string = SettingsStore.getInstance().aria2OptionsString();
+    let baseOptions: string = SettingsStore.getInstance().aria2OptionsString(forceIPv4);
+    // r604（真因修复）：YouTube 音频必须和视频一样「分片并发」，绝不能单连接。
+    // r603 真机日志（00:08~00:09）第一次带进度地证实：音频其实在正常下载，
+    // 但只有 32KB/s——9.5MB 需约 300s。视频 234MB 却 52s 下完（≈4.5MB/s），
+    // 唯一差异：视频 234MB>min-split-size(20M) 触发 16 分片并发，音频 9.5MB<20M
+    // 不分片 + r603 强制 split=1 → googlevideo 单连接限速 ~32KB/s。
+    // 修法：把 min-split-size 降到 1M，让 9.5MB 音频同样切成多片并发下载；
+    // split/max-connection/timeout/max-tries 全部恢复并发默认，不再单连接。
+    if (parallelSmallStream) {
+      baseOptions = baseOptions.split('\n').map((line: string): string => {
+        if (line.startsWith('min-split-size=')) {
+          return 'min-split-size=1M';
+        }
+        return line;
+      }).join('\n');
+    }
     const options: string = (perTaskLimitKBps !== undefined && perTaskLimitKBps > 0)
       ? optionsWithPerTaskLimit(baseOptions, perTaskLimitKBps) : baseOptions;
+    if (forceIPv4) {
+      logInfo('Aria2 对该任务强制 IPv4（googlevideo 出口 IPv6 被封，r599）');
+    }
     await aria2.downloadAria2(url, outPath, headersToString(headers), range ?? '',
       options, wrappedProgress, cancelKey ?? '');
   } catch (e) {

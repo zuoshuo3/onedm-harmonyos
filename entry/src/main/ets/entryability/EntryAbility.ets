@@ -23,6 +23,7 @@ import { SettingsStore } from '../services/SettingsStore';
 import { AdBlocker } from '../services/AdBlocker';
 import { PasswordStore } from '../services/PasswordStore';
 import { CapturedLinksStore } from '../services/CapturedLinksStore';
+import { TaskMetricsStore } from '../services/TaskMetricsStore';
 import { BookmarkStore } from '../services/BookmarkStore';
 import { HistoryStore } from '../services/HistoryStore';
 import { SiteSettingsStore } from '../services/SiteSettingsStore';
@@ -235,6 +236,7 @@ export default class EntryAbility extends UIAbility {
       await AdBlocker.getInstance().init(this.context);
       await PasswordStore.getInstance().init(this.context);
       await CapturedLinksStore.getInstance().init(this.context);
+      await TaskMetricsStore.getInstance().init(this.context);
       await BookmarkStore.getInstance().init(this.context);
       await HistoryStore.getInstance().init(this.context);
       await SiteSettingsStore.getInstance().init(this.context);

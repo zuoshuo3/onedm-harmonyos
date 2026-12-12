@@ -587,22 +587,36 @@ export class CdpFetcher {
   }
 
   /**
-   * r538 诊断：启动后一次性自检 DevTools 端点是否应答（EntryAbility 在
-   * enableDebugging 后调）。只发一次 /json 并记结果，不重试、不改任何
-   * 连接行为——用来区分「本进程端点根本没起来（运行态问题）」与
-   * 「端点在、是会话期掉线（连接问题）」。
+   * r538 诊断：启动后自检 DevTools 端点是否应答（EntryAbility 在 enableDebugging 后调）。
+   * r592：冷启动竞态——setWebDebuggingAccess 后内核初始化端点偶发晚于首次自检点，
+   * 单次失败易误判成「端点没起来」。改为失败后隔 2s、4s 各重试一次（共 3 次），
+   * 任一成功即停；仍全失败才下结论。只改诊断探测、不改任何连接行为。
    */
   static selfCheckDelayed(): void {
     setTimeout(() => {
-      const startedAt: number = Date.now();
-      CdpFetcher.listTargets()
-        .then((targets: CdpTarget[]) => {
-          logInfo(`CDP 自检：端点应答正常（${targets.length} 个目标，用时 ${Date.now() - startedAt}ms）`);
-        })
-        .catch((e: Error) => {
-          logWarn(`CDP 自检：端点不应答（用时 ${Date.now() - startedAt}ms，${e.message}）——本进程 DevTools 端点可能未起来，CDP 各级会连不上，先强停应用重开再试`);
-        });
+      CdpFetcher.selfCheckOnce(1, 3);
     }, 4000);
+  }
+
+  /** r592：自检单次探测；失败按 2s/4s 递增重试，成功即止。 */
+  private static selfCheckOnce(attempt: number, maxAttempt: number): void {
+    const startedAt: number = Date.now();
+    CdpFetcher.listTargets()
+      .then((targets: CdpTarget[]) => {
+        logInfo(`CDP 自检：端点应答正常（第 ${attempt}/${maxAttempt} 次，${targets.length} 个目标，用时 ${Date.now() - startedAt}ms）`);
+      })
+      .catch((e: Error) => {
+        const elapsed: number = Date.now() - startedAt;
+        if (attempt < maxAttempt) {
+          const delay: number = attempt === 1 ? 2000 : 4000;
+          logWarn(`CDP 自检：第 ${attempt}/${maxAttempt} 次不应答（用时 ${elapsed}ms），${delay}ms 后重试`);
+          setTimeout(() => {
+            CdpFetcher.selfCheckOnce(attempt + 1, maxAttempt);
+          }, delay);
+        } else {
+          logWarn(`CDP 自检：连续 ${maxAttempt} 次不应答（末次用时 ${elapsed}ms，${e.message}）——本进程 DevTools 端点可能未起来，CDP 各级会连不上，先强停应用重开再试`);
+        }
+      });
   }
 
   /** /json 是 [{type,url,webSocketDebuggerUrl,...}]，手工提字段（不用 JSON.parse）。 */

@@ -266,12 +266,13 @@ export class MediaHelper {
     return filePath.includes('/Download/com.example.onedm.lite/');
   }
 
-  /** r573：登记前去重门——公共目录正本跳过副本；已有映射（登记过）跳过重登 */
+  /** r598：登记前去重门——撤销 r573 的「公共目录跳过」，恢复相册可见性。
+   *  r573 曾假设公共下载目录的正本会被系统媒体扫描索引、故跳过 createAsset；
+   *  但真机反馈下载完成后相册里根本看不到视频/图片（系统并未可靠扫描该目录），
+   *  这是 r573 引入的回归。改回「始终 createAsset 登记」，只保留「已登记过
+   *  不重复建副本」这一层去重。代价：相册副本与公共目录正本可能成对出现，
+   *  但「能看到」优先于「不重复」——存量重复用户可自行在相册删一份。 */
   private static shouldSkipGalleryCopy(filePath: string, fileName: string): boolean {
-    if (MediaHelper.isInPublicDownloadDir(filePath)) {
-      logInfo(`相册登记跳过（单一正本，公共下载目录文件由系统媒体扫描索引）: ${fileName}`);
-      return true;
-    }
     if (MediaHelper.loadGalleryMap().has(filePath)) {
       logInfo(`相册登记跳过（已登记过，不重复建副本）: ${fileName}`);
       return true;

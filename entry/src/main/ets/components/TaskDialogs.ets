@@ -195,6 +195,9 @@ import { PublicDownloadDir } from '../services/PublicDownloadDir';
 import { MediaHelper } from '../services/MediaHelper';
 import { logInfo, logWarn } from '../utils/Logger';
 import { buildFtpUri, sanitizeFileName } from '../utils/UrlUtils';
+import util from '@ohos.util';
+import { MediaConverter } from '../services/MediaConverter';
+import { DownloadEngine } from '../services/DownloadEngine';
 
 /**
  * r316：抖音 Web 提取用的微信安卓 UA（仅提取 Web 用，应用默认 UA / BrowserLite 不动）。
@@ -233,6 +236,221 @@ const TW_WEB_GATE_LOGIN_MESSAGE: string = '推特解析失败：该推文需要�
  * 12 秒也是空转，提前收尾把话说到登录这一步：没登录 + 去哪登 + 重试。
  */
 const TW_WEB_LOGIN_WALL_MESSAGE: string = '推特解析失败：内置浏览器尚未登录 X，这类推文登录后才能查看——请先在浏览页签登录 X 再重试';
+/**
+ * r605：YouTube 年龄门 Web 轨——加载播放页时账号 cookie 由 WebView 全局 cookie 池带上；
+ * 页面能播说明 ytInitialPlayerResponse 含完整 streamingData，脚本把它 JSON 化回传。
+ * 桌面 Chrome UA（与 YouTube 桌面播放器同口径，age-gate 通过率高于移动 UA）。
+ */
+const YT_WEB_UA: string =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const YT_WEB_FAIL_MESSAGE: string = 'YouTube 网页端未给出可下载地址：该视频可能需要登录且账号已通过年龄验证——请先在浏览页签登录 YouTube 再重试';
+/**
+ * r605：YouTube 播放页轮询脚本。优先读 window.ytInitialPlayerResponse（含 streamingData /
+ * videoDetails / captions），JSON 化回传；同时兜底扫 <video> 元素的 currentSrc 与
+ * performance 资源里的 googlevideo/videoplayback 明文直链（播放器 decipher 后的真实地址）。
+ */
+const YT_POLL_SCRIPT: string = `(function(){
+var out={pr:'',v:'',title:'',status:'',url:'',mse:'',net:'',cur:0,dur:0,ended:0,paused:1,hint:''};
+try{out.url=location.href||'';}catch(e){}
+/* r615：读 <video> 播放进度，供端侧判定「录到片尾」；顺带静音+倍速驱动播放，
+   让 SABR 播放器持续请求后续分片（隐藏 WebView 里视频常处于暂停/低缓冲态）。 */
+try{
+var vv=null;
+try{var vl=document.querySelectorAll('video');for(var vi=0;vi<vl.length;vi++){
+if(vl[vi].duration>0||vl[vi].currentTime>0){vv=vl[vi];break;}if(!vv)vv=vl[vi];}}catch(e){}
+if(vv){
+try{out.cur=vv.currentTime||0;}catch(e){}
+try{out.dur=vv.duration||0;}catch(e){}
+try{out.ended=vv.ended?1:0;}catch(e){}
+try{out.paused=vv.paused?1:0;}catch(e){}
+try{out.hint=(vv.readyState||0)+'/'+(vv.networkState||0)+'/'+(vv.buffered?vv.buffered.length:0);}catch(e){}
+/* 只在 r615 录制驱动开启时行动：静音→设倍速→play，均 best-effort */
+if(window.__sabDrive){
+try{if(!vv.muted){vv.muted=true;}}catch(e){}
+try{if(vv.playbackRate<4){vv.playbackRate=4;}}catch(e){}
+try{if(vv.paused){var pp=vv.play();if(pp&&pp.catch)pp.catch(function(e){});}}catch(e){}
+/* r621：撤销 r620 的机械 seek——硬改 currentTime 不会让 SABR 客户端发下一批请求，
+   反而把播放器状态搞崩（真机 cur=0.0/0.0s）。改为「保活」：分享解析用的是隐藏 WebView，
+   Chromium 会节流后台页定时器，YouTube 的 SABR 请求循环因此停摆。这里装一个定时器周期性
+   派发 visibilitychange/focus 唤醒播放器，并把 document.hidden 伪装成 false。 */
+try{
+if(!window.__sabKeepAlive){
+window.__sabKeepAlive=1;
+try{Object.defineProperty(document,'hidden',{get:function(){return false;},configurable:true});
+Object.defineProperty(document,'visibilityState',{get:function(){return 'visible';},configurable:true});}catch(e){}
+window.__sabKA=setInterval(function(){
+try{document.dispatchEvent(new Event('visibilitychange'));}catch(e){}
+try{window.dispatchEvent(new Event('focus'));}catch(e){}
+try{var v=document.querySelector('video');if(v&&v.paused&&window.__sabDrive){var q=v.play();if(q&&q.catch)q.catch(function(e){});}}catch(e){}
+},1000);
+}
+}catch(e){}
+out.seek=0;
+}
+}
+}catch(e){}
+/* r621 SABR 网络诊断：hook XHR/fetch，观测播放器是否还在向 SABR 端点请求下一批分片。
+   目的：定位「60s 后分片冻结」到底是客户端停发请求(可见性/定时器节流)还是服务端拒绝(PO token/保护态)。
+   只统计，不改请求，不影响播放。 */
+try{
+if(!window.__sabNetProbe){
+window.__sabNetProbe={xhrN:0,fetchN:0,lastXhrMs:0,lastFetchMs:0,sabrHost:'',sample:''};
+/* XHR：YouTube SABR 播放器用 XHR POST protobuf 到 videoplayback/sabr 端点 */
+try{
+/* r622：判断请求是不是媒体分片请求的关键——记 method + URL path + 响应状态 + 响应体前几字节魔数。
+   若响应是 UMP(二进制)且含 1a45dfa3/66747970 则是真分片；若一直 200 但无媒体 = 服务端保护态(PO token)。 */
+function __sabIsMedia(u){try{return u&&(u.indexOf('videoplayback')>=0||u.indexOf('/sabr')>=0||u.indexOf('sabr')>=0&&u.indexOf('youtubei')<0);}catch(e){return false;}}
+function __sabPath(u){try{var q=u.indexOf('?');var base=q>0?u.substring(0,q):u;var parts=base.split('/');return parts[parts.length-1]||base.substring(base.length-24);}catch(e){return '?';}}
+var XO=XMLHttpRequest.prototype.open;
+XMLHttpRequest.prototype.open=function(m,u){
+try{var s=''+(u||'');if(__sabIsMedia(s)){
+var p=window.__sabNetProbe;p.xhrN++;p.lastXhrMs=Date.now();p.lastMethod=''+(m||'');
+if(!p.sabrHost){try{p.sabrHost=new URL(s,location.href).host;}catch(e2){p.sabrHost=s.substring(0,40);}}
+p.lastPath=__sabPath(s);
+if(!p.sample){p.sample=s.substring(0,180);}
+}}catch(e){}
+return XO.apply(this,arguments);};
+/* XHR send：记请求体长度（protobuf body） */
+var XS=XMLHttpRequest.prototype.send;
+XMLHttpRequest.prototype.send=function(b){
+try{var p=window.__sabNetProbe;if(p.lastXhrMs>0&&Date.now()-p.lastXhrMs<50){
+p.bodyLen=(b&&b.byteLength)||(typeof b==='string'?b.length:0);
+var self=this;var old=this.onreadystatechange;
+this.addEventListener('readystatechange',function(){
+try{if(self.readyState===4){p.lastStatus=self.status;p.respLen=(self.response&&self.response.byteLength)||(self.responseText?self.responseText.length:0);
+try{var ab=self.response;if(ab&&ab.byteLength){var u=new Uint8Array(ab,0,Math.min(8,ab.byteLength)),h='';for(var z=0;z<u.length;z++)h+=('0'+u[z].toString(16)).slice(-2);p.respHead=h;}}catch(e2){}
+}}catch(e){}
+});
+}}catch(e){}
+return XS.apply(this,arguments);};
+}catch(e){}
+/* fetch：记录 method + path + 响应状态 */
+try{
+var OF=window.fetch;
+if(OF){window.fetch=function(){
+var s='';var a0=arguments[0];if(typeof a0==='string')s=a0;else if(a0&&a0.url)s=a0.url;
+var init=arguments[1]||{};
+if(__sabIsMedia(s)){
+var p=window.__sabNetProbe;p.fetchN++;p.lastFetchMs=Date.now();
+p.fMethod=(init.method||'GET')+'';p.fPath=__sabPath(s);
+try{p.fBodyLen=(init.body&&init.body.byteLength)||(typeof init.body==='string'?init.body.length:0);}catch(e){}
+if(!p.fSample){p.fSample=s.substring(0,180);}
+return OF.apply(this,arguments).then(function(r){
+try{p.fStatus=r.status;var ct=r.headers&&r.headers.get?r.headers.get('content-type'):'';p.fContentType=(ct||'').substring(0,40);}catch(e){}
+return r;
+});
+}
+return OF.apply(this,arguments);};}
+}catch(e){}
+}
+}catch(e){}
+try{
+var _np=window.__sabNetProbe||{};
+out.net=JSON.stringify({x:_np.xhrN||0,f:_np.fetchN||0,lx:_np.lastXhrMs||0,lf:_np.lastFetchMs||0,h:_np.sabrHost||'',
+s:_np.sample||'',fsample:_np.fSample||'',fm:_np.fMethod||'',fp:_np.fPath||'',fst:_np.fStatus||0,fc:_np.fContentType||'',fb:_np.fBodyLen||0,
+xm:_np.lastMethod||'',xp:_np.lastPath||'',xs:_np.lastStatus||0,bl:_np.bodyLen||0,rl:_np.respLen||0,rh:_np.respHead||''});
+}catch(e){}
+/* r611 MSE 探针：纯观测 hook appendBuffer，原样调用不影响播放。统计分片次数/字节/MIME/头部魔数，
+   用于确认 SABR 播放器是否把 fMP4 分片喂进 SourceBuffer（是则未来可从这里旁路拼视频）。 */
+try{
+if(!window.__mseProbe){
+window.__mseProbe={n:0,bytes:0,mime:'',heads:[],chunks:[],tracks:{}};
+window.__sbTk=new WeakMap();window.__sbSeq=0;
+var SA=window.SourceBuffer;
+if(SA&&SA.prototype&&SA.prototype.appendBuffer){
+var oa=SA.prototype.appendBuffer;
+SA.prototype.appendBuffer=function(dt){
+try{
+var p=window.__mseProbe;
+p.n++;
+if(dt&&dt.byteLength){
+p.bytes+=dt.byteLength;
+/* r614：mimeType 在 ArkWeb 里常读不到（真机 mimes={}），改用 SourceBuffer 实例分轨——
+   每个实例一个稳定 id，YouTube 通常 video/audio 各一个 SourceBuffer。 */
+var tk=window.__sbTk.get(this);
+if(!tk){
+tk='t'+window.__sbSeq;window.__sbSeq++;
+window.__sbTk.set(this,tk);
+var m0='';try{m0=this.mimeType||'';}catch(e2){}
+p.tracks[tk]=m0;
+}
+/* r614：拷进普通数组（drain 侧用 slice，不能用 subarray）；最多 1200 片防内存爆 */
+if(p.chunks.length<1200){
+try{p.chunks.push({b:Array.prototype.slice.call(new Uint8Array(dt)),t:tk});}catch(e){}
+}
+}
+if(!p.mime){try{if(this.mimeType)p.mime=this.mimeType;}catch(e){}}
+if(p.heads.length<3&&dt&&dt.byteLength>12){
+var u=new Uint8Array(dt,0,12),h='';
+for(var z=0;z<12;z++){h+=('0'+u[z].toString(16)).slice(-2);}
+p.heads.push(h);
+}
+}catch(e){}
+return oa.apply(this,arguments);
+};
+}
+}
+}catch(e){}
+try{
+var pp=window.__mseProbe||{};
+out.mse=JSON.stringify({n:pp.n||0,bytes:pp.bytes||0,mime:pp.mime||'',heads:pp.heads||[],
+cap:(pp.chunks||[]).length,tracks:pp.tracks||{}});
+}catch(e){}
+try{
+var pr=window.ytInitialPlayerResponse;
+if(pr&&typeof pr==='object'){
+try{if(pr.playabilityStatus)out.status=pr.playabilityStatus.status||'';}catch(e){}
+try{if(pr.videoDetails)out.title=pr.videoDetails.title||'';}catch(e){}
+try{out.pr=JSON.stringify({videoDetails:pr.videoDetails,streamingData:pr.streamingData,captions:pr.captions,playabilityStatus:pr.playabilityStatus});}catch(e){}
+}
+}catch(e){}
+if(!out.v){try{var vs=document.querySelectorAll('video');for(var i=0;i<vs.length;i++){
+var s='';try{s=vs[i].currentSrc||vs[i].src||'';}catch(e){}
+if(s&&s.indexOf('videoplayback')>=0){out.v=s;break;}
+var ss=vs[i].querySelectorAll?vs[i].querySelectorAll('source'):[];for(var j=0;j<ss.length;j++){
+var q='';try{q=ss[j].src||ss[j].getAttribute('src')||'';}catch(e){}
+if(q&&q.indexOf('videoplayback')>=0){out.v=q;break;}}
+if(out.v)break;}}catch(e){}}
+if(!out.v){try{var es=performance.getEntriesByType('resource');for(var k=es.length-1;k>=0;k--){
+var nm=es[k].name||'';if(nm.indexOf('googlevideo.com/videoplayback')>=0){out.v=nm;break;}}}catch(e){}}
+if(!out.title){try{out.title=document.title||'';}catch(e){}}
+return JSON.stringify(out);
+})();`;
+/**
+ * r612：把 r611 hook 缓存的 WebM 分片分批取回。每片转 base64，带 m(轨 mimeType) 供分轨落盘。
+ * 游标放 window.__sabDrainIdx，多次调用逐批推进；done=1 表示已取完；total 为分片总数。
+ * 每次至多取 40 片（约 1.8MB 原始 → 2.4MB base64），控制单次 runJavaScript 回传体积。
+ */
+const YT_SABR_DRAIN_SCRIPT: string = `(function(){
+/* r615：每轮把当前缓存的全部分片取走并清空缓存（取走即 splice），
+   避免长视频几千片撑爆 JS 数组和单次 JSON 回传体积。gtotal 是累计取走片数，
+   remaining=0 表示当前无新片（不代表视频结束，播放推进后还会有新片进来）。 */
+var o={gtotal:0,remaining:0,parts:[]};
+try{
+var p=window.__mseProbe;
+if(!p||!p.chunks){return JSON.stringify(o);}
+var chunks=p.chunks;
+o.gtotal=window.__sabGTotal||0;
+var batch=chunks.splice(0,chunks.length);
+for(var k=0;k<batch.length;k++){
+var it=batch[k];
+var b='';
+try{
+var u=it.b;var CH=0x8000;
+for(var z=0;z<u.length;z+=CH){
+/* r614：u 是普通数组（非 Uint8Array），没有 subarray，必须用 slice。 */
+b+=String.fromCharCode.apply(null,u.slice(z,z+CH));
+}
+b=btoa(b);
+}catch(e){b='';}
+o.parts.push({t:it.t||'t0',m:it.m||'',b:b});
+}
+window.__sabGTotal=(window.__sabGTotal||0)+batch.length;
+o.gtotal=window.__sabGTotal;
+o.remaining=chunks.length;
+}catch(e){}
+return JSON.stringify(o);
+})();`;
 /**
  * r338：cleanapi 详情请求用的桌面 Chrome UA（与 ShareParser 的 DESKTOP_UA
  * 同串；r336 探针阶段曾借它加载主站，探针已撤、常量留给 cleanapi 用）。
@@ -1561,6 +1779,8 @@ export struct ShareParseDialog {
   registerXhsWebExtractor: (fn: (url: string) => Promise<ShareParseResult>) => void = () => {};
   /** r506：HomeTab 在弹窗打开时把推特 Web 提取函数注册进来（syndication 落墓碑 / 404 时兜底用） */
   registerTwWebExtractor: (fn: (url: string) => Promise<ShareParseResult>) => void = () => {};
+  /** r605：HomeTab 把 YouTube 年龄门 Web 提取函数注册进来（HTTP 轨失败时兜底，带浏览器登录态） */
+  registerYtWebExtractor: (fn: (url: string) => Promise<ShareParseResult>) => void = () => {};
   onDismiss: () => void = () => {};
   @State localText: string = '';
   /** r505：本次打开是否已发起剪贴板预填（只发起一次；r507 起首次读空内部重试一次，见 prefillFromClipboard） */
@@ -1716,6 +1936,62 @@ export struct ShareParseDialog {
   private twBestResult: ShareParseResult | null = null;
   /** 上限按最佳快照收尾时置真（settle 日志打 best=1） */
   private twSettleBest: boolean = false;
+  // ---- r605 YouTube 年龄门 Web 轨状态（与前四轨共用同一 Web / 控制器，同一时刻只一轨在跑） ----
+  private ytSettled: boolean = true;
+  private ytResolve: ((r: ShareParseResult) => void) | null = null;
+  private ytReject: ((e: Error) => void) | null = null;
+  private ytStartAt: number = 0;
+  private ytTargetUrl: string = '';
+  private ytLoadIssued: boolean = false;
+  private ytReloadIssued: boolean = false;
+  private ytPollTimer: number = -1;
+  private ytDeadlineTimer: number = -1;
+  private ytPollCount: number = 0;
+  private ytSawData: boolean = false;
+  private ytHitLogged: boolean = false;
+  /** r611：MSE 探针日志节流——分片数变化时打一行，避免每轮刷屏 */
+  private ytMseLoggedN: number = -1;
+  /** r612：SABR 分片录制状态。cap>=阈值时把分片取回落盘，验证拼接合法性（不登记相册） */
+  private ytSabrRecording: boolean = false;
+  private ytSabrDrained: boolean = false;
+  /** r618：一旦见过 MSE 分片就锁定 SABR 场景（持久，跨轮），封死 video-src 抢跑 */
+  private ytSawMse: boolean = false;
+  private ytSabrVideoPath: string = '';
+  private ytSabrAudioPath: string = '';
+  private ytSabrChunkTotal: number = 0;
+  private ytSabrFileFd: number = -1;
+  private ytSabrPass: number = 0;
+  // ---- r615：边播边录到片尾的增量录制状态 ----
+  /** 增量录制：各轨的持久 fd / 累计字节 / 路径；边播边追加，播完再合成 */
+  private ytSabrTrackFds: Map<string, number> = new Map<string, number>();
+  private ytSabrTrackBytes: Map<string, number> = new Map<string, number>();
+  private ytSabrTrackPaths: Map<string, string> = new Map<string, string>();
+  /** 已 drain 的分片序号游标（JS 侧 __sabDrainIdx 的端侧镜像，防重复追加） */
+  private ytSabrDrainIdx: number = 0;
+  /** r615：增量 drain 防重入（async 未被 poll await，700ms 一轮可能重叠） */
+  private ytSabrDraining: boolean = false;
+  /** 播放进度：上次分片数、连续无增长轮数、录制开始时刻、上次进度日志时刻 */
+  private ytSabrLastCap: number = 0;
+  private ytSabrStallRounds: number = 0;
+  private ytSabrRecStart: number = 0;
+  private ytSabrLastProgressLog: number = 0;
+  /** 视频总时长(秒)/当前进度(秒)，来自 <video>，用于判定片尾 */
+  private ytVideoDuration: number = 0;
+  private ytVideoCurrent: number = 0;
+  private ytVideoEnded: boolean = false;
+  /** r616：cur 推进检测——分片停滞但 cur 仍在涨 = 播放器在消化缓冲，SABR 稍后会补片，不该判 stalled */
+  private ytLastCur: number = 0;
+  private ytCurStallRounds: number = 0;
+  /** r620：seek 驱动累计次数，来自注入脚本 window.__sabSeekCount */
+  private ytSabrSeekCount: number = 0;
+  /** r621：SABR 网络诊断——播放器向端点发出的 XHR/fetch 次数与最近时刻 */
+  private ytSabNetXhr: number = 0;
+  private ytSabNetFetch: number = 0;
+  private ytSabNetLastXhr: number = 0;
+  private ytSabNetHost: string = '';
+  private ytSabNetDiag: string = '';
+  private ytVideoHint: string = '';
+  private ytVideoPaused: boolean = true;
   /**
    * r499：实况 / 混合笔记待组装的视频直链——视频已命中但同轮还有静图
    * （kept>=2，或 kept==1 且与 poster 不同源判真照片）时先记在这里，
@@ -1751,6 +2027,7 @@ export struct ShareParseDialog {
     this.registerWebExtractor((url: string): Promise<ShareParseResult> => this.extractDouyinViaWeb(url));
     this.registerXhsWebExtractor((url: string): Promise<ShareParseResult> => this.extractXhsViaWeb(url));
     this.registerTwWebExtractor((url: string): Promise<ShareParseResult> => this.extractTwViaWeb(url));
+    this.registerYtWebExtractor((url: string): Promise<ShareParseResult> => this.extractYtViaWeb(url));
     // r491：调用方给了预填文案（外部分享）就直接用，不读剪贴板
     if (this.initialText.length > 0) {
       this.localText = this.initialText;
@@ -1846,6 +2123,9 @@ export struct ShareParseDialog {
     }
     if (!this.twSettled) {
       this.settleTwWeb(null, new Error(''), 'dialog-closed');
+    }
+    if (!this.ytSettled) {
+      this.settleYtWeb(null, new Error(''), 'dialog-closed');
     }
     this.onDismiss();
   }
@@ -2741,6 +3021,630 @@ export struct ShareParseDialog {
     }
   }
 
+  // ==================== r605 YouTube 年龄门 Web 轨（带浏览器登录态） ====================
+
+  /** r605：YouTube 登录态提取入口。加载 watch 页，注入轮询脚本读 ytInitialPlayerResponse。 */
+  private extractYtViaWeb(url: string): Promise<ShareParseResult> {
+    return new Promise<ShareParseResult>((resolve, reject) => {
+      this.ytResolve = resolve;
+      this.ytReject = reject;
+      this.ytSettled = false;
+      this.ytStartAt = Date.now();
+      this.ytTargetUrl = url;
+      this.ytLoadIssued = false;
+      this.ytReloadIssued = false;
+      this.ytPollCount = 0;
+      this.ytSawData = false;
+      this.ytHitLogged = false;
+      this.ytMseLoggedN = -1;
+      this.ytSabrRecording = false;
+      this.ytSabrDrained = false;
+      this.ytSawMse = false;
+      this.ytSabrVideoPath = '';
+      this.ytSabrAudioPath = '';
+      this.ytSabrChunkTotal = 0;
+      this.ytSabrFileFd = -1;
+      this.ytSabrPass = 0;
+      // r615：增量录制状态复位
+      this.ytSabrTrackFds.clear();
+      this.ytSabrTrackBytes.clear();
+      this.ytSabrTrackPaths.clear();
+      this.ytSabrDrainIdx = 0;
+      this.ytSabrLastCap = 0;
+      this.ytSabrStallRounds = 0;
+      this.ytSabrRecStart = 0;
+      this.ytSabrLastProgressLog = 0;
+      this.ytVideoDuration = 0;
+      this.ytVideoCurrent = 0;
+      this.ytVideoEnded = false;
+      this.ytLastCur = 0;
+      this.ytCurStallRounds = 0;
+      this.ytSabrSeekCount = 0;
+      try {
+        // r615：默认不开驱动；判定为 SABR 录制后由 pollYtWeb 置 __sabDrive=1
+        // r620：复位 seek 驱动状态
+        this.webController.runJavaScript('try{window.__sabDrainIdx=0;window.__sabDrive=0;window.__sabLastCur=-1;window.__sabStallTicks=0;window.__sabSeekCount=0;window.__sabSeekStep=5;window.__sabNetProbe=null;window.__sabKeepAlive=0;if(window.__sabKA){clearInterval(window.__sabKA);window.__sabKA=0;}}catch(e){}');
+      } catch (e) {
+        // 控制器未挂载，忽略
+      }
+      try {
+        this.webController.setCustomUserAgent(YT_WEB_UA);
+      } catch (e) {
+        // 控制器未挂载时抛，忽略（挂载回调会补发导航）
+      }
+      logInfo(`ShareParseWeb yt start url=${url}`);
+      this.tryStartYtLoad();
+      // 页面自身 pageEnd 会触发一轮轮询；这里加定时兜底，防 pageEnd 早于脚本数据就绪
+      this.ytPollTimer = setInterval(() => {
+        this.pollYtWeb();
+      }, 700);
+      this.ytDeadlineTimer = setTimeout(() => {
+        if (!this.ytSettled) {
+          // r615/r616：边播边录中、或已进入收尾合成入库（drained）时，20s deadline 都不收尾。
+          // 完整录制状态机全权负责 finish，避免录到一半被 stop，也避免异步 FFmpeg 合成+相册
+          // 登记期间（可达数秒）被误判 timeout、弹出「解析失败」——文件其实正在入库。
+          if (this.ytSabrRecording || this.ytSabrDrained) {
+            logInfo(`ShareParseWeb yt deadline 到达但 SABR 处理中(rec=${this.ytSabrRecording} drained=${this.ytSabrDrained})，交给状态机收尾`);
+            return;
+          }
+          this.logYtHit(this.ytSawData ? 'no-url' : 'no-render');
+          this.settleYtWeb(null, new Error(YT_WEB_FAIL_MESSAGE), 'timeout');
+        }
+      }, 20000);
+    });
+  }
+
+  /** r605：控制器挂上后才真发导航（与其余三轨同构） */
+  private tryStartYtLoad(): void {
+    if (this.ytSettled || this.ytLoadIssued || this.ytTargetUrl.length === 0) {
+      return;
+    }
+    try {
+      this.webController.loadUrl(this.ytTargetUrl);
+      this.ytLoadIssued = true;
+      logInfo('ShareParseWeb yt loadUrl issued');
+    } catch (e) {
+      // 控制器未挂载时抛，onControllerAttached 会再调本函数
+    }
+  }
+
+  /** r605：定性行——每轨只落一行 */
+  private logYtHit(kind: string): void {
+    if (this.ytHitLogged) {
+      return;
+    }
+    this.ytHitLogged = true;
+    logWarn(`ShareParse yt web hit=${kind} polls=${this.ytPollCount}`);
+  }
+
+  /** r605：YouTube Web 收尾（只生效一次） */
+  private settleYtWeb(result: ShareParseResult | null, error: Error | null, reason: string): void {
+    if (this.ytSettled) {
+      return;
+    }
+    this.ytSettled = true;
+    const elapsed: number = this.ytStartAt > 0 ? Date.now() - this.ytStartAt : 0;
+    logInfo(`ShareParseWeb yt settle reason=${reason} elapsed=${elapsed}ms polls=${this.ytPollCount}`);
+    if (this.ytPollTimer >= 0) {
+      clearInterval(this.ytPollTimer);
+      this.ytPollTimer = -1;
+    }
+    if (this.ytDeadlineTimer >= 0) {
+      clearTimeout(this.ytDeadlineTimer);
+      this.ytDeadlineTimer = -1;
+    }
+    // r626：任何收尾路径（含 timeout / dialog-closed / blocked-login 等提前收尾）
+    // 都清一次 WebView 内的 keepalive 定时器。webController 是四平台共用、靠
+    // loadUrl 复用的同一实例，stop() 未必销毁页面上下文，__sabKA 会在同页空转
+    // 直到下次导航。幂等操作，正常合成路径（已清过一次）重复清无害。
+    try {
+      this.webController.runJavaScript('try{window.__sabDrive=0;window.__sabKeepAlive=0;if(window.__sabKA){clearInterval(window.__sabKA);window.__sabKA=0;}}catch(e){}');
+    } catch (e) {
+      // 控制器未挂载，忽略
+    }
+    const res: ((r: ShareParseResult) => void) | null = this.ytResolve;
+    const rej: ((e: Error) => void) | null = this.ytReject;
+    this.ytResolve = null;
+    this.ytReject = null;
+    try {
+      this.webController.stop();
+    } catch (e) {
+      // 控制器没挂上时抛，忽略
+    }
+    if (result !== null && res !== null) {
+      // r607：年龄门视频的 googlevideo 直链绑定登录会话，必须带 WebView 里的 YouTube Cookie
+      // 否则 aria2 匿名请求被 googlevideo 拒绝、只回几十字节的错误体（真机 31B）。
+      // 这里从 WebCookieManager 现读 youtube 登录态 Cookie，写进每个候选供下载器透传。
+      try {
+        let ytCookies: string = webview.WebCookieManager.fetchCookieSync('https://www.youtube.com/');
+        if (ytCookies.length === 0) {
+          ytCookies = webview.WebCookieManager.fetchCookieSync('https://m.youtube.com/');
+        }
+        if (ytCookies.length > 0) {
+          for (let i = 0; i < result.candidates.length; i++) {
+            result.candidates[i].cookies = ytCookies;
+          }
+          logInfo(`ShareParseWeb yt 附登录 Cookie 长度=${ytCookies.length} 候选=${result.candidates.length}`);
+        } else {
+          logWarn('ShareParseWeb yt 未读到 YouTube 登录 Cookie，直链可能鉴权失败');
+        }
+      } catch (e) {
+        logWarn('ShareParseWeb yt 读 Cookie 失败，直链按匿名下载');
+      }
+      res(result);
+    } else if (rej !== null) {
+      rej(error !== null ? error : new Error(YT_WEB_FAIL_MESSAGE));
+    }
+  }
+
+  /** r605：一轮 YouTube 播放器数据轮询。pr 命中→组装；否则用 <video>/perf 明文直链兜底。 */
+  private pollYtWeb(): void {
+    if (this.ytSettled) {
+      return;
+    }
+    try {
+      this.webController.runJavaScript(YT_POLL_SCRIPT).then((raw: string) => {
+        if (this.ytSettled) {
+          return;
+        }
+        let payload: string = raw ?? '';
+        // ArkWeb 把字符串结果再包一层引号，按老办法解包
+        if (payload.startsWith('"')) {
+          try {
+            payload = JSON.parse(payload) as string;
+          } catch (e) {
+            payload = '';
+          }
+        }
+        if (payload.length === 0) {
+          return;
+        }
+        const obj: Object | null = (() => {
+          try {
+            return JSON.parse(payload) as Object;
+          } catch (e) {
+            return null;
+          }
+        })();
+        const d: Record<string, Object> | null = obj !== null ? spRecOf(obj) : null;
+        if (d === null) {
+          return;
+        }
+        this.ytPollCount++;
+        const pr: string = typeof d['pr'] === 'string' ? d['pr'] as string : '';
+        const v: string = typeof d['v'] === 'string' ? d['v'] as string : '';
+        const titleText: string = typeof d['title'] === 'string' ? d['title'] as string : '';
+        const status: string = typeof d['status'] === 'string' ? d['status'] as string : '';
+        // r618：SABR/MSE 场景标记。播放器一旦走 SourceBuffer.appendBuffer，
+        // 就说明是自适应流，<video>.currentSrc / playerResponse 里的 googlevideo 地址
+        // 都是 SABR 协商端点，GET 只会回 31B sabr.malformed_config，绝不能当直链 settle。
+        let sabrScene: boolean = false;
+        // r615：读 <video> 进度，判定「录到片尾」
+        try {
+          this.ytVideoDuration = typeof d['dur'] === 'number' ? d['dur'] as number : 0;
+          this.ytVideoCurrent = typeof d['cur'] === 'number' ? d['cur'] as number : 0;
+          this.ytVideoEnded = d['ended'] === 1;
+          this.ytVideoPaused = d['paused'] === 1;
+          const hintRaw: string = typeof d['hint'] === 'string' ? d['hint'] as string : '';
+          if (hintRaw.length > 0) {
+            this.ytVideoHint = hintRaw;
+          }
+          // r620：读 seek 驱动累计次数（注入脚本每轮回传）
+          const seekN: number = typeof d['seek'] === 'number' ? d['seek'] as number : -1;
+          if (seekN >= 0) {
+            this.ytSabrSeekCount = seekN;
+          }
+        } catch (e) {}
+        // r621：读 SABR 网络诊断——判断「分片冻结」时客户端是否还在发请求
+        try {
+          const netRaw: string = typeof d['net'] === 'string' ? d['net'] as string : '';
+          if (netRaw.length > 0) {
+            const no: Object | null = JSON.parse(netRaw) as Object;
+            if (no !== null) {
+              const nrec: Record<string, Object> = no as Record<string, Object>;
+              this.ytSabNetXhr = typeof nrec['x'] === 'number' ? nrec['x'] as number : 0;
+              this.ytSabNetFetch = typeof nrec['f'] === 'number' ? nrec['f'] as number : 0;
+              this.ytSabNetLastXhr = typeof nrec['lx'] === 'number' ? nrec['lx'] as number : 0;
+              const nh: string = typeof nrec['h'] === 'string' ? nrec['h'] as string : '';
+              if (nh.length > 0 && this.ytSabNetHost.length === 0) {
+                this.ytSabNetHost = nh;
+                logInfo(`ShareParseWeb yt SABR网络端点 host=${nh} sample=${typeof nrec['s'] === 'string' ? nrec['s'] as string : ''}`);
+              }
+              // r622：详细抓包诊断（XHR/fetch 的 method/path/status/响应魔数）
+              this.ytSabNetDiag = `XHR[${nrec['xm'] || '-'} ${nrec['xp'] || '-'} st=${nrec['xs'] || 0} body=${nrec['bl'] || 0} resp=${nrec['rl'] || 0} head=${nrec['rh'] || '-'}] FETCH[${nrec['fm'] || '-'} ${nrec['fp'] || '-'} st=${nrec['fst'] || 0} ct=${nrec['fc'] || '-'} body=${nrec['fb'] || 0}] s=${typeof nrec['fsample'] === 'string' && (nrec['fsample'] as string).length > 0 ? nrec['fsample'] as string : (typeof nrec['s'] === 'string' ? nrec['s'] as string : '-')}`;
+            }
+          }
+        } catch (e) {}
+        // r611/r612/r615：MSE 分片探针 + 边播边录状态机。
+        const mseRaw: string = typeof d['mse'] === 'string' ? d['mse'] as string : '';
+        if (mseRaw.length > 0) {
+          const mseObj: Object | null = (() => {
+            try { return JSON.parse(mseRaw) as Object; } catch (e) { return null; }
+          })();
+          if (mseObj !== null) {
+            const mse: Record<string, Object> = mseObj as Record<string, Object>;
+            const n: number = typeof mse['n'] === 'number' ? mse['n'] as number : 0;
+            const cap: number = typeof mse['cap'] === 'number' ? mse['cap'] as number : 0;
+            // r618：只要探针看到分片（n>0），即确认播放器在走 MSE 自适应流 ——
+            // 这条视频不存在可直接 GET 的 progressive 直链，video-src 都是 SABR 协商端点。
+            // 写入持久字段，后续即使某轮探针数据缺失也不会漏判。
+            if (n > 0) {
+              sabrScene = true;
+              this.ytSawMse = true;
+            }
+            if (n > 0 && n !== this.ytMseLoggedN) {
+              this.ytMseLoggedN = n;
+              const bytes: number = typeof mse['bytes'] === 'number' ? mse['bytes'] as number : 0;
+              logInfo(`ShareParseWeb yt MSE探针 n=${n} bytes=${bytes} cap=${cap} tracks=${JSON.stringify(mse['tracks'])} heads=${JSON.stringify(mse['heads'])}`);
+            }
+            // r618：阈值 8→4 —— 分片节奏慢时 video-src 会在 cap<8 时抢跑 settle，
+            // 把 SABR 端点当直链交出去（31B malformed_config）。降到 4 让录制尽早启动。
+            if (cap >= 4 && !this.ytSabrRecording && !this.ytSabrDrained) {
+              this.ytSabrRecording = true;
+              this.ytSabrChunkTotal = cap;
+              this.ytSabrRecStart = Date.now();
+              this.ytSabrLastCap = cap;
+              this.ytSabrStallRounds = 0;
+              try { this.webController.runJavaScript('try{window.__sabDrive=1;}catch(e){}'); } catch (e) {}
+              logInfo(`ShareParseWeb yt SABR增量录制启动 cap=${cap} —— 静音4x播放边播边录`);
+              // 首轮先建轨文件并落已有的分片
+              this.sabrIncrementalDrain();
+            } else if (this.ytSabrRecording) {
+              // r615：后续每轮增量 drain 新分片，并推进收尾判定
+              this.sabrIncrementalDrain();
+              if (cap <= this.ytSabrLastCap) {
+                this.ytSabrStallRounds++;
+              } else {
+                this.ytSabrStallRounds = 0;
+              }
+              this.ytSabrLastCap = cap;
+              this.sabrMaybeFinalize(titleText);
+            }
+          }
+        }
+        // r612/r615：录制/落盘期间不 settle（否则 stop() 会中断分片 append 与 drain）
+        if (this.ytSabrRecording || this.ytSabrDrained) {
+          return;
+        }
+        // r618：SABR 场景（已看到 MSE 分片）下，pr / video-src 里的 googlevideo
+        // 地址是 SABR 协商端点，GET 只会回 31B malformed_config。此时绝不能当直链
+        // settle，只能靠录制状态机收尾。若录制尚未启动（cap 还太小），继续等下一轮分片。
+        if (sabrScene || this.ytSawMse) {
+          return;
+        }
+        if (pr.length > 0) {
+          this.ytSawData = true;
+          try {
+            const result: ShareParseResult = ShareParser.youtubeWebResultFromJson(pr);
+            this.logYtHit('player-response');
+            this.settleYtWeb(result, null, 'success-player');
+            return;
+          } catch (e) {
+            // pr 拿到但组装失败（可能无直链/SABR）——落到下面的明文直链兜底，不急收尾
+          }
+        }
+        if (v.length > 0) {
+          try {
+            const result: ShareParseResult = ShareParser.youtubeWebDirectResult(v, titleText);
+            this.logYtHit('video-src');
+            this.settleYtWeb(result, null, 'success-video-src');
+            return;
+          } catch (e) {
+            // 明文地址不合法，继续等下一轮
+          }
+        }
+        // status 明确是年龄门/登录墙且长时间无数据：提前给引导文案（连 5 轮）
+        if ((status === 'LOGIN_REQUIRED' || status === 'UNPLAYABLE') && this.ytPollCount >= 8) {
+          this.logYtHit('login-required');
+          this.settleYtWeb(null, new Error('该视频需要登录 YouTube 且账号已通过年龄验证——请先在浏览页签登录后再重试'), 'blocked-login');
+        }
+      }).catch((e: Error) => {
+        // 轮询脚本执行失败（页面导航中）忽略，等下一轮或截止
+      });
+    } catch (e) {
+      // runJavaScript 抛（页面未就绪）忽略
+    }
+  }
+
+  /**
+   * r615：增量 drain——把 JS 侧当前缓存的全部分片取回，按轨追加到持久 fd。
+   * 由 pollYtWeb 每轮（700ms）调用，边播边落盘；不 close fd、不合成了结。
+   * 音频/视频分轨靠 SourceBuffer 实例的轨 id（t0/t1），不依赖读不到的 mimeType。
+   */
+  private async sabrIncrementalDrain(): Promise<void> {
+    const tag: string = 'ShareParseWeb yt SABR';
+    if (this.ytSabrDraining) {
+      return;
+    }
+    this.ytSabrDraining = true;
+    let raw: string = '';
+    try {
+      raw = await this.webController.runJavaScript(YT_SABR_DRAIN_SCRIPT);
+    } catch (e) {
+      this.ytSabrDraining = false;
+      return; // 导航中/控制器暂不可用，下一轮再取
+    }
+    this.ytSabrDraining = false;
+    let payload: string = raw ?? '';
+    if (payload.startsWith('"')) {
+      try { payload = JSON.parse(payload) as string; } catch (e) { return; }
+    }
+    if (payload.length === 0) {
+      return;
+    }
+    const obj: Object | null = (() => {
+      try { return JSON.parse(payload) as Object; } catch (e) { return null; }
+    })();
+    if (obj === null) {
+      return;
+    }
+    const d: Record<string, Object> = obj as Record<string, Object>;
+    const parts: Object[] | null = spArrOf(d['parts']);
+    if (parts === null || parts.length === 0) {
+      return;
+    }
+    try {
+      const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+      const baseDir: string = ctx.filesDir;
+      const stamp: number = this.ytSabrRecStart > 0 ? this.ytSabrRecStart : Date.now();
+      let added: number = 0;
+      for (let i: number = 0; i < parts.length; i++) {
+        const part: Record<string, Object> = parts[i] as Record<string, Object>;
+        const mime: string = typeof part['m'] === 'string' ? part['m'] as string : '';
+        const b64: string = typeof part['b'] === 'string' ? part['b'] as string : '';
+        let tk: string = typeof part['t'] === 'string' ? part['t'] as string : '';
+        if (b64.length === 0) {
+          continue;
+        }
+        let bytes: Uint8Array;
+        try {
+          bytes = new util.Base64Helper().decodeSync(b64);
+        } catch (e) {
+          continue;
+        }
+        if (bytes.byteLength === 0) {
+          continue;
+        }
+        if (tk.length === 0) {
+          tk = mime.indexOf('audio') >= 0 ? 'ta' : 'tv';
+        }
+        if (!this.ytSabrTrackFds.has(tk)) {
+          const p: string = `${baseDir}/sabr_${stamp}_${tk}.webm`;
+          this.ytSabrTrackFds.set(tk, fs.openSync(p,
+            fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC).fd);
+          this.ytSabrTrackPaths.set(tk, p);
+          this.ytSabrTrackBytes.set(tk, 0);
+        }
+        const cur: number = this.ytSabrTrackBytes.get(tk) as number;
+        try {
+          fs.writeSync(this.ytSabrTrackFds.get(tk) as number, bytes.buffer, { offset: cur });
+          this.ytSabrTrackBytes.set(tk, cur + bytes.byteLength);
+          added += bytes.byteLength;
+        } catch (e) {
+          logWarn(`${tag} 追加写盘失败 tk=${tk}: ${(e as Error).message}`);
+        }
+      }
+      const gtotal: number = typeof d['gtotal'] === 'number' ? d['gtotal'] as number : 0;
+      this.ytSabrDrainIdx = gtotal;
+      if (added > 0) {
+        logInfo(`${tag} 增量落盘 +${added}B 累计片=${gtotal} 轨字节=${JSON.stringify(Array.from(this.ytSabrTrackBytes.entries()))}`);
+      }
+    } catch (e) {
+      logWarn(`${tag} 增量落盘异常: ${(e as Error).message}`);
+    }
+  }
+
+  /**
+   * r615：录制收尾判定。满足任一条件就 finalize：
+   *   ① video.ended 或 currentTime>=duration-1（播到片尾）
+   *   ② 分片连续 8 轮(约5.6s)无新增且已录够 2MB（播放卡住但已有大量内容）
+   *   ③ 录制总时长超过 6 分钟（硬上限，防无限挂）
+   * 每 2 秒打一行进度日志。
+   */
+  private sabrMaybeFinalize(titleText: string): void {
+    if (!this.ytSabrRecording || this.ytSabrDrained) {
+      return;
+    }
+    const now: number = Date.now();
+    const elapsedSec: number = (now - this.ytSabrRecStart) / 1000;
+    let totalBytes: number = 0;
+    this.ytSabrTrackBytes.forEach((b: number) => { totalBytes += b; });
+    // r616：cur 推进检测——分片停滞时若 cur 仍在涨，说明播放器在消化已缓冲分片，
+    // SABR 会在缓冲见底时再请求新分片；只有「分片停 + cur 也停」才算真卡死。
+    if (this.ytVideoCurrent > this.ytLastCur + 0.15) {
+      this.ytCurStallRounds = 0;
+    } else {
+      this.ytCurStallRounds++;
+    }
+    this.ytLastCur = this.ytVideoCurrent;
+    // r621：网络活动判定——最近 8 秒内 SABR 端点仍有 XHR 请求 = 客户端还在积极拉流。
+    const netIdleMs: number = this.ytSabNetLastXhr > 0 ? (now - this.ytSabNetLastXhr) : 999999;
+    const netActive: boolean = netIdleMs < 8000;
+    // 进度日志节流（每 2s）
+    if (now - this.ytSabrLastProgressLog > 2000) {
+      this.ytSabrLastProgressLog = now;
+      logInfo(`ShareParseWeb yt SABR录制进度 elapsed=${elapsedSec.toFixed(0)}s cur=${this.ytVideoCurrent.toFixed(1)}/${this.ytVideoDuration.toFixed(1)}s ended=${this.ytVideoEnded} paused=${this.ytVideoPaused} hint=${this.ytVideoHint} 分片=${this.ytSabrDrainIdx} 字节=${totalBytes}B 分片停滞=${this.ytSabrStallRounds} cur停滞=${this.ytCurStallRounds} net[x=${this.ytSabNetXhr} f=${this.ytSabNetFetch} idle=${(netIdleMs / 1000).toFixed(0)}s ${netActive ? 'ACTIVE' : 'IDLE'}]`);
+    }
+    const reachedEnd: boolean = this.ytVideoEnded ||
+      (this.ytVideoDuration > 0 && this.ytVideoCurrent >= this.ytVideoDuration - 1);
+    // r621：真卡死判定——分片停 12 轮 + cur 停 6 轮 + 有内容 + 网络也停摆(netIdle>=8s)。
+    // 只要客户端还在发 XHR（netActive），就绝不判卡死：SABR 是「请求一批→消化→再请求」，
+    // 60s 处分片冻结但客户端仍在请求时，应继续等待下一批，而不是收尾。
+    const stalled: boolean = this.ytSabrStallRounds >= 12 &&
+      this.ytCurStallRounds >= 6 && totalBytes > 2 * 1024 * 1024 && !netActive;
+    // r616：硬上限从 6 分钟提到 12 分钟——650s 视频 4x 播放约 163s，但 SABR 分片
+    // 是「缓冲一批→消化→再请求」节奏，实际耗时可能远超 163s，6 分钟太紧。
+    const timeout: boolean = elapsedSec >= 720;
+    // r622：分片停滞达阈值时打一次完整抓包诊断——定位「fetch 一直涨但分片不进」的真因
+    if (this.ytSabrStallRounds === 12 && this.ytSabNetDiag.length > 0) {
+      logInfo(`ShareParseWeb yt SABR抓包诊断 paused=${this.ytVideoPaused} hint=${this.ytVideoHint} ${this.ytSabNetDiag}`);
+    }
+    if (reachedEnd || stalled || timeout) {
+      logInfo(`ShareParseWeb yt SABR录制收尾 reason=${reachedEnd ? 'video-ended' : (stalled ? 'stalled' : 'timeout')} elapsed=${elapsedSec.toFixed(0)}s cur=${this.ytVideoCurrent.toFixed(1)}/${this.ytVideoDuration.toFixed(1)}s 字节=${totalBytes}B 分片停滞=${this.ytSabrStallRounds} cur停滞=${this.ytCurStallRounds} net[x=${this.ytSabNetXhr} idle=${(netIdleMs / 1000).toFixed(0)}s]`);
+      try { this.webController.runJavaScript('try{window.__sabDrive=0;}catch(e){}'); } catch (e) {}
+      this.sabrFinalize(titleText);
+    }
+  }
+
+  /**
+   * r615：合成并入库——关闭轨 fd → FFmpeg 合成 mp4 → 拷到公共下载目录 →
+   * 登记相册 → 建 COMPLETED 任务 → settle 成功（用户能在下载列表与相册看到）。
+   */
+  private async sabrFinalize(titleText: string): Promise<void> {
+    const tag: string = 'ShareParseWeb yt SABR';
+    this.ytSabrRecording = false;
+    this.ytSabrDrained = true;
+    // r619：转码前必须先停掉 WebView 里的播放器。收尾只置了 __sabDrive=0（停分片请求），
+    // 但 <video> 仍在 MSE 解码 VP9；此时系统 AVTranscoder 又要解 VP9+编 H264，
+    // 两个视频解码任务并发把 mediaserver 搞崩（Service Died: mediaserver died）。
+    // 先 pause + 清 src + load() 释放解码器，再留给 mediaserver 一点回收时间。
+    try {
+      this.webController.runJavaScript('try{window.__sabDrive=0;if(window.__sabKA){clearInterval(window.__sabKA);window.__sabKA=0;}var v=document.querySelector("video");' +
+        'if(v){try{v.pause();}catch(e){}try{v.removeAttribute("src");v.load();}catch(e){}}}catch(e){}');
+      logInfo(`${tag} 转码前已暂停 WebView 播放器，释放 mediaserver 解码器`);
+    } catch (e) {
+      // 控制器暂不可用，忽略
+    }
+    await new Promise<void>((resolve: (v: void) => void): void => { setTimeout(resolve, 700); });
+    // 1) 关所有轨 fd
+    this.ytSabrTrackFds.forEach((fd: number) => {
+      try { fs.closeSync(fd); } catch (e) {}
+    });
+    this.ytSabrTrackFds.clear();
+    this.ytSabrFileFd = -1;
+    const trackKeys: string[] = Array.from(this.ytSabrTrackPaths.keys());
+    // 按字节排序定主轨（视频）/辅轨（音频）
+    const sorted: string[] = trackKeys.slice().sort((a: string, b: string) =>
+      (this.ytSabrTrackBytes.get(b) as number) - (this.ytSabrTrackBytes.get(a) as number));
+    let detail: string = '';
+    for (const tk of trackKeys) {
+      detail += `${tk}=${this.ytSabrTrackBytes.get(tk)}B(魔数${this.readHeadHex(this.ytSabrTrackPaths.get(tk) as string, 4)}) `;
+    }
+    logInfo(`${tag} 全片落盘完成 分轨[${detail}]`);
+    // r617：分片是 WebM(VP9 视频 + Opus 音频)。r615/616 把 VP9/Opus 用 -c copy
+    // 塞进 MP4，magic 虽是 ftyp 但鸿蒙系统播放器完全打不开（codec 与容器不匹配）。
+    // 正解：FFmpeg 先 merge 成 .webm（VP9/Opus 在 MKV 容器天然合法），再用系统
+    // AVTranscoder 重编码成 H264/AAC MP4（精简版 FFmpeg 没有视频 encoder，转不了）。
+    let finalPath: string = '';
+    let finalExt: string = '.mp4';
+    try {
+      const bigTk: string = sorted.length > 0 ? sorted[0] : '';
+      const smallTk: string = sorted.length > 1 ? sorted[1] : '';
+      const bigBytes: number = bigTk.length > 0 ? (this.ytSabrTrackBytes.get(bigTk) as number) : 0;
+      const smallBytes: number = smallTk.length > 0 ? (this.ytSabrTrackBytes.get(smallTk) as number) : 0;
+      const bigPath: string = bigTk.length > 0 ? (this.ytSabrTrackPaths.get(bigTk) as string) : '';
+      const smallPath: string = smallTk.length > 0 ? (this.ytSabrTrackPaths.get(smallTk) as string) : '';
+      const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+      const stamp: number = this.ytSabrRecStart > 0 ? this.ytSabrRecStart : Date.now();
+      // 1) FFmpeg 流复制合成 webm（合法容器，不塞进 MP4）
+      let webmPath: string = '';
+      if (bigBytes > 4096 && smallBytes > 4096) {
+        webmPath = `${ctx.filesDir}/sabr_${stamp}.merged.webm`;
+        logInfo(`${tag} 双轨合成 merge(${bigTk},${smallTk})->webm`);
+        await MediaConverter.mergeAudioVideo(bigPath, smallPath, webmPath);
+      } else if (bigBytes > 4096) {
+        webmPath = bigPath; // 单轨本身就是合法 webm，直接用
+        logInfo(`${tag} 单轨使用 webm(${bigTk})`);
+      }
+      if (webmPath.length === 0) {
+        throw new Error('分片不足，无法合成');
+      }
+      let webmSize: number = 0;
+      try { webmSize = fs.statSync(webmPath).size; } catch (e) { webmSize = 0; }
+      logInfo(`${tag} webm合成完成 size=${webmSize}B magic=${this.readHeadHex(webmPath, 8)}`);
+      // 2) 系统 AVTranscoder 重编码 webm(VP9/Opus) -> MP4(H264/AAC)，鸿蒙才播得了
+      const mp4Path: string = `${ctx.filesDir}/sabr_${stamp}.h264.mp4`;
+      let transcoded: boolean = false;
+      try {
+        logInfo(`${tag} 系统重编码开始 webm->H264/AAC`);
+        await MediaConverter.transcodeToH264Aac(webmPath, mp4Path);
+        let mp4Size: number = 0;
+        try { mp4Size = fs.statSync(mp4Path).size; } catch (e) { mp4Size = 0; }
+        logInfo(`${tag} 系统重编码完成 size=${mp4Size}B magic=${this.readHeadHex(mp4Path, 8)}`);
+        if (mp4Size > 4096) {
+          finalPath = mp4Path;
+          finalExt = '.mp4';
+          transcoded = true;
+        }
+      } catch (te) {
+        logWarn(`${tag} 系统重编码失败: ${(te as Error).message}`);
+      }
+      if (!transcoded) {
+        // 兜底：重编码失败就保留 webm 成品（VLC 等第三方播放器可播），文件名用 .webm
+        finalPath = webmPath;
+        finalExt = '.webm';
+        logWarn(`${tag} 重编码不可用，保留 webm 成品 size=${webmSize}B`);
+      }
+      // 3) 入库：拷到公共下载目录 + 建 COMPLETED 任务 + 登记相册
+      const finalName: string = sanitizeFileName(
+        (titleText.length > 0 ? titleText : 'YouTube视频').substring(0, 80) + finalExt);
+      const savedPath: string = await this.sabrRegisterLocalFile(ctx, finalPath, finalName);
+      logInfo(`${tag} 已入库 path=${savedPath} ext=${finalExt}`);
+      this.settleYtWeb(null,
+        new Error(`年龄门视频已录制完成并保存：${finalName}（已进下载列表与相册）`),
+        'sabr-saved');
+    } catch (e) {
+      logWarn(`${tag} 合成/入库失败: ${(e as Error).message}`);
+      this.settleYtWeb(null,
+        new Error(`SABR 录制已完成但保存失败：${(e as Error).message}（日志见 SABR 全片落盘完成）`),
+        'sabr-save-error');
+    }
+  }
+
+  /**
+   * r615：把沙箱合成产物拷到公共下载目录，登记相册，并建一个 COMPLETED 下载任务，
+   * 让用户在下载列表与系统相册里都能看到这份成品。
+   */
+  private async sabrRegisterLocalFile(ctx: common.UIAbilityContext,
+    srcPath: string, fileName: string): Promise<string> {
+    await PublicDownloadDir.ensurePublicDirPath(ctx);
+    const dir: string = MediaHelper.downloadDirForDownload(ctx);
+    const dest: string = `${dir}/${fileName}`;
+    try {
+      fs.copyFileSync(srcPath, dest);
+    } catch (e) {
+      logWarn(`ShareParseWeb yt SABR 拷到下载目录失败，退回沙箱路径: ${(e as Error).message}`);
+      return srcPath;
+    }
+    // 相册登记（best-effort，失败不阻塞）
+    try {
+      await MediaHelper.registerVideoInGallery(ctx, dest, fileName);
+    } catch (e) {
+      logWarn(`ShareParseWeb yt SABR 相册登记失败: ${(e as Error).message}`);
+    }
+    // 建 COMPLETED 任务记录
+    try {
+      let size: number = 0;
+      try { size = fs.statSync(dest).size; } catch (e) { size = 0; }
+      await DownloadEngine.getInstance().registerLocalCompleted(
+        'youtube-sabr://' + this.ytTargetUrl, fileName, dest, size);
+    } catch (e) {
+      logWarn(`ShareParseWeb yt SABR 登记下载任务失败: ${(e as Error).message}`);
+    }
+    return dest;
+  }
+
+  /** r612：读文件前 n 字节的十六进制，用于确认容器魔数 */
+  private readHeadHex(path: string, n: number): string {
+    try {
+      const f: fs.File = fs.openSync(path, fs.OpenMode.READ_ONLY);
+      try {
+        const buf: ArrayBuffer = new ArrayBuffer(n);
+        fs.readSync(f.fd, buf, { offset: 0, length: n });
+        const u: Uint8Array = new Uint8Array(buf);
+        let h: string = '';
+        for (let i: number = 0; i < u.length; i++) {
+          h += ('0' + u[i].toString(16)).slice(-2);
+        }
+        return h;
+      } finally {
+        fs.closeSync(f);
+      }
+    } catch (e) {
+      return '-';
+    }
+  }
+
   /**
    * r506：一轮推特 DOM 轮询。判定顺序：敏感确认钮先点（点完等媒体露
    * 出）→ 每轮用 ShareParser.twitterWebResult 组装（视频在前、图片在
@@ -3538,6 +4442,8 @@ export struct ShareParseDialog {
           this.tryStartXhsLoad();
           // r506：推特提取同理补发
           this.tryStartTwLoad();
+          // r605：YouTube 提取同理补发
+          this.tryStartYtLoad();
         })
         .onOverrideUrlLoading((request: WebResourceRequest) => {
           // r318：图文页会自己跳起 App（r317 真机 pageEnd 落到 snssdk1128://aweme/
@@ -3589,6 +4495,9 @@ export struct ShareParseDialog {
           // r506：推特提取进行中时顺带触发一轮推特轮询（未在提取时
           // pollTwWeb 内部按 twSettled 直接返回，不扰另两轨）
           this.pollTwWeb();
+          // r605：YouTube 提取进行中时顺带触发一轮轮询（未在提取时
+          // pollYtWeb 内部按 ytSettled 直接返回，不扰其余轨）
+          this.pollYtWeb();
         })
         .onErrorReceive((event: OnErrorReceiveEvent) => {
           try {
@@ -3597,6 +4506,12 @@ export struct ShareParseDialog {
               const errInfo: string = event.error.getErrorInfo();
               // r506：推特提取进行中时，主文档错误归推特轨收尾（三轨不会
               // 同时在跑，先判推特不影响另两轨）——未知 scheme 忽略、继续
+              // r605：YouTube 提取进行中时，主文档错误归 YouTube 轨收尾
+              if (!this.ytSettled) {
+                logInfo(`ShareParseWeb yt webError code=${errCode} info=${errInfo}`);
+                this.settleYtWeb(null, new Error(YT_WEB_FAIL_MESSAGE), 'web-error');
+                return;
+              }
               // 轮询，其余主文档错误按推特失败收尾后返回，不落下面两轨
               if (!this.twSettled) {
                 if (errCode === WebNetErrorList.ERR_UNKNOWN_URL_SCHEME) {

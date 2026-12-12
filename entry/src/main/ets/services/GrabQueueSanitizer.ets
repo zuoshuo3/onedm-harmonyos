@@ -132,6 +132,64 @@ function mergeInto(target: GrabbedLink, source: GrabbedLink): void {
   target.adLike = target.adLike && source.adLike;
 }
 
+/**
+ * r561：捕获期噪声 URL 判定——埋点/统计/RPC/静态资源/页面文档。
+ *
+ * 与 sanitizeGrabQueueLinks 的区别：那个函数在「建任务出口」按整批证据过滤，
+ * 本函数在「嗅探上报入口」就拦，避免 gen_204 / pagead / xjs/_/js 这类端点
+ * 先写进已捕获库、刷日志、空拉清单正文、误弹"发现视频"。
+ *
+ * 只拦确定不是媒体的：静态资源扩展名 + 已知埋点路径标记。判定只看 URL 的
+ * path 部分（去掉 query/#），避免签名参数里恰好含 "/api/" 之类误杀真流；
+ * host 标记单独用完整 URL 匹配。媒体扩展名(m3u8/mp4/ts...)不在此列，
+ * 无后缀但带清单正文/domVideo 的真流由调用方放行，本函数不会碰。
+ */
+export function isCaptureNoiseUrl(url: string): boolean {
+  const raw: string = (url ?? '').trim();
+  if (raw.length === 0) {
+    return true;
+  }
+  const lower: string = raw.toLowerCase();
+  if (!lower.startsWith('http://') && !lower.startsWith('https://')) {
+    return true;
+  }
+  const path: string = lower.split('?')[0].split('#')[0];
+  // 静态资源：看 path 结尾，签名 query 里的 ".js" 之类不算
+  if (/\.(css|js|mjs|json|xml|map|woff|woff2|ttf|otf|eot|png|jpe?g|gif|webp|svg|ico|bmp)$/.test(path)) {
+    return true;
+  }
+  // host/整站级标记（用完整 URL 匹配，含域名）
+  // r590：verify 去掉尾部斜杠，兼容 "/verify?q=" 与 "/verify/" 两种形态；
+  // 补 "/url?q="（Google 搜索结果跳转端点，既非媒体也非视频源）。
+  const hostMarkers: string[] = [
+    'google-analytics', 'googletagmanager', 'googleadservices',
+    'gstatic.com/og/', 'google.com/verify', 'google.com/url?'
+  ];
+  for (const marker of hostMarkers) {
+    if (lower.includes(marker)) {
+      return true;
+    }
+  }
+  // 路径级标记（只看 path，避免 query 误伤）
+  const pathMarkers: string[] = [
+    '/api/', '/ajax/', '/graphql',
+    '/track', '/analytics', '/beacon', '/collect', '/telemetry', '/metrics',
+    '/pagead/', '/ads/', '/conversion', '/pixel',
+    'gen_204', 'client_204', '/_/js/', '/_/ss/', '/$rpc/', '/complete/',
+    // r606：YouTube/站点埋点上报端点（measurement/follow_on、watchtime 等）——
+    // 这类端点只回几十字节 JSON/204，被网络嗅探当成无后缀候选后下载成垃圾
+    // mp4 并登记进相册（真机：youtube.com/measurement/follow_on 回 42B）。
+    // 真视频流在 googlevideo.com/videoplayback，path 不含这些标记，不误杀。
+    '/measurement/', 'follow_on', '/watchtime', '/playbacktracking'
+  ];
+  for (const marker of pathMarkers) {
+    if (path.includes(marker)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function sanitizeGrabQueueLinks(links: GrabbedLink[], pageUrl: string,
   extraTypes: string = ''): GrabQueueSanitizeResult {
   const batchHasVideo: boolean = links.some((link: GrabbedLink) => hasVideoEvidence(link));

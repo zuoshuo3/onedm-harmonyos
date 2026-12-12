@@ -33,7 +33,9 @@ import { MediaConverter } from './MediaConverter';
 import promptAction from '@ohos.promptAction';
 import { HttpClient, ERR_RANGE_UNSUPPORTED, ERR_SHORT_READ, ERR_REMOTE_CHANGED, ERR_WEBVIEW_UNAVAILABLE } from '../utils/HttpClient';
 import { WebViewFetcher } from './WebViewFetcher';
-import { guessFileName, sanitizeFileName, isM3u8ContentType, maskUrlPassword, resolveUrl, isHashLikeName, isGenericMediaName, fallbackMediaName } from '../utils/UrlUtils';
+import { guessFileName, sanitizeFileName, isM3u8ContentType, maskUrlPassword, resolveUrl, isHashLikeName, isGenericMediaName, fallbackMediaName, hostOf } from '../utils/UrlUtils';
+import { TaskMetricsStore, MetricEvent } from './TaskMetricsStore';
+import { CapturedLinksStore } from './CapturedLinksStore';
 import { logInfo, logWarn } from '../utils/Logger';
 import { PublicDownloadDir } from './PublicDownloadDir';
 import common from '@ohos.app.ability.common';
@@ -461,6 +463,44 @@ export class DownloadEngine {
   }
 
   /**
+   * r615：登记一个「外部已生成好的本地文件」为已完成下载任务——SABR 年龄门视频
+   * 由 WebView 边播边录、端侧合成 mp4 后走这里入库，让用户在下载列表看到成品。
+   * 不走 addTask/startTask（那些是针对在线 URL 的下载流程），直接构造 COMPLETED 任务
+   * 写库 + 加入内存 map + 发状态通知。重复调用（同一 url）返回既有任务，幂等。
+   */
+  async registerLocalCompleted(url: string, fileName: string, filePath: string,
+    size: number): Promise<DownloadTaskInfo> {
+    if (!this.store) {
+      throw new Error('DownloadEngine 未初始化');
+    }
+    const key: string = DownloadEngine.normalizedUrlKey(url);
+    if (key.length > 0) {
+      for (const existing of this.tasks.values()) {
+        if (DownloadEngine.normalizedUrlKey(existing.url) === key &&
+          existing.status === TaskStatus.COMPLETED) {
+          logInfo(`本地成品任务已存在，跳过重复登记: ${existing.fileName}`);
+          return existing;
+        }
+      }
+    }
+    const task: DownloadTaskInfo = new DownloadTaskInfo();
+    task.id = newTaskId();
+    task.url = url;
+    task.fileName = fileName;
+    task.filePath = filePath;
+    task.totalSize = size > 0 ? size : -1;
+    task.downloadedSize = size > 0 ? size : 0;
+    task.status = TaskStatus.COMPLETED;
+    task.createdAt = Date.now();
+    task.errorMessage = '';
+    await this.store.insertTask(task);
+    this.tasks.set(task.id, task);
+    this.emitStatus(task);
+    logInfo(`本地成品已登记为完成任务: ${fileName} (${size}B) path=${filePath}`);
+    return task;
+  }
+
+  /**
    * 新建下载任务：探测后写入数据库，不自动开始。
    *
    * HLS 判定不能只看地址后缀：嗅探层（r81 起）已经按清单正文 / Content-Type 认无后缀的流地址，
@@ -470,7 +510,8 @@ export class DownloadEngine {
    */
   async addTask(url: string, fileName?: string, referer?: string, cookies?: string,
     additionalHeaders?: string, playlistText?: string, isHls?: boolean,
-    contentType?: string, uiContext?: common.UIAbilityContext): Promise<DownloadTaskInfo> {
+    contentType?: string, uiContext?: common.UIAbilityContext,
+    audioUrl?: string): Promise<DownloadTaskInfo> {
     if (!this.store || !this.context) {
       throw new Error('DownloadEngine 未初始化');
     }
@@ -518,6 +559,8 @@ export class DownloadEngine {
     task.referer = referer ?? '';
     task.cookies = cookies ?? '';
     task.additionalHeaders = additionalHeaders ?? '';
+    // r598：YouTube 分离流的音频地址，随任务落库；完成后引擎拉音频合并
+    task.audioUrl = audioUrl ?? '';
     task.playlistText = playlistText ?? '';
     task.playlistLoaded = task.playlistText.length > 0;
     task.fileName = sanitizeFileName(fileName ?? guessFileName(url));
@@ -1247,7 +1290,9 @@ export class DownloadEngine {
   }
 
   private async runOnce(task: DownloadTaskInfo): Promise<void> {
+    this.metric('task_start', task);
     if (task.isM3u8) {
+      this.metric('route_selected', task, 'hls');
       await HlsDownloader.getInstance().start(task, {
         onProgress: (t: DownloadTaskInfo, done: number, total: number): void => {
           this.emitProgress(t, false);
@@ -1273,11 +1318,14 @@ export class DownloadEngine {
     // r247：直链视频文件先试 Aria2（实测能过 CDN）；失败落回原有流程。
     // r340：aria2 尝试已放开到全部 http/https/ftp 任务（函数内按协议把关），位置不变。
     if (await this.tryAria2DirectVideo(task)) {
+      this.metric('route_selected', task, 'aria2');
       return;
     }
     if (task.segments.length > 0) {
+      this.metric('route_selected', task, 'segmented');
       await this.runSegmented(task);
     } else {
+      this.metric('route_selected', task, 'single');
       await this.downloadSingleShot(task);
     }
   }
@@ -1840,8 +1888,60 @@ export class DownloadEngine {
     logInfo(`下载已暂停: ${task.fileName}`);
   }
 
+  /** r582：结构化遥测——只记可确证事实，route 用任务的已知类型推导，不编造实际通道。
+   *  dedup 默认开，重试/分段不会把同一事件刷屏。 */
+  private metric(event: MetricEvent, task: DownloadTaskInfo, route: string = '',
+    durationMs: number = 0, code: string = '', dedup: boolean = true): void {
+    const r: string = route.length > 0 ? route : (task.isM3u8 ? 'hls' : 'direct');
+    TaskMetricsStore.getInstance().record(event, task.id, hostOf(task.url), r, durationMs, code, dedup);
+  }
+
   private async onTaskCompleted(task: DownloadTaskInfo): Promise<void> {
     task.sessionWaiting = false; task.parkedWaiting = false; // r473：收尾清会话等待标记
+    // r606：落盘极小视频兜底——埋点/统计端点（如 youtube.com/measurement/follow_on）
+    // 只回几十字节，却因无后缀混进抓取候选被当视频下载完成、登记相册，污染相册。
+    // 视频扩展名文件 <1KB 不可能含有效 moov/mdat 盒，判为无效：删文件、判失败、
+    // 不登记相册、也不把该 URL 标记成功。字幕/图片等小文件不受影响（只看视频后缀）。
+    try {
+      const landedSize: number = fs.statSync(task.filePath).size;
+      if (/\.(mp4|m4v|mkv|webm|mov|avi|flv|ts)$/i.test(task.fileName) && landedSize < 1024) {
+        // r607：把极小响应体的原文 dump 进日志，用于定性——年龄门直链若仍鉴权失败，
+        // googlevideo 会回一段短错误体（如探测响应/PO-token 提示），看到原文就知道下一步该补什么。
+        try {
+          const tinyFile: fs.File = fs.openSync(task.filePath, fs.OpenMode.READ_ONLY);
+          try {
+            const tinyBuf: ArrayBuffer = new ArrayBuffer(landedSize);
+            fs.readSync(tinyFile.fd, tinyBuf, { offset: 0, length: landedSize });
+            const tinyText: string = new util.TextDecoder().decodeToString(new Uint8Array(tinyBuf));
+            logWarn(`过小响应体原文(前200字): ${tinyText.substring(0, 200)}`);
+          } finally {
+            fs.closeSync(tinyFile);
+          }
+        } catch (e) {
+          // dump 失败不影响判失败收尾
+        }
+        logWarn(`下载结果过小(${landedSize}B)，疑似埋点/无效端点，判为失败且不登记相册: ${task.fileName}`);
+        try {
+          fs.unlinkSync(task.filePath);
+        } catch (e) {
+          // 删除失败不影响判失败收尾
+        }
+        task.status = TaskStatus.FAILED;
+        task.errorMessage = `下载内容过小（${landedSize} 字节），疑似无效链接或网站埋点/统计端点，未登记相册`;
+        task.speed = 0;
+        this.metric('task_failed', task, '', 0, 'ERR_TINY_MEDIA');
+        CapturedLinksStore.getInstance().markFailure(task.url).catch(() => {});
+        await this.persistTask(task);
+        this.emitStatus(task);
+        SpeedLimiter.getInstance().clear(task.id);
+        this.refreshBackgroundState();
+        return;
+      }
+    } catch (e) {
+      // statSync 抛错=文件不在，交回正常完成流程，不阻断
+    }
+    this.metric('task_complete', task);
+    CapturedLinksStore.getInstance().markSuccess(task.url).catch(() => {});
     task.status = TaskStatus.COMPLETED;
     task.speed = 0;
     // 完成时已下载就是总量：分段/单次路径都可能留下一个中间值，写死总量再落库，列表不再显示 0 B。
@@ -1855,26 +1955,189 @@ export class DownloadEngine {
       // 忽略
     });
     logInfo(`下载完成: ${task.fileName}`);
-    this.refreshBackgroundState();
     SpeedLimiter.getInstance().clear(task.id);
-    // 下载完成后自动转 MP4（非 MP4 视频）：转完删原文件；失败保留原文件（不阻塞下载收尾）
-    // r192 M-52：转码完（或不需转码）再自动移到系统下载目录——转码会换 filePath，先移就移错文件。
-    // r223：移完再把 mp4 登记进相册（只写下载目录相册看不见）；登记失败不影响下载收尾。
-    this.autoTranscodeToMp4(task).then(() => {
-      return this.autoMoveToPublicDir(task);
-    }).then(() => {
-      // r491：按类型分类 / 自动解压 ZIP（两开关都关时内部直接返回）；
-      // 放在相册登记之前，登记用归位后的最终路径
-      return this.postProcessCompletedFile(task);
-    }).then(() => {
+    // r600：后台保活不再在合并前释放——音频合并/转码/移动/相册登记全在进程内跑，
+    // 这段时间必须保持长时任务，否则 App 退到后台被冻结，音频请求永久 pending。
+    // 保活刷新移到整条后处理链结束（runPostProcess 末尾）。
+    // r600：后处理链独立成方法。音频合并带硬超时、每步单独兜底，
+    // 任何一步卡住/失败都不再连坐相册登记（真机「无声 + 相册没视频」根因）。
+    this.runPostProcess(task);
+  }
+
+  /** r600：下载完成后的收尾链。要点：
+   *  ① 音频合并带硬超时，宁可保留无声原文件也不能让后处理永久挂着；
+   *  ② 转码/移动/分类各自 try/catch，任一步失败仍继续下一步；
+   *  ③ 相册登记独立于合并结果，任何情况下都尝试（无声视频也要能进相册）；
+   *  ④ 全部结束后才刷新后台保活。 */
+  private async runPostProcess(task: DownloadTaskInfo): Promise<void> {
+    await this.mergeYoutubeAudioGuarded(task);
+    try {
+      await this.autoTranscodeToMp4(task);
+    } catch (e) {
+      logWarn(`自动转码失败，不影响后续: ${(e as Error).message}`);
+    }
+    try {
+      await this.autoMoveToPublicDir(task);
+    } catch (e) {
+      logWarn(`自动移动失败，不影响后续: ${(e as Error).message}`);
+    }
+    try {
+      await this.postProcessCompletedFile(task);
+    } catch (e) {
+      logWarn(`文件后处理失败，不影响相册登记: ${(e as Error).message}`);
+    }
+    try {
       if (this.context && task.fileName.toLowerCase().endsWith('.mp4')) {
-        return MediaHelper.registerVideoInGallery(
+        await MediaHelper.registerVideoInGallery(
           this.context as common.UIAbilityContext, task.filePath, task.fileName);
       }
-      return false;
-    }).catch((e: Error) => {
-      logWarn(`自动转码/移动/相册登记失败: ${e.message}`);
+    } catch (e) {
+      logWarn(`相册登记失败: ${(e as Error).message}`);
+    }
+    this.refreshBackgroundState();
+  }
+
+  /** r600：音频合并硬超时包装——杜绝后台冻结/网络挂起时 Promise 永久 pending，
+   * 连坐后面的转码、移动、相册登记。超时后放弃合并、保留无声原文件继续收尾。 */
+  private async mergeYoutubeAudioGuarded(task: DownloadTaskInfo): Promise<void> {
+    // r604：音频已改为分片并发（与视频同策略），9.5MB 数秒内可下完；90s 兜底足够，
+    // 同时保留超时 dump——若仍慢/失败，日志能暴露 aria2 底层原因。
+    // （r603 的 55s 是为单连接短超时设的，已随单连接方案作废。）
+    const timeoutMs: number = 90000;
+    const audioOutPath: string = `${task.filePath.substring(0, task.filePath.lastIndexOf('/'))}/${task.id}_audio_guard.m4a`;
+    return new Promise<void>((resolve: (v: void) => void): void => {
+      let settled: boolean = false;
+      const finish: () => void = (): void => {
+        if (!settled) {
+          settled = true;
+          resolve();
+        }
+      };
+      const timer: number = setTimeout((): void => {
+        logWarn(`音视频合并超时（${timeoutMs / 1000}s），放弃合并继续相册登记: ${task.fileName}`);
+        try {
+          import('./Aria2Bridge').then((bridge: typeof import('./Aria2Bridge')): void => {
+            try { bridge.cancelDownload(`${task.id}#audio`); } catch (e) { /* 忽略 */ }
+            try { bridge.dumpLogTail(audioOutPath); } catch (e) { /* 忽略 */ }
+          }).catch((): void => { /* 忽略 */ });
+        } catch (e) {
+          // 忽略：兜底日志拿不到不影响收尾
+        }
+        finish();
+      }, timeoutMs);
+      this.mergeYoutubeAudio(task).then((): void => {
+        clearTimeout(timer);
+        finish();
+      }).catch((e: Error): void => {
+        clearTimeout(timer);
+        logWarn(`音视频合并异常，继续相册登记: ${(e as Error).message}`);
+        finish();
+      });
     });
+  }
+
+  /**
+   * r598：YouTube 分离流音视频合并。视频流（无声 mp4）已下完，这里拉 audioUrl 的音频，
+   * 用 FFmpeg 流复制合并成有声 mp4，替换原文件（filePath 不变，后续转码/移动/相册链路无感）。
+   * 任何一步失败都只记日志、保留无声原文件，绝不阻塞下载收尾。
+   */
+  private async mergeYoutubeAudio(task: DownloadTaskInfo): Promise<void> {
+    if (task.audioUrl.length === 0 || task.isM3u8) {
+      return;
+    }
+    if (!task.fileName.toLowerCase().endsWith('.mp4')) {
+      return;
+    }
+    let videoExists: boolean = false;
+    try {
+      videoExists = fs.accessSync(task.filePath);
+    } catch (e) {
+      videoExists = false;
+    }
+    if (!videoExists) {
+      logWarn(`音视频合并跳过：视频文件不存在 ${task.fileName}`);
+      return;
+    }
+    const dir: string = task.filePath.substring(0, task.filePath.lastIndexOf('/'));
+    const stamp: string = `${task.id}_${Date.now()}`;
+    const audioPath: string = `${dir}/${stamp}.audio.m4a`;
+    const outPath: string = `${dir}/${stamp}.merged.mp4`;
+    const cleanTemp = (): void => {
+      for (const p of [audioPath, outPath]) {
+        try {
+          if (fs.accessSync(p)) {
+            fs.unlinkSync(p);
+          }
+        } catch (e) {
+          // 临时文件清理失败无所谓
+        }
+      }
+    };
+    try {
+      // 音频地址与视频同源，带上同样的浏览器身份头（Referer / Cookie / UA）
+      const headers: Record<string, string> = HttpClient.downloadHeaders(
+        task.referer.length > 0 ? task.referer : 'https://www.youtube.com/',
+        task.cookies, task.additionalHeaders, task.audioUrl);
+      logInfo(`音视频合并：aria2 拉取音频 ${maskUrlPassword(task.audioUrl).substring(0, 90)}`);
+      // r602：诊断音频流 URL 带了哪些参数名（不打印值），确认是否被 YouTube 加了 PO token 门槛
+      // （pot / potc 等），一次定位「视频能下、音频卡死」的差异根因。
+      try {
+        const qMark: number = task.audioUrl.indexOf('?');
+        if (qMark >= 0) {
+          const keys: string[] = task.audioUrl.substring(qMark + 1)
+            .split('&').map((kv: string): string => kv.split('=')[0]);
+          logWarn(`音视频合并：音频URL参数名诊断=[${keys.join(',')}] 含pot=${keys.indexOf('pot') >= 0 || keys.indexOf('potc') >= 0}`);
+        }
+      } catch (e) {
+        // 诊断失败不影响合并
+      }
+      // r600：音频下载从进程内原生 http 改用 aria2 通道——与视频下载同一路径。
+      // 原生 http 在 App 退后台被冻结时请求永久 pending（r599 真机实证：日志止于"拉取音频"），
+      // aria2 是 native 独立下载进程，后台可续跑，且内部已对 googlevideo 强制 IPv4(r599)+TLS 指纹整形。
+      let bridge: typeof import('./Aria2Bridge');
+      try {
+        bridge = await import('./Aria2Bridge');
+      } catch (bridgeErr) {
+        throw new Error(`aria2 桥接不可用: ${(bridgeErr as Error).message}`);
+      }
+      // r604（真因修复）：音频必须和视频一样「分片并发」下载。r603 误判为"卡死"改成单连接，
+      // 真机日志证实单连接只有 32KB/s（9.5MB 要 300s）；视频之所以快 52s/234MB 是因为
+      // 234MB>min-split-size(20M) 触发了 16 分片并发。这里把音频按"并行小流"处理——
+      // 仅把 min-split-size 降到 1M 让 9.5MB 能分片，其余走并发默认，速度应与视频同级。
+      const audioCancelKey: string = `${task.id}#audio`;
+      await bridge.download(task.audioUrl, audioPath, headers, undefined,
+        (completed: number, total: number): void => {
+          logInfo(`音视频合并：音频进度 ${completed}/${total}`);
+        }, audioCancelKey, undefined, undefined, true);
+      let audioSize: number = 0;
+      try {
+        audioSize = fs.statSync(audioPath).size;
+      } catch (e) {
+        audioSize = 0;
+      }
+      if (audioSize < 1024) {
+        throw new Error(`音频内容过小(${audioSize}B)，疑似 403`);
+      }
+      logInfo(`音视频合并：音频已落盘 ${audioSize}B，开始流复制合并`);
+      await MediaConverter.mergeAudioVideo(task.filePath, audioPath, outPath);
+      // 合并产物替换原文件：保持 task.filePath 不变，后续链路无感
+      fs.unlinkSync(task.filePath);
+      fs.renameSync(outPath, task.filePath);
+      try {
+        task.totalSize = fs.statSync(task.filePath).size;
+        task.downloadedSize = task.totalSize;
+      } catch (e) {
+        // stat 失败不影响成品
+      }
+      task.audioUrl = ''; // 合并完成，清掉避免重复合并（如重试）
+      await this.persistTask(task);
+      this.emitProgress(task, true);
+      logInfo(`音视频合并完成，成品有声: ${task.fileName}（${task.totalSize} B）`);
+      cleanTemp();
+    } catch (e) {
+      cleanTemp();
+      logWarn(`音视频合并失败，保留无声视频: ${task.fileName}，${(e as Error).message}`);
+    }
   }
 
   /**
@@ -2075,6 +2338,8 @@ export class DownloadEngine {
     } else {
       task.status = TaskStatus.FAILED;
       task.failCount++;
+      this.metric('task_failed', task, '', 0, error.substring(0, 80));
+      CapturedLinksStore.getInstance().markFailure(task.url).catch(() => {});
       // 403 多半是站点限速/风控（不是链接失效）：把“该怎么办”直接写进失败原因，
       // 用户不用去猜要等多久、要不要换网络。
       task.errorMessage = error.indexOf('403') >= 0

@@ -5,6 +5,7 @@
  * 以及“检查更新”说明（本移植版由助手提供更新，没有应用内更新服务器）。
  */
 import { uiMaterial } from '@kit.ArkUI';
+import { bundleManager } from '@kit.AbilityKit';
 import { Theme } from '../services/Theme';
 import { PageScrollers } from '../services/PageScrollers';
 import { Immersive } from '../services/Immersive';
@@ -16,6 +17,17 @@ import { NavStore } from '../services/NavStore';
 @Component
 export struct About {
   @StorageProp('topInsetVp') topInsetVp: number = 48;
+  /** r625：运行时读应用自身版本（app.json5 的 versionName/versionCode），
+   *  避免关于页写死版本号与构建版本脱节——每次升级只需 bump app.json5 + build-profile。 */
+  private appVersionText(): string {
+    try {
+      const info = bundleManager.getBundleInfoForSelfSync(
+        bundleManager.BundleFlag.GET_BUNDLE_INFO_WITH_APPLICATION);
+      return `${info.versionName}（versionCode ${info.versionCode}）`;
+    } catch (e) {
+      return '未知版本';
+    }
+  }
   /** 运行时读当前全局沉浸光感状态（getMaterialInfo().state）：ENABLE=全开 / DEFAULT=默认 / DISABLE=关闭 */
   private materialStateText(): string {
     try {
@@ -39,12 +51,12 @@ export struct About {
           // r423：栏高占位（topInsetVp + 56，宿主标题栏改渐变模糊后内容从 y=0 铺起，见 MainTabs）
           Column().width('100%').height(this.topInsetVp + 56)
           Text('1DM（鸿蒙移植版）').fontSize(20).fontWeight(FontWeight.Bold).fontColor(Theme.text())
-          Text('版本 3.1.405（versionCode 405）').fontSize(14).fontColor(Theme.muted())
+          Text(`版本 ${this.appVersionText()}`).fontSize(14).fontColor(Theme.muted())
           Text('目标：HarmonyOS 7.0（API 26）').fontSize(14).fontColor(Theme.muted())
           Text('原版：1DM+ 18.2（除 BitTorrent 外，核心功能 1:1 还原）').fontSize(14).fontColor(Theme.text()).margin({ top: 12 })
 
           Text('检查更新').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text()).margin({ top: 16 })
-          Text('本移植版没有内置更新服务器。当前已是最新构建（3.1.405）。新版本由助手提供，拿到新 .hap 后重新签名安装即可覆盖升级。').fontSize(14).fontColor(Theme.text())
+          Text(`本移植版没有内置更新服务器。当前版本 ${this.appVersionText()}。新版本由助手提供，拿到新 .hap 后覆盖安装即可升级（数据不丢）。`).fontSize(14).fontColor(Theme.text())
 
           Text('沉浸式诊断').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text()).margin({ top: 16 })
           Text(`开关：${SettingsStore.getInstance().immersive ? '开' : '关'}；状态栏 ${Math.round(Immersive.statusBarHeightVp)}vp`).fontSize(14).fontColor(Theme.text())

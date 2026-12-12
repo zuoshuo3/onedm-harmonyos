@@ -751,8 +751,9 @@ export class SettingsStore {
     return false;
   }
 
-  /** 拼给 native 的 Aria2 会话选项（"key=value\n..."）：每次下载都按当前设置现拼，不缓存 */
-  aria2OptionsString(): string {
+  /** 拼给 native 的 Aria2 会话选项（"key=value\n..."）：每次下载都按当前设置现拼，不缓存。
+   *  r599：forceIPv4=true 时追加 disable-ipv6，专供 googlevideo 等 IPv6 被封的出口。 */
+  aria2OptionsString(forceIPv4: boolean = false): string {
     const lines: string[] = [
       `user-agent=${this.aria2UserAgent}`,
       `max-connection-per-server=${this.aria2MaxConnectionPerServer}`,
@@ -769,6 +770,11 @@ export class SettingsStore {
       `max-overall-download-limit=${this.aria2MaxOverallDownloadLimitKBps > 0 ? `${this.aria2MaxOverallDownloadLimitKBps}K` : '0'}`,
       `max-download-limit=${this.aria2MaxDownloadLimitKBps > 0 ? `${this.aria2MaxDownloadLimitKBps}K` : '0'}`
     ];
+    // r599：YouTube/googlevideo 走 IPv4——用户 IPv6 出口段被 googlevideo 网络层封禁（403），
+    // aria2 的 disable-ipv6 让它只解析 A 记录走 IPv4，与 player 请求的 IPv4 出口同族。
+    if (forceIPv4) {
+      lines.push('disable-ipv6=true');
+    }
     return lines.join('\n');
   }
 

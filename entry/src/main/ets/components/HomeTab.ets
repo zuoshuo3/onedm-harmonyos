@@ -450,6 +450,8 @@ export struct HomeTab {
   private shareXhsWebExtractor: ((url: string) => Promise<ShareParseResult>) | null = null;
   /** r506：解析弹窗注册进来的推特 Web 提取函数（syndication 落墓碑 / 404 时兜底用，见 ShareParseDialog） */
   private shareTwWebExtractor: ((url: string) => Promise<ShareParseResult>) | null = null;
+  /** r605：解析弹窗注册进来的 YouTube Web 提取函数（HTTP 轨遇年龄门/登录墙时兜底用） */
+  private shareYtWebExtractor: ((url: string) => Promise<ShareParseResult>) | null = null;
   /** 删除确认弹窗 */
   @State showDeleteConfirm: boolean = false;
   @State deleteTaskId: string = '';
@@ -2299,6 +2301,9 @@ export struct HomeTab {
         registerTwWebExtractor: (fn: (url: string) => Promise<ShareParseResult>) => {
           this.shareTwWebExtractor = fn;
         },
+        registerYtWebExtractor: (fn: (url: string) => Promise<ShareParseResult>) => {
+          this.shareYtWebExtractor = fn;
+        },
         onParse: async (text: string): Promise<boolean> => {
           try {
             const r: ShareParseResult = await this.parseShareInput(text);
@@ -2309,7 +2314,13 @@ export struct HomeTab {
             return true;
           } catch (e) {
             const msg: string = (e as Error).message;
-            logWarn(`分享解析失败: ${msg}`);
+            // r621：SABR 年龄门视频「已录制完成并保存」走的是 reject 通道但其实是成功入库，
+            // 别把它记成"分享解析失败"误导排障。
+            if (msg.indexOf('已录制完成并保存') >= 0) {
+              logWarn(`年龄门视频已保存: ${msg}`);
+            } else {
+              logWarn(`分享解析失败: ${msg}`);
+            }
             // 空消息 = 用户在抖音 Web 提取中途关掉了弹窗，静默收尾不弹 toast
             if (msg.length > 0) {
               promptAction.showToast({ message: msg });
@@ -2426,6 +2437,40 @@ export struct HomeTab {
         return await twExtractor(pageUrl);
       }
       throw new Error(outcome.errorMessage);
+    }
+    // r605：YouTube 走「HTTP 客户端回退轨优先，失败转 Web 登录态兜底」。
+    // 纯 HTTP 匿名客户端拿不到年龄门 / bot 验证 / SABR-only 的直链；此时用隐藏 Web
+    // 加载播放页，借用户在浏览器里已登录的 YouTube 账号 cookie 读 ytInitialPlayerResponse。
+    // 正常视频 HTTP 轨命中即返回，行为逐字不变；只有失败才落 Web 轨。
+    if (url.length > 0 && ShareParser.detectPlatform(url) === 'youtube') {
+      try {
+        return await ShareParser.parse(text);
+      } catch (e) {
+        const httpMsg: string = (e as Error).message;
+        // r624：年龄门视频放弃 SABR Web 录制。真机多轮证明它受服务端 attestation 保护，
+        // 只能录到约 60 秒残缺片段——给个半截文件还标记「已保存」并不诚实。
+        // 这里直接抛清晰的年龄验证限制提示，与其余解析失败走同一条 toast 通道。
+        // 仅拦截年龄门；非年龄门的失败（bot 验证 / SABR-only 等）仍照旧走 Web 兜底。
+        if (httpMsg.indexOf('年龄认证') >= 0 || httpMsg.indexOf('年龄验证') >= 0) {
+          throw new Error('该视频受年龄验证限制，当前无法下载。请先在浏览页签登录已通过年龄验证的 YouTube 账号后重试。');
+        }
+        const ytExtractor: ((url: string) => Promise<ShareParseResult>) | null = this.shareYtWebExtractor;
+        if (ytExtractor === null) {
+          throw e as Error;
+        }
+        const watchUrl: string = ShareParser.youtubeWatchUrl(url);
+        logInfo(`ShareParse youtube HTTP失败转Web登录态兜底 msg=${httpMsg} url=${watchUrl}`);
+        try {
+          return await ytExtractor(watchUrl);
+        } catch (webErr) {
+          // Web 轨也失败：年龄门/登录墙给 Web 的引导文案，其余保留 HTTP 原错误
+          const webMsg: string = (webErr as Error).message;
+          if (webMsg.length > 0 && (webMsg.indexOf('登录') >= 0 || webMsg.indexOf('年龄') >= 0)) {
+            throw webErr as Error;
+          }
+          throw e as Error;
+        }
+      }
     }
     return await ShareParser.parse(text);
   }
@@ -2654,7 +2699,7 @@ export struct HomeTab {
     } else {
       try {
         const task: DownloadTaskInfo = await this.engine.addTask(c.url, c.fileName, c.referer,
-          undefined, undefined, undefined, undefined, undefined, ctx);
+          c.cookies, undefined, undefined, undefined, undefined, ctx, c.audioUrl);
         this.engine.startTask(task.id).catch((e: Error) => {
           logWarn(`下载失败: ${e.message}`);
         });

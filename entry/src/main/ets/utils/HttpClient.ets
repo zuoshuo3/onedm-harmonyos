@@ -341,17 +341,23 @@ export class HttpClient {
   }
 
   /** GET 拉取二进制（如 TS 分片、密钥），非 200/206 抛错 */
-  static async fetchArrayBuffer(url: string, extraHeaders?: Record<string, string>): Promise<ArrayBuffer> {
+  static async fetchArrayBuffer(url: string, extraHeaders?: Record<string, string>,
+    forceIPv4: boolean = false): Promise<ArrayBuffer> {
     const request: http.HttpRequest = http.createHttp();
     const t: Timeouts = HttpClient.timeouts();
     try {
-      const response: http.HttpResponse = await request.request(url, {
+      const reqOptions: http.HttpRequestOptions = {
         method: http.RequestMethod.GET,
         header: HttpClient.mergeHeaders(HttpClient.defaultHeaders, extraHeaders),
         expectDataType: http.HttpDataType.ARRAY_BUFFER,
         connectTimeout: t.connect,
         readTimeout: t.read
-      });
+      };
+      // r599：YouTube 音频流同属 googlevideo，用户 IPv6 出口被封，强制 IPv4。
+      if (forceIPv4) {
+        reqOptions.addressFamily = http.AddressFamily.ONLY_V4;
+      }
+      const response: http.HttpResponse = await request.request(url, reqOptions);
       if (response.responseCode !== 200 && response.responseCode !== 206) {
         throw new Error(`HTTP ${response.responseCode}`);
       }

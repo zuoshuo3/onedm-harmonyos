@@ -651,6 +651,41 @@ export class MediaConverter {
     return await MediaConverter.transcode(srcPath, dstPath, true, onProgress);
   }
 
+  /**
+   * r598：音视频流复制合并（YouTube 分离流用）。video 是无声 mp4、audio 是 m4a，
+   * FFmpeg -c copy 合成有声 mp4，无损、快。FFmpeg 不可用时抛错，由调用方保留无声原文件。
+   */
+  static async mergeAudioVideo(videoPath: string, audioPath: string, outputPath: string,
+    onProgress?: TranscodeProgress): Promise<string> {
+    const bridge: FfmpegBridge | null = await MediaConverter.getFfmpeg();
+    if (!bridge) {
+      throw new Error('FFmpeg 不可用，无法合并音视频');
+    }
+    const srcSize: number = MediaConverter.fileSize(videoPath) + MediaConverter.fileSize(audioPath);
+    const startMs: number = Date.now();
+    let timerId = -1;
+    try {
+      if (onProgress) {
+        timerId = setInterval(() => {
+          try {
+            const dstSize: number = MediaConverter.fileSize(outputPath);
+            onProgress(dstSize, srcSize, Date.now() - startMs);
+          } catch (e) {
+            // 输出文件还没建出来，跳过
+          }
+        }, 500);
+      }
+      logInfo(`mergeAudioVideo 开始: video=${videoPath} audio=${audioPath}`);
+      await bridge.merge(videoPath, audioPath, outputPath);
+      logInfo(`mergeAudioVideo 完成: ${outputPath}`);
+    } finally {
+      if (timerId >= 0) {
+        clearInterval(timerId);
+      }
+    }
+    return outputPath;
+  }
+
   /** FFmpeg 重封装（带输出文件大小轮询进度）。 */
   private static async remuxWithProgress(bridge: FfmpegBridge, srcPath: string, dstPath: string,
     onProgress?: TranscodeProgress): Promise<void> {
@@ -682,6 +717,38 @@ export class MediaConverter {
     } catch (e) {
       return 0;
     }
+  }
+
+  /**
+   * r617：公开的系统重编码入口——把任意可解码容器（WebM/VP9/Opus 等）重编码成
+   * H264/AAC 的 MP4。用于 SABR 录制：MSE 分片是 VP9/Opus，FFmpeg -c copy 塞进
+   * MP4 后鸿蒙系统播放器不认（完全打不开），必须靠系统 AVTranscoder 重编码。
+   * 精简版 FFmpeg 只有 AAC encoder、没有视频 encoder，转不了 VP9→H264，故只能走这条。
+   */
+  static async transcodeToH264Aac(srcPath: string, dstPath: string,
+    onProgress?: TranscodeProgress): Promise<string> {
+    logInfo(`transcodeToH264Aac: ${srcPath} -> ${dstPath}`);
+    // r619：mediaserver 偶发 Service Died（media 服务被系统回收/重启），错误文案明确
+    // 要求「create a new avtranscoder instance again」。这里重建实例重试，最多 3 次，
+    // 每次间隔递增，给 mediaserver 重启留出时间。非 died 类错误不重试，直接抛。
+    let lastErr: Error = new Error('转码未执行');
+    for (let attempt: number = 0; attempt < 3; attempt++) {
+      try {
+        return await MediaConverter.transcode(srcPath, dstPath, false, onProgress);
+      } catch (e) {
+        lastErr = e as Error;
+        logWarn(`transcodeToH264Aac 第${attempt + 1}次失败: ${lastErr.message}`);
+        if (lastErr.message.indexOf('died') < 0 && lastErr.message.indexOf('Service') < 0) {
+          throw lastErr;
+        }
+        if (attempt < 2) {
+          await new Promise<void>((resolve: (v: void) => void): void => {
+            setTimeout(resolve, 1500 * (attempt + 1));
+          });
+        }
+      }
+    }
+    throw lastErr;
   }
 
   private static async transcode(srcPath: string, dstPath: string, audioOnly: boolean,
