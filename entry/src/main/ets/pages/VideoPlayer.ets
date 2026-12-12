@@ -123,15 +123,19 @@ export struct VideoPlayer {
   private rwActive: boolean = false;
   /** 用户正在拖进度条时，onUpdate 不覆盖显示时间 */
   private scrubbing: boolean = false;
-  /** 源回退链：URI 报错 → 原始路径（一次）；再报错 → 系统打开（一次） */
-  private srcRetried: boolean = false;
+  /** r630：源候选链——收敛后 filePath 可能是媒体库沙箱路径，逐个候选试到能播为止；
+   *  全失败才走系统打开。候选见 buildSrcCandidates。 */
+  private srcCandidates: string[] = [];
+  private srcCandidateIndex: number = 0;
   private fellBack: boolean = false;
 
   aboutToAppear(): void {
     this.filePath = this.filePathParam;
     this.fileName = this.fileNameParam.length > 0 ? this.fileNameParam :
       (this.filePath.split('/').pop() ?? '');
-    this.src = MediaHelper.toDocumentUri(this.filePath);
+    this.srcCandidates = this.buildSrcCandidates(this.filePath);
+    this.srcCandidateIndex = 0;
+    this.src = this.srcCandidates[0];
     // r296：认领入口页写入的队列；认领不到（队列为空/换了入口）就退化为单条
     const held: PlayerQueueItem[] = PlayerQueue.get();
     const idx: number = held.findIndex((it: PlayerQueueItem) => it.filePath === this.filePath);
@@ -333,17 +337,50 @@ export struct VideoPlayer {
     this.fileName = item.fileName;
     this.duration = 0;
     this.currentTime = 0;
-    this.srcRetried = false;
+    this.srcCandidates = this.buildSrcCandidates(item.filePath);
+    this.srcCandidateIndex = 0;
     this.fellBack = false;
-    this.src = MediaHelper.toDocumentUri(item.filePath);
+    this.src = this.srcCandidates[0];
     this.pokeControls();
   }
 
-  /** 源加载失败：URI → 原始路径 → 系统打开，逐级回退（各级只走一次） */
+  /**
+   * r630：按路径形态构造源候选链。收敛后的正本是媒体库沙箱路径，Video 组件
+   * 直接喂它常常报 "Video source fd is invalid"（社区实证），故把最可能成功的
+   * 文件管理器文档 URI 放首位，媒体库 file://media URI 次之，原始路径再次。
+   * 普通公共目录/沙箱路径维持原有顺序（文档 URI → 原始路径），行为不变。
+   */
+  private buildSrcCandidates(path: string): string[] {
+    const list: string[] = [];
+    const mediaPrefix: string = '/data/storage/el2/media/';
+    if (path.startsWith(mediaPrefix)) {
+      // 媒体库沙箱路径：转成 file://media/... 资产 URI（媒体库标准播法）
+      list.push(`file://media/${path.substring(mediaPrefix.length)}`);
+      // 再给媒体沙箱路径本身的 file:// 形式
+      list.push(`file://${path}`);
+      // 文档 URI 兜底
+      list.push(MediaHelper.toDocumentUri(path));
+      // r632：最后回退到收敛时的隐藏播放兜底副本（沙箱真实文件，Video 组件稳定可播）
+      const name: string = path.substring(path.lastIndexOf('/') + 1);
+      try {
+        const backup: string = MediaHelper.playbackBackupPath(
+          getContext(this) as common.Context, name);
+        list.push(`file://${backup}`);
+      } catch (e) {
+        // 拿不到 context 就跳过兜底候选
+      }
+    } else {
+      list.push(MediaHelper.toDocumentUri(path));
+      list.push(path);
+    }
+    return list;
+  }
+
+  /** 源加载失败：逐个候选源重试，全部失败后落系统打开（只走一次） */
   private async handleError(): Promise<void> {
-    if (!this.srcRetried) {
-      this.srcRetried = true;
-      this.src = this.filePath;
+    if (this.srcCandidateIndex + 1 < this.srcCandidates.length) {
+      this.srcCandidateIndex++;
+      this.src = this.srcCandidates[this.srcCandidateIndex];
       return;
     }
     if (this.fellBack) {
@@ -351,7 +388,16 @@ export struct VideoPlayer {
     }
     this.fellBack = true;
     const ctx = getContext(this) as common.UIAbilityContext;
-    const ok: boolean = await MediaHelper.openPublicFile(ctx, this.filePath, this.fileName);
+    // r632：媒体库正本不能系统打开，改把隐藏兜底副本导出到公共目录再打开
+    let openPath: string = this.filePath;
+    if (this.filePath.startsWith('/data/storage/el2/media/')) {
+      try {
+        openPath = MediaHelper.playbackBackupPath(ctx as common.Context, this.fileName);
+      } catch (e) {
+        openPath = this.filePath;
+      }
+    }
+    const ok: boolean = await MediaHelper.openPublicFile(ctx, openPath, this.fileName);
     if (!ok) {
       promptAction.showToast({ message: '打不开这个文件（没有能打开它的应用）' });
     }

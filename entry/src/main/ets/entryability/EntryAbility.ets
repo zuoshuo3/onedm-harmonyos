@@ -249,6 +249,14 @@ export default class EntryAbility extends UIAbility {
       // r494：一次性清理 r492/r493 实验功能留在设备上的登录会话 cookie
       // （内部自带完成标记与异常吞没，跑过一次后每次启动直接跳过）
       await LegacyCookieCleanup.runOnce(this.context);
+      // r634：存量去重——老版本把视频正本放公共下载目录、又登记相册，系统文件管理里
+      // 出现两个一样的视频。首帧后公共目录就绪，把这类已完成 mp4 的公共副本搬回沙箱、
+      // 删公共那份（相册那份保留）。内部 best-effort 且幂等，失败不影响启动。
+      DownloadEngine.getInstance().dedupeLegacyGalleryVideos().then((n: void): void => {
+        logInfo('存量相册视频去重检查完成');
+      }).catch((e: Error): void => {
+        logWarn(`存量相册视频去重异常（不影响使用）: ${e.message}`);
+      });
       logInfo('后台初始化完成');
     } catch (e) {
       logError(`后台初始化失败: ${(e as Error).message}`);

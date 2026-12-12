@@ -289,13 +289,19 @@ export class MediaHelper {
    * 打开都还指着它），相册里是另一份拷贝。
    * 需要 ohos.permission.WRITE_IMAGEVIDEO；没授权就记一条日志跳过，不阻塞下载收尾。
    */
+  /**
+   * r634：登记成功返回资产 URI（非空即成功），失败返回 ''。
+   * 正本留在 App 私有沙箱（fs 可访问、播放器稳定），相册那份只是给系统相册看的副本。
+   * 不再试图把媒体库物理路径（/data/storage/el2/media/...）当正本——华为媒体库是系统
+   * 隔离的，第三方 App 根本无法用 fs 访问那个路径，那条收敛路走不通（r630/r632 死代码）。
+   */
   static async registerVideoInGallery(context: common.UIAbilityContext,
-    filePath: string, fileName: string): Promise<boolean> {
+    filePath: string, fileName: string): Promise<string> {
     // r332：先把上下文存下，删任务同步删相册副本时兜底用（见 deleteGalleryCopies）
     MediaHelper.stashGalleryContext(context);
     // 只登记 mp4 视频（.ts 相册不认，转码后才是 mp4）
     if (!fileName.toLowerCase().endsWith('.mp4')) {
-      return false;
+      return '';
     }
     let exists: boolean = false;
     try {
@@ -304,23 +310,23 @@ export class MediaHelper {
       exists = false;
     }
     if (!exists) {
-      return false;
+      return '';
     }
-    // r573：单一正本去重（见 shouldSkipGalleryCopy）
+    // r573：已登记过就不重复建相册副本；返回已有资产 URI（非空=已登记）
     if (MediaHelper.shouldSkipGalleryCopy(filePath, fileName)) {
-      return true;
+      return MediaHelper.loadGalleryMap().get(filePath) ?? '';
     }
+    // r634：只需 WRITE 权限把视频写进相册。不再申请 READ——不再读媒体库物理路径。
     try {
-      // 先拿相册写入权限（已授权不再弹窗）
       const atm: abilityAccessCtrl.AtManager = abilityAccessCtrl.createAtManager();
-      const res = await atm.requestPermissionsFromUser(context, ['ohos.permission.WRITE_IMAGEVIDEO']);
-      if (res.authResults.length === 0 || res.authResults[0] !== 0) {
+      const wr = await atm.requestPermissionsFromUser(context, ['ohos.permission.WRITE_IMAGEVIDEO']);
+      if (wr.authResults.length === 0 || wr.authResults[0] !== 0) {
         logWarn('相册写入权限未授权，视频不进相册（下载本身不受影响）');
-        return false;
+        return '';
       }
     } catch (e) {
-      logWarn(`申请相册写入权限失败: ${(e as Error).message}`);
-      return false;
+      logWarn(`申请相册权限失败: ${(e as Error).message}`);
+      return '';
     }
     try {
       const helper: photoAccessHelper.PhotoAccessHelper =
@@ -338,15 +344,15 @@ export class MediaHelper {
       const written: number = await MediaHelper.writeFileToUri(filePath, uri);
       if (written < 0) {
         logWarn(`视频写进相册失败: ${fileName}`);
-        return false;
+        return '';
       }
       // r332：记下「源路径 → 资产 URI」映射，删任务时好把相册这份一并删掉
       MediaHelper.recordGalleryCopy(context, filePath, uri);
       logInfo(`视频已登记进相册: ${fileName}（${written} 字节）`);
-      return true;
+      return uri;
     } catch (e) {
       logWarn(`视频登记进相册失败: ${(e as Error).message}`);
-      return false;
+      return '';
     }
   }
 
@@ -581,6 +587,63 @@ export class MediaHelper {
       MediaHelper.saveGalleryMap();
     } catch (e) {
       logWarn(`相册副本映射记录失败: ${(e as Error).message}`);
+    }
+  }
+
+  /**
+   * r632：收敛后的隐藏播放兜底副本路径。放在 filesDir/.playback_backup（不是
+   * filesDir/downloads），FileLister 只扫公共下载目录与沙箱 downloads，不会列到它，
+   * 因此既能在媒体库路径播放失败时兜底，又不会在软件文件页/文件管理器里造成重复观感。
+   * 文件名以 .playback_backup 目录隔离，删任务时一并清理。
+   */
+  static playbackBackupPath(context: common.Context, fileName: string): string {
+    return `${context.filesDir}/.playback_backup/${fileName}`;
+  }
+
+  /**
+   * r630：媒体库资产 URI → 第三方应用可访问的媒体沙箱路径。
+   * 华为官方文档《How to Properly Manage Media Assets》给出的对应关系：
+   *   URI  file://media/Photo/222/VID_1234567890_321/B.mp4
+   *   Path /data/storage/el2/media/Photo/222/VID_1234567890_321/B.mp4
+   * 即把 file://media/ 前缀换成 /data/storage/el2/media/，其余逐段一致。
+   * 转不出来（非媒体库 URI）返回 ''，调用方据此放弃收敛、保留原文件。
+   */
+  static mediaUriToSandboxPath(uri: string): string {
+    const prefix: string = 'file://media/';
+    if (uri.startsWith(prefix)) {
+      return `/data/storage/el2/media/${uri.substring(prefix.length)}`;
+    }
+    return '';
+  }
+
+  /**
+   * r634：判断某源路径是否已登记过相册（存量去重迁移用）。
+   * 只读，不建资产、不改映射。
+   */
+  static hasGalleryCopy(sourcePath: string): boolean {
+    return MediaHelper.loadGalleryMap().has(sourcePath);
+  }
+
+  /**
+   * r634：把「源路径 → 资产 URI」映射的键从一个路径换成另一个。
+   * 存量迁移把公共目录正本搬回沙箱后，task.filePath 变了，删任务时 UI 传的是新路径；
+   * 不改键的话 deleteGalleryCopies 会找不到资产，相册那份就删不掉了。
+   */
+  static remapGalleryCopy(oldPath: string, newPath: string): void {
+    try {
+      if (oldPath.length === 0 || newPath.length === 0 || oldPath === newPath) {
+        return;
+      }
+      const map: Map<string, string> = MediaHelper.loadGalleryMap();
+      const uri: string | undefined = map.get(oldPath);
+      if (uri !== undefined && uri.length > 0) {
+        map.delete(oldPath);
+        map.set(newPath, uri);
+        MediaHelper.saveGalleryMap();
+        logInfo(`相册副本映射已切换: ${oldPath} -> ${newPath}`);
+      }
+    } catch (e) {
+      logWarn(`相册副本映射切换失败: ${(e as Error).message}`);
     }
   }
 

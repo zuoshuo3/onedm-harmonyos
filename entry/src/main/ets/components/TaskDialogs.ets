@@ -1398,6 +1398,45 @@ function spLivePlayUrl(rec: Record<string, Object>): string {
   return '';
 }
 
+/**
+ * r638：从 aweme/detail 的 JSON 里抠视频作品的播放地址（墙页兜底用）。
+ * 视频作品的详情在 aweme_detail.video：先取 video.play_addr.url_list 首条 http，
+ * 取不到再退 bit_rate[0].play_addr（与页面 perf 探针 / 实况视频同口径）。
+ * 图文作品没有 video 节点，返回空串，由调用方退回图片逻辑。
+ */
+function spDetailVideoUrl(root: Object | null): string {
+  if (root === null) {
+    return '';
+  }
+  const rec: Record<string, Object> | null = spRecOf(root);
+  if (rec === null) {
+    return '';
+  }
+  const sc: Object | undefined = rec['status_code'];
+  if (typeof sc !== 'number' || (sc as number) !== 0) {
+    return '';
+  }
+  const detail: Record<string, Object> | null = spRecOf(rec['aweme_detail']);
+  if (detail === null) {
+    return '';
+  }
+  const video: Record<string, Object> | null = spRecOf(detail['video']);
+  if (video === null) {
+    return '';
+  }
+  let url: string = spLivePlayUrl(video);
+  if (url.length === 0) {
+    const brs: Object[] | null = spArrOf(video['bit_rate']);
+    if (brs !== null && brs.length > 0) {
+      const br0: Record<string, Object> | null = spRecOf(brs[0]);
+      if (br0 !== null) {
+        url = spLivePlayUrl(br0);
+      }
+    }
+  }
+  return url;
+}
+
 /** r338：cleanapi 换图结果（urls 是换好的全量地址，sub 是实际换掉的张数） */
 class CleanApiOutcome {
   urls: string[] = [];
@@ -1854,6 +1893,8 @@ export struct ShareParseDialog {
   private webRenderHitLogged: boolean = false;
   /** r496：页面错误标记连续命中的轮数（满 2 轮才按页错收尾，防加载中一闪而过的误判） */
   private webErrorStreak: number = 0;
+  /** r637：本次提取是否已因墙页自动重载过一次（最多一次，防无限重载；总时限仍受 webStartAt 约束） */
+  private webWallRetried: boolean = false;
   /** r496：最近一轮读到的页面可见文本（渲染超时失败时若带错误标记，报错带它） */
   private webPageTextLast: string = '';
   private webResolve: ((r: ShareParseResult) => void) | null = null;
@@ -2174,6 +2215,7 @@ export struct ShareParseDialog {
       this.webRenderHitLogged = false;
       this.webErrorStreak = 0;
       this.webPageTextLast = '';
+      this.webWallRetried = false;
       this.webActive = true;
       this.pollCount = 0;
       // r498：提取 Web 与小红书轨共用，UA 可能被小红书提取改成桌面口径——
@@ -2313,15 +2355,17 @@ export struct ShareParseDialog {
       this.runCleanApi(workId, result, deliver);
       return;
     }
-    // r541：图文轨失败兜底——page-error（墙页）/ timeout 收尾且非视频轨时，
-    // 先扣住交付、用作品 id 补发一枪 cleanapi 直取（detail 端点与 Web 页
-    // 面无关，墙页正是它能绕开的场景）；救回按 detail 全量图交付，失败
-    // 才兑现原失败。与换图共用「每次提取至多一枪」口径（两者触发条件
-    // 互斥，天然不会重复发）。dialog-closed / web-error 不进这里：用户
-    // 已关窗、或主文档都没加载起来，不再多等一枪。
+    // r541：失败兜底——page-error（墙页）/ timeout 收尾时，用作品 id 补发
+    // 一枪 detail 直取（detail 端点与 Web 页面无关，墙页正是它能绕开的场景）；
+    // 救回按 detail 交付，失败才兑现原失败。与换图共用「每次提取至多一枪」
+    // 口径（两者触发条件互斥，天然不会重复发）。dialog-closed / web-error
+    // 不进这里：用户已关窗、或主文档都没加载起来，不再多等一枪。
+    // r638：去掉 r541 的「非视频轨」限制——视频作品墙页顶着 /share/video/ 的
+    // URL，被判成 video 页后旧版直接跳过兜底、白白失败。现在视频墙页也发
+    // detail：能抠到 video.play_addr 就交视频（见 runCleanApiRescue），图文仍
+    // 交全量图；没有作品 id 时 cleanApiWorkId 为空，天然不误发。
     if (result === null && error !== null && !this.webCleanApiDone &&
-      (reason === 'page-error' || reason === 'timeout') &&
-      this.webPageType !== 'video' && !this.webExpectVideo) {
+      (reason === 'page-error' || reason === 'timeout')) {
       const rescueId: string = this.cleanApiWorkId();
       if (rescueId.length > 0) {
         this.webCleanApiDone = true;
@@ -2494,20 +2538,35 @@ export struct ShareParseDialog {
       } catch (e) {
         root = null;
       }
-      // 空赢家口径：detail 图数必然多于 0 个赢家，全量图走 fullUrls 出
-      const outcome: CleanApiOutcome = spCleanApiApply([], root);
-      if (outcome.code >= 0) {
-        codeText = `${outcome.code}`;
+      const rootRec: Record<string, Object> | null = root !== null ? spRecOf(root) : null;
+      const detail: Record<string, Object> | null =
+        rootRec !== null ? spRecOf(rootRec['aweme_detail']) : null;
+      let desc: string = '';
+      if (detail !== null && typeof detail['desc'] === 'string') {
+        desc = detail['desc'] as string;
       }
-      if (response.responseCode === 200 && outcome.ok && outcome.fullUrls.length > 0) {
-        let desc: string = '';
-        const rootRec: Record<string, Object> | null = root !== null ? spRecOf(root) : null;
-        const detail: Record<string, Object> | null =
-          rootRec !== null ? spRecOf(rootRec['aweme_detail']) : null;
-        if (detail !== null && typeof detail['desc'] === 'string') {
-          desc = detail['desc'] as string;
+      // r638：视频作品优先——墙页详情页里 aweme_detail.video 带播放地址，
+      // 旧版只走 spCleanApiApply（仅认 images），视频作品取不到图直接救不回。
+      // 先抠 video.play_addr，能组装成视频就直接交付（playwm → play 无水印同口径）。
+      const detailVideo: string = spDetailVideoUrl(root);
+      if (response.responseCode === 200 && detailVideo.startsWith('http')) {
+        const vData: DouyinWebData = new DouyinWebData();
+        vData.video = detailVideo;
+        vData.title = desc;
+        built = ShareParser.douyinVideoResultFromWeb(vData);
+        if (built !== null) {
+          codeText = 'video';
         }
-        built = ShareParser.douyinNoteResultFromDetail(desc, outcome.fullUrls, outcome.fullLiveUrls);
+      }
+      // 视频没拿到（图文作品 / 无 video 节点）再走原来的全量图兜底
+      if (built === null) {
+        const outcome: CleanApiOutcome = spCleanApiApply([], root);
+        if (outcome.code >= 0) {
+          codeText = `${outcome.code}`;
+        }
+        if (response.responseCode === 200 && outcome.ok && outcome.fullUrls.length > 0) {
+          built = ShareParser.douyinNoteResultFromDetail(desc, outcome.fullUrls, outcome.fullLiveUrls);
+        }
       }
     } catch (e) {
       statusText = `err:${spTrunc(spOneLine((e as Error).message), 60)}`;
@@ -2517,7 +2576,9 @@ export struct ShareParseDialog {
     if (built !== null && res !== null) {
       built.candidates = spExpandLiveCandidates(built.candidates);
       logInfo(`ShareParse cleanapi rescue hit n=${built.candidates.length} status=${statusText} code=${codeText}`);
-      logWarn(`抖音页面解析成功(cleanapi兜底): ${built.title}，共 ${built.candidates.length} 张`);
+      // r638：视频直取只有 1 个候选，文案按候选 kind 分清「个/张」，不再一律报「张」
+      const unit: string = built.candidates.length > 0 && built.candidates[0].kind === 'video' ? '个' : '张';
+      logWarn(`抖音页面解析成功(cleanapi兜底): ${built.title}，共 ${built.candidates.length} ${unit}`);
       try {
         this.webController.stop();
       } catch (e) {
@@ -4288,11 +4349,44 @@ export struct ShareParseDialog {
         // 页面正文在长、媒体在进，三条件不齐备，不误伤。
         const errMarker: string = spDouyinErrorMarker(data.pageText);
         const errFrozen: boolean = data.htmlLen > 0 && data.htmlLen === this.webPrevHtmlLen;
-        if (errMarker.length > 0 && !data.hasVideo && !data.video.startsWith('http') &&
-          !data.perf.startsWith('http') && data.imagesAll.length === 0 && errFrozen &&
-          ShareParser.douyinImageResultFromWeb(data) === null) {
+        // r637：墙页专有的成句文案（"请尝试在抖音内观看"等）——出现即可定性，不必等
+        // htmlLen 冻结那几轮；墙页是抖音随机风控，早一拍重载就能早一拍拿到正常页。
+        const wallDecisive: boolean = data.pageText.indexOf('请尝试在抖音内观看') >= 0 ||
+          data.pageText.indexOf('抱歉出错了') >= 0;
+        const wallCond: boolean = errMarker.length > 0 && !data.hasVideo &&
+          !data.video.startsWith('http') && !data.perf.startsWith('http') &&
+          data.imagesAll.length === 0 && (errFrozen || wallDecisive) &&
+          ShareParser.douyinImageResultFromWeb(data) === null;
+        if (wallCond) {
           this.webErrorStreak++;
-          if (this.webErrorStreak >= 2) {
+          // r637：首次判到墙页不急着报失败——自动重载一次（随机风控真机实证同一
+          // 链接手动重试第二次就成功），把「用户手动重试」内化成 App 自己做。
+          // 重置墙页/渲染判定状态后重新加载（带 cache-buster 绕缓存），继续轮询；
+          // 总时限仍受原 25 秒 deadline 约束，不会因重载无限拖延。
+          if (!this.webWallRetried) {
+            this.webWallRetried = true;
+            logInfo(`ShareParse douyin wall page detected, auto-reload once pageText=${spTrunc(spOneLine(data.pageText), 120)}`);
+            this.webErrorStreak = 0;
+            this.webPrevHtmlLen = -999;
+            this.webPageTextLast = '';
+            this.webRenderHitLogged = false;
+            this.webPageType = 'unknown';
+            this.webPageTypeLogged = false;
+            this.webNoVideoStreak = 0;
+            this.webTapIssued = false;
+            this.webPrevImgsAll = [];
+            this.webBestImgsAll = [];
+            const bustUrl: string = this.webTargetUrl +
+              (this.webTargetUrl.indexOf('?') >= 0 ? '&' : '?') + '_wr=' + Date.now();
+            try {
+              this.webController.loadUrl(bustUrl);
+            } catch (e) {
+              logWarn(`抖音墙页自动重载失败: ${(e as Error).message}`);
+            }
+            return;
+          }
+          // r637：重载后仍判墙页即收尾——已给过第二次机会，一次命中就定性，不再干等。
+          if (this.webErrorStreak >= 1) {
             logInfo(`ShareParse douyin pageText=${spTrunc(spOneLine(data.pageText), 200)}`);
             this.logRenderHit('error', '');
             this.settleDouyinWeb(null,
@@ -4348,7 +4442,13 @@ export struct ShareParseDialog {
         // video 只有 blob 地址、或页面有 video 元素还没给地址：都继续等，超时再统一失败。
         // r317：图文收尾只许 note / unknown 页走——视频页的大图只是封面，收下就是误判，
         // 视频页宁可等到 25 秒超时失败，也不许在这里 settle 成图文。
-        if (!data.hasVideo && Date.now() - this.webStartAt >= 3000 && this.webPageType !== 'video') {
+        // r636：图文收尾门槛 3s→2.4s 提速。真机实证（19:32 图文帖）：poll#6
+        // 约 2.5s 时图集与页面已双稳（ia=1、htmlLen 与上一轮相同、图已 loaded），
+        // 却因没到 3s 被这道门槛拦下；poll#7 一个 18 字节的评论/时间戳异步抖动
+        // 让 htmlLen 变化，稳定性被清零，白等到 poll#8 约 3.5s 才收尾。降到 2.4s
+        // 让已稳定的 poll#6 直接收尾，省约 1s。保留 2.4s 下限 + 双稳判定不变，
+        // 仍挡得住 r331 那种「首图平台期、后面才补齐全图」的误收。
+        if (!data.hasVideo && Date.now() - this.webStartAt >= 2400 && this.webPageType !== 'video') {
           if (data.imagesAll.length > 0) {
             // r318：DOM 里有全量图集时以它为准——懒加载可能还在往 DOM 里补图，
             // 须连续两轮逐项不变（稳定）才用 imgsAll 收尾；还没稳定本轮不收尾，

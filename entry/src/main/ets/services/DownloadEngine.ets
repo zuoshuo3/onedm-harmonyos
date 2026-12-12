@@ -1655,6 +1655,8 @@ export class DownloadEngine {
     // 删磁盘文件：本体 + 公共目录里的导出副本一起删。
     // 默认下载位置是沙箱（文件管理器看不到），用户点过“导出”后公共目录里会多一份同名副本；
     // 以前只删本体，导出的副本就留在文件管理器里，看起来像“删了文件还在”。
+    // r634：正本在 App 私有沙箱（或公共目录），直接按路径删即可。相册那份由
+    // deleteGalleryCopies 走 MediaAssetChangeRequest.deleteAssets 单独从媒体库删除。
     DownloadEngine.deleteFileIfExists(task.filePath);
     const pubDir: string = PublicDownloadDir.resolveDir();
     if (pubDir.length > 0) {
@@ -1988,13 +1990,140 @@ export class DownloadEngine {
     }
     try {
       if (this.context && task.fileName.toLowerCase().endsWith('.mp4')) {
+        // r634：登记相册（相册那份可见可播），随后把公共下载目录里的 mp4 正本搬回
+        // App 私有沙箱——新下载与存量走同一条去重路径。这样系统文件管理里只剩
+        // 相册一份，软件内从沙箱正本播放/导出/删除，链路稳定。
         await MediaHelper.registerVideoInGallery(
           this.context as common.UIAbilityContext, task.filePath, task.fileName);
+        await this.collapseVideoToSandbox(task);
       }
     } catch (e) {
-      logWarn(`相册登记失败: ${(e as Error).message}`);
+      logWarn(`相册登记/去重失败: ${(e as Error).message}`);
     }
     this.refreshBackgroundState();
+  }
+
+  /**
+   * r634：把单个已完成视频的正本从公共下载目录搬回 App 私有沙箱（相册那份保留）。
+   * 新下载（runPostProcess 相册登记后）与存量（dedupeLegacyGalleryVideos）共用此路径。
+   * 前置：task 是已完成 mp4、filePath 在公共目录、且相册映射里有这一份——三者缺一
+   * 都不动，绝不删用户唯一副本。全程 best-effort，任一步失败保留原状；幂等（搬过
+   * 的任务 filePath 已不在公共目录，自动跳过）。
+   */
+  private async collapseVideoToSandbox(task: DownloadTaskInfo): Promise<void> {
+    if (!this.context) {
+      return;
+    }
+    if (task.status !== TaskStatus.COMPLETED) {
+      return;
+    }
+    if (!task.fileName.toLowerCase().endsWith('.mp4')) {
+      return;
+    }
+    const pubDir: string = PublicDownloadDir.resolveDir();
+    if (pubDir.length === 0) {
+      return;
+    }
+    const prefix: string = pubDir + '/';
+    const src: string = task.filePath;
+    if (!src.startsWith(prefix)) {
+      // 已在沙箱 / 别处：无需搬
+      return;
+    }
+    // 相册里必须有这一份，才敢删公共正本
+    if (!MediaHelper.hasGalleryCopy(src)) {
+      logWarn(`相册无对应副本，保留公共正本不搬移: ${task.fileName}`);
+      return;
+    }
+    let exists: boolean = false;
+    try {
+      exists = fs.accessSync(src);
+    } catch (e) {
+      exists = false;
+    }
+    if (!exists) {
+      return;
+    }
+    const sandboxDir: string = MediaHelper.sandboxDownloadDir(this.context);
+    let dest: string = `${sandboxDir}/${task.fileName}`;
+    try {
+      const srcSize: number = fs.statSync(src).size;
+      let destOk: boolean = false;
+      try {
+        destOk = fs.accessSync(dest) && fs.statSync(dest).size === srcSize;
+      } catch (e) {
+        destOk = false;
+      }
+      if (!destOk) {
+        // 目标被同名文件占用（大小不同）或不存在：换唯一名，绝不覆盖已有文件
+        const dot: number = task.fileName.lastIndexOf('.');
+        const base: string = dot > 0 ? task.fileName.substring(0, dot) : task.fileName;
+        const ext: string = dot > 0 ? task.fileName.substring(dot) : '';
+        let n: number = 1;
+        while (n <= 999) {
+          const candidate: string = `${sandboxDir}/${base} (${n})${ext}`;
+          let taken: boolean = false;
+          try {
+            taken = fs.accessSync(candidate);
+          } catch (e) {
+            taken = false;
+          }
+          if (!taken) {
+            dest = candidate;
+            break;
+          }
+          n++;
+        }
+        fs.copyFileSync(src, dest);
+        if (fs.statSync(dest).size !== srcSize) {
+          try {
+            fs.unlinkSync(dest);
+          } catch (e) {
+            // 忽略
+          }
+          logWarn(`正本搬移大小不一致，保留公共副本: ${task.fileName}`);
+          return;
+        }
+      }
+    } catch (e) {
+      logWarn(`正本搬移失败，保留原状: ${(e as Error).message}`);
+      return;
+    }
+    // 映射键跟着切换，删任务时仍能同步删相册副本；落库失败则整体回滚
+    MediaHelper.remapGalleryCopy(src, dest);
+    const oldPath: string = task.filePath;
+    const oldName: string = task.fileName;
+    task.filePath = dest;
+    task.fileName = dest.substring(dest.lastIndexOf('/') + 1);
+    try {
+      await this.persistTask(task);
+    } catch (e) {
+      MediaHelper.remapGalleryCopy(dest, src);
+      task.filePath = oldPath;
+      task.fileName = oldName;
+      logWarn(`正本搬移落库失败，保留原状: ${(e as Error).message}`);
+      return;
+    }
+    this.emitStatus(task);
+    this.emitProgress(task, true);
+    try {
+      fs.unlinkSync(src);
+      logInfo(`视频去重完成: ${src} -> ${dest}（公共副本已删，相册那份保留）`);
+    } catch (e) {
+      logWarn(`删公共副本失败（正本已归位，可手动删）: ${(e as Error).message}`);
+    }
+  }
+
+  /**
+   * r634：存量去重——老版本把视频正本放公共下载目录、又登记了相册，系统文件管理里
+   * 出现「图库一份 + Download 一份」两个一样的视频。首帧后公共目录就绪时由
+   * EntryAbility 调用，逐个走 collapseVideoToSandbox（与新建共用、幂等、失败保留原状）。
+   */
+  async dedupeLegacyGalleryVideos(): Promise<void> {
+    const tasks: DownloadTaskInfo[] = Array.from(this.tasks.values());
+    for (const task of tasks) {
+      await this.collapseVideoToSandbox(task);
+    }
   }
 
   /** r600：音频合并硬超时包装——杜绝后台冻结/网络挂起时 Promise 永久 pending，
@@ -2148,6 +2277,13 @@ export class DownloadEngine {
    */
   private async autoMoveToPublicDir(task: DownloadTaskInfo): Promise<void> {
     if (!SettingsStore.getInstance().autoMoveOnComplete) {
+      return;
+    }
+    // r634：mp4 会登记进系统相册（相册已有一份可见副本）。若再把正本移到公共下载
+    // 目录，系统文件管理里就会出现「图库一份 + Download 一份」两个一样的视频。
+    // 视频正本改留 App 私有沙箱：软件内播放/导出/删除都走这条已有链路、稳定可靠，
+    // 系统文件管理也扫不到沙箱。非视频文件（文档/压缩包等）不受影响，照常自动移动。
+    if (task.fileName.toLowerCase().endsWith('.mp4')) {
       return;
     }
     if (!this.tasks.has(task.id)) {

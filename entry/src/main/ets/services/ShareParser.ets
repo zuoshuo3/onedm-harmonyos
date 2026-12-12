@@ -581,7 +581,8 @@ export class ShareParser {
    */
   private static async requestText(url: string, method: http.RequestMethod, ua: string,
     extraHeaders: Record<string, string> | null, body: string | null,
-    redirectsLeft: number, forceIPv4: boolean = false): Promise<HttpTextResult> {
+    redirectsLeft: number, forceIPv4: boolean = false,
+    timeoutMs: number = 15000): Promise<HttpTextResult> {
     const header: Record<string, string> = { 'User-Agent': ua };
     if (extraHeaders) {
       for (const k of Object.keys(extraHeaders)) {
@@ -597,8 +598,8 @@ export class ShareParser {
         method: currentMethod,
         header: header,
         expectDataType: http.HttpDataType.STRING,
-        connectTimeout: 15000,
-        readTimeout: 15000
+        connectTimeout: timeoutMs,
+        readTimeout: timeoutMs
       };
       // r599：YouTube 整条链路（visitorData + player API）强制 IPv4——
       // 用户 IPv6 出口段被 googlevideo 网络层封禁，且 URL 里的 ip= 参数
@@ -2460,7 +2461,9 @@ export class ShareParser {
       '&lang=en&token=' + ShareParser.twitterToken(tweetId);
     let resp: HttpTextResult;
     try {
-      resp = await ShareParser.requestText(apiUrl, http.RequestMethod.GET, DESKTOP_UA, null, null, 5);
+      // r635：推特全链路强制 IPv4（对齐 YouTube——本机 IPv6 出口不稳， syndication
+      // 会抛底层 Internal error）+ 8s 短超时（失败快返，不干等满 15s）
+      resp = await ShareParser.requestText(apiUrl, http.RequestMethod.GET, DESKTOP_UA, null, null, 5, true, 8000);
     } catch (e) {
       logWarn(`ShareParse tw miss reason=network id=${tweetId} msg=${(e as Error).message}`);
       outcome.miss = 'network';
@@ -2528,6 +2531,18 @@ export class ShareParser {
     const outcome: TwHttpOutcome = await ShareParser.twitterSyndication(shareUrl);
     if (outcome.result !== null) {
       return outcome.result;
+    }
+    // r635：补兜底——旧代码 syndication 一失败（哪怕只是底层网络抖动）就直接抛，
+    // 用户看到"一会行一会不行"。现与解析弹窗主链路一致：墓碑 / 404 / 网络抖动
+    // 转 fx+gql 并发竞速命中收工、终局报错；其余确定性 miss 保持 syndication 原文案。
+    if (outcome.miss === 'tombstone' || outcome.miss === 'not-found' || outcome.miss === 'network') {
+      const race: TwGqlOutcome = await ShareParser.twitterFallbackRace(shareUrl);
+      if (race.result !== null) {
+        return race.result;
+      }
+      if (race.terminalMessage.length > 0) {
+        throw new Error(race.terminalMessage);
+      }
     }
     throw new Error(outcome.errorMessage);
   }
@@ -2839,7 +2854,8 @@ export class ShareParser {
     const headers: Record<string, string> = { 'Accept': 'application/json' };
     let resp: HttpTextResult;
     try {
-      resp = await ShareParser.requestText(apiUrl, http.RequestMethod.GET, DESKTOP_UA, headers, null, 5);
+      // r635：与前段一致——强制 IPv4 + 8s 短超时，避免抖动时干等满超时
+      resp = await ShareParser.requestText(apiUrl, http.RequestMethod.GET, DESKTOP_UA, headers, null, 5, true, 8000);
     } catch (e) {
       logWarn(`ShareParse tw fx miss reason=network id=${tweetId} msg=${(e as Error).message}`);
       outcome.miss = 'network';
@@ -2940,6 +2956,68 @@ export class ShareParser {
   }
 
   /**
+   * r636：真·竞速——首个拿到媒体者立即胜出返回，不再干等另一路。
+   * r635 旧版虽并发发起，但收尾用了顺序 await，导致 gql 1s 命中却要等 fx 5s
+   * 的 404 才返回（真机 19:00:55 实证）。改为：任一路拿到 result 就当场 resolve；
+   * 只有一路 miss 时先记账、等另一路；两路都没命中才汇总 terminal / miss。
+   * 胜出后另一路仍会在后台跑完（浪费一点网络），但不再占用用户等待时间。
+   * 两路各自内部已 catch 网络异常返回 outcome，onRejected 仅作兜底计数。
+   */
+  static twitterFallbackRace(shareUrl: string): Promise<TwGqlOutcome> {
+    return new Promise<TwGqlOutcome>((resolve: (v: TwGqlOutcome) => void) => {
+      let settled: boolean = false;
+      let done: number = 0;
+      let fxMiss: string = '';
+      let gqlOut: TwGqlOutcome | null = null;
+
+      // 两路都没命中：汇总终局文案 / miss，一次性收尾
+      const settleFail = (): void => {
+        done++;
+        if (done >= 2 && !settled) {
+          settled = true;
+          const out: TwGqlOutcome = new TwGqlOutcome();
+          if (gqlOut !== null && gqlOut.terminalMessage.length > 0) {
+            out.terminalMessage = gqlOut.terminalMessage;
+          } else {
+            out.miss = gqlOut !== null && gqlOut.miss.length > 0 ? gqlOut.miss : fxMiss;
+          }
+          resolve(out);
+        }
+      };
+
+      // fx 路：命中即胜出
+      ShareParser.twitterFxtwitter(shareUrl).then(
+        (f: TwFxOutcome): void => {
+          if (!settled && f.result !== null) {
+            settled = true;
+            const out: TwGqlOutcome = new TwGqlOutcome();
+            out.result = f.result;
+            resolve(out);
+            return;
+          }
+          fxMiss = f.miss;
+          settleFail();
+        },
+        (): void => { settleFail(); }
+      );
+
+      // gql 路：命中即胜出；terminal 暂存，两路都失败才启用
+      ShareParser.twitterGraphql(shareUrl).then(
+        (g: TwGqlOutcome): void => {
+          gqlOut = g;
+          if (!settled && g.result !== null) {
+            settled = true;
+            resolve(g);
+            return;
+          }
+          settleFail();
+        },
+        (): void => { settleFail(); }
+      );
+    });
+  }
+
+  /**
    * r508：推特 GraphQL 会话路线（链路第三段，syndication 与 r510 的
    * fxtwitter 之后、Web 渲染兜底前，HomeTab 分流调用）。用浏览器现成的 X 登录会话调
    * 官方 TweetResultByRestId：敏感推文在 syndication 是墓碑、在带会话
@@ -3017,7 +3095,8 @@ export class ShareParser {
     };
     let resp: HttpTextResult;
     try {
-      resp = await ShareParser.requestText(apiUrl, http.RequestMethod.GET, DESKTOP_UA, headers, null, 0);
+      // r635：与前段一致——强制 IPv4 + 8s 短超时；gql 不跟跳（带凭证）保持 redirectsLeft=0
+      resp = await ShareParser.requestText(apiUrl, http.RequestMethod.GET, DESKTOP_UA, headers, null, 0, true, 8000);
     } catch (e) {
       logWarn(`ShareParse tw gql miss reason=network id=${tweetId} msg=${(e as Error).message}`);
       outcome.miss = 'network';

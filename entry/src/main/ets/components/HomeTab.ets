@@ -2409,25 +2409,24 @@ export struct HomeTab {
       if (outcome.result !== null) {
         return outcome.result;
       }
-      if (outcome.miss === 'tombstone' || outcome.miss === 'not-found') {
-        // r510：先试 fxtwitter 第三方通道（与 + 老路同端点，用户手机网
-        // 络实证可通、免登录，敏感推文能拿完整候选）——命中即收工，
-        // miss 定性后继续下一段
-        const fx = await ShareParser.twitterFxtwitter(url);
-        if (fx.result !== null) {
-          return fx.result;
+      if (outcome.miss === 'tombstone' || outcome.miss === 'not-found' || outcome.miss === 'network') {
+        // r635：fxtwitter 与 GraphQL 两路并发赛跑——旧代码串行等两段各约 5s
+        // 共 10s，并发后总耗时约 5s（取较慢者）；network 抖动（底面 Internal error）
+        // 也纳入竞速，换独立线路救回。竞速结果复用 TwGqlOutcome：result 命中即
+        // 收工（fx 优先），terminalMessage 终局报错不进 Web。
+        const race = await ShareParser.twitterFallbackRace(url);
+        if (race.result !== null) {
+          return race.result;
         }
-        // r508：再走 GraphQL 会话路线（带浏览器里的 X 登录态调官方
-        // 接口，敏感推文能拿完整媒体）——命中即收工、TweetUnavailable
-        // 终局报错，都不进 Web 轨；其余（无会话 / 墓碑 / 接口错误 /
-        // 无媒体）继续落 Web 渲染兜底
-        const gql = await ShareParser.twitterGraphql(url);
-        if (gql.result !== null) {
-          return gql.result;
+        if (race.terminalMessage.length > 0) {
+          throw new Error(race.terminalMessage);
         }
-        if (gql.terminalMessage.length > 0) {
-          throw new Error(gql.terminalMessage);
+        // 网络抖动且竞速也没命中：不再走重的 Web 渲染兜底（网络问题下大概率同样失败
+        // 且要等页面超时），直接抛 syndication 原文案。
+        if (outcome.miss === 'network') {
+          throw new Error(outcome.errorMessage);
         }
+        // 仅墓碑 / 404 继续落 Web 渲染兜底
         const twExtractor: ((url: string) => Promise<ShareParseResult>) | null = this.shareTwWebExtractor;
         if (twExtractor === null) {
           throw new Error(outcome.errorMessage);
