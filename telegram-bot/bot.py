@@ -35,6 +35,6 @@ app=Client('bot',api_id=int(os.environ['API_ID']),api_hash=os.environ['API_HASH'
 async def h(c,m):
     path=await m.download(file_name='files/')
     name=os.path.basename(path)
-    domain=os.environ.get('RAILWAY_PUBLIC_DOMAIN','')
+    domain='onedm-harmonyos-zuoshuo3.gcorecdn.com'
     await m.reply_text(f'下载链接：https://{domain}/{name}' if domain else f'已收到 {name}')
 app.run()
