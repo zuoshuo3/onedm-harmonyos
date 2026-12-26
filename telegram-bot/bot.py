@@ -53,7 +53,7 @@ async def h(c,m):
     size=getattr(media,'file_size',0) or 0
     if size: SIZES[name]=size; save_sizes()
     domain=os.environ.get('RAILWAY_PUBLIC_DOMAIN','')
-    await m.reply_text(f'下载链接：https://{domain}/{name}' if domain else f'已收到 {name}')
+    await m.reply_text(f'直连（马上点）：https://{domain}/{name}\nGcore加速（下完点）：https://onedm-harmonyos-zuoshuo3.gcorecdn.com/{name}' if domain else f'已收到 {name}')
     async def dl():
         try:
             path=await m.download(file_name=f'files/{name}')
