@@ -287,7 +287,7 @@ export default class EntryAbility extends UIAbility {
       EntryAbility.stashSharedUrl(url);
       return;
     }
-    if (!autoStart && !SettingsStore.getInstance().smartDownload) {
+    if (!SettingsStore.getInstance().smartDownload) {
       EntryAbility.stashSharedUrl(url);
       return;
     }
