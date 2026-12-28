@@ -322,7 +322,8 @@ export class CdpFetcher {
     return CdpFetcher.playlistCapture !== null;
   }
 
-  static async capturePlaylistViaHost(referer: string): Promise<CapturedPlaylist | null> {
+  static async capturePlaylistViaHost(referer: string,
+    timeoutMs: number = CdpFetcher.CAPTURE_TIMEOUT_MS): Promise<CapturedPlaylist | null> {
     if (!CdpFetcher.debuggingEnabled) {
       logWarn('宿主嗅探 Regrab：CDP 调试未开启');
       return null;
@@ -348,7 +349,7 @@ export class CdpFetcher {
         };
         waiter.timer = setTimeout(() => {
           CdpFetcher.settlePlaylistCapture(null);
-        }, CdpFetcher.CAPTURE_TIMEOUT_MS);
+        }, timeoutMs > 0 ? timeoutMs : CdpFetcher.CAPTURE_TIMEOUT_MS);
         CdpFetcher.playlistCapture = waiter;
         // 先登记等待者再连/载页，别漏掉页面刚加载就发出的清单请求；
         // ready 置位前不旁观登记，连接切换期的旧响应不算捕获。

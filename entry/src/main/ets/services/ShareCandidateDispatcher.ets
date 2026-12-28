@@ -390,7 +390,7 @@ export class ShareCandidateDispatcher {
           ? Math.max(0, c.sizeBytes - c.audioSizeBytes) : 0;
         // r958：下载中转（设置开启+200MB 内才走，默认直连）
         const relayUrl: string = c.liveStream ? '' :
-          ServerParseFallback.relayUrlFor(c.url, c.sizeBytes);
+          ServerParseFallback.relayUrlFor(c.url, c.sizeBytes, c.referer);
         if (relayUrl.length > 0) {
           logInfo(`[r958] relay download file=${c.fileName} size=${c.sizeBytes}`);
         }

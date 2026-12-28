@@ -21,7 +21,7 @@ import statfs from '@ohos.file.statvfs';
 import http from '@ohos.net.http';
 import connection from '@ohos.net.connection';
 import { BusinessError } from '@ohos.base';
-import { DownloadTaskInfo, ProgressEvent, SegmentInfo, SegmentStatus, TaskStatus, audioStageText, stageHlsPercent } from '../models/DownloadTask';
+import { DownloadTaskInfo, ProgressEvent, SegmentInfo, SegmentStatus, TaskStatus, isLegalTaskTransition, audioStageText, stageHlsPercent } from '../models/DownloadTask';
 import { DownloadStore } from './DownloadStore';
 import { HlsDownloader, ERR_HOST_BUSY } from './HlsDownloader';
 import { DashDownloader } from './DashDownloader';
@@ -75,6 +75,23 @@ const ERR_PIKPAK_PARALLEL_REJECTED: string = 'PIKPAK_PARALLEL_REJECTED';
 const ERR_PIKPAK_RANGE_DAMAGED: string =
   'PikPak 服务器该文件区间损坏（固定位置返回 416），已停止自动重试；' +
   '可稍后手动重试，或重新从分享链接添加该文件';
+/** r1010：任务槽位排队等待者（第一步队列调度）。seq 入队时一次分配、
+ * 唤醒/优先级变化不改号；同优先级按 seq 先来后到，极速优先（priority=1）
+ * 排在普通任务之前。task 持活引用，排队期间改优先级即时参与下一次授予。 */
+class SlotWaiter {
+  task: DownloadTaskInfo;
+  seq: number = 0;
+  isPikPak: boolean = false;
+  granted: boolean = false;
+  resolve: (granted: boolean) => void = (_granted: boolean): void => {};
+
+  constructor(task: DownloadTaskInfo, seq: number, isPikPak: boolean) {
+    this.task = task;
+    this.seq = seq;
+    this.isPikPak = isPikPak;
+  }
+}
+
 /** r814：PikPak 自适应状态（仅本轮运行内存态，不落库——
  * 下一个文件/下一轮运行重新先试多段）。 */
 class PikPakAdaptiveState {
@@ -389,8 +406,10 @@ export class DownloadEngine {
   /** 593残余(2068)：已取得槽位真正在传输的任务（带宽配额只统计这些，
    * 不含 running 里尚未取得槽位的排队任务） */
   private slotHolders: Set<string> = new Set<string>();
-  /** 等空位的任务唤醒函数 */
-  private waiters: Array<() => void> = [];
+  /** r1010：等空位的任务队列（优先级高者先、同级按 seq 先来后到） */
+  private waiters: SlotWaiter[] = [];
+  /** r1010：入队序号（只增不减，暂停后重新开始重新排队尾） */
+  private waiterSeq: number = 0;
   /** 正在自动转码的任务 id（防重复触发） */
   private autoTranscoding: Set<string> = new Set<string>();
   /** 走过 WebView 兜底的任务 id（和 HLS 一致）：原生被 CDN 按指纹拦过一次后，
@@ -467,10 +486,10 @@ export class DownloadEngine {
         task.interruptedByRestart = true;
         if (task.url.startsWith('youtube-sabr://')) {
           // r758：录制会话随进程消失，残留卡标失败可重试重录，不进普通续传
-          task.status = TaskStatus.FAILED;
+          this.transition(task, TaskStatus.FAILED);
           task.errorMessage = '录制中断（应用重启），点重试重新录制';
         } else {
-          task.status = TaskStatus.PAUSED;
+          this.transition(task, TaskStatus.PAUSED);
           task.errorMessage = '';
         }
         pendingUpdates.push(this.store.updateTask(task));
@@ -492,6 +511,26 @@ export class DownloadEngine {
           if (task.segments.length > 0) {
             task.downloadedSize = sum;
           }
+        }
+      }
+      // r1012：存量误判完成对账——已完成但分片证据明确未下完
+      // （暂停继续空跑误判的存量，如 HLS 16/41），拉回暂停可续传，
+      // 不再占已完成、去重也不会跳过重下。
+      if (task.status === TaskStatus.COMPLETED) {
+        if (!task.isM3u8 && isMpdUrl(task.url)) {
+          task.isMpd = true;
+      task.resumeKindHint = 'dash';
+        }
+        const stockIncomplete: string = this.clearlyIncomplete(task);
+        if (stockIncomplete.length > 0) {
+          logWarn(`[r1012] 存量误判完成拉回暂停（${stockIncomplete}）: ${task.fileName}`);
+          this.transition(task, TaskStatus.PAUSED);
+          task.completedAt = 0;
+          task.errorMessage = '';
+          if (task.isM3u8 && task.hlsBytesDone > 0) {
+            task.downloadedSize = task.hlsBytesDone;
+          }
+          pendingUpdates.push(this.store.updateTask(task));
         }
       }
       this.tasks.set(task.id, task);
@@ -951,6 +990,44 @@ export class DownloadEngine {
     }
   }
 
+  /**
+   * r1014 状态机统一入口：全引擎状态转移只走这里（转移表见
+   * isLegalTaskTransition）。非法转移拦截打日志、状态不变、返回 false，
+   * 调用方原有落库/通知照旧执行（状态没变，重复落库无副作用）。
+   * 标志同步：PAUSED 置 isPaused（此前排队暂停/定时暂停漏置，靠引擎
+   * pauseFlags 兜底）、CANCELED 双置、QUEUED/DOWNLOADING 双清、
+   * COMPLETED/FAILED 清 isPaused。引擎标志守卫：暂停/取消意图在途时
+   * 不许转 QUEUED/DOWNLOADING 复活（排队落库竞态曾把 PAUSED 覆盖回
+   * QUEUED），取消在途不许转 COMPLETED。落库/emit 仍由调用方负责，
+   * 与此前直接赋值口径一致，不动续传记录。
+   */
+  private transition(task: DownloadTaskInfo, to: TaskStatus): boolean {
+    const from: TaskStatus = task.status;
+    const pauseIntent: boolean = this.pauseFlags.has(task.id);
+    const cancelIntent: boolean = this.cancelFlags.has(task.id);
+    if (!isLegalTaskTransition(from, to) ||
+      ((to === TaskStatus.QUEUED || to === TaskStatus.DOWNLOADING) &&
+        (pauseIntent || cancelIntent) && from !== to) ||
+      (to === TaskStatus.COMPLETED && cancelIntent && from !== to)) {
+      logWarn(`[r1014] 非法状态转移拦截 ${from}->${to} pause=${pauseIntent} ` +
+        `cancel=${cancelIntent}: ${task.fileName}`);
+      return false;
+    }
+    task.status = to;
+    if (to === TaskStatus.PAUSED) {
+      task.isPaused = true;
+    } else if (to === TaskStatus.CANCELED) {
+      task.isCanceled = true;
+      task.isPaused = true;
+    } else if (to === TaskStatus.QUEUED || to === TaskStatus.DOWNLOADING) {
+      task.isPaused = false;
+      task.isCanceled = false;
+    } else {
+      task.isPaused = false;
+    }
+    return true;
+  }
+
   private emitStatus(task: DownloadTaskInfo): void {
     // 已删的任务不再发状态（否则正在跑的循环收尾时会把删掉的任务又推回列表）
     if (!this.tasks.has(task.id)) {
@@ -1034,10 +1111,11 @@ export class DownloadEngine {
     task.createdAt = Date.now();
     if (partial) {
       // 未录完：登记为失败任务保留部分文件，用户可见可重试/删除
-      task.status = TaskStatus.FAILED;
+      this.transition(task, TaskStatus.FAILED);
       task.errorMessage = '未录完，已保存部分录制';
     } else {
-      task.status = TaskStatus.COMPLETED;
+      this.transition(task, TaskStatus.COMPLETED);
+      task.completedAt = Date.now();
       task.errorMessage = '';
       task.downloadedSize = task.totalSize;
     }
@@ -1069,7 +1147,7 @@ export class DownloadEngine {
     task.filePath = '';
     task.totalSize = totalSize > 0 ? totalSize : -1;
     task.downloadedSize = 0;
-    task.status = TaskStatus.DOWNLOADING;
+    this.transition(task, TaskStatus.DOWNLOADING);
     task.createdAt = Date.now();
     task.errorMessage = '';
     await this.store.insertTask(task);
@@ -1110,16 +1188,33 @@ export class DownloadEngine {
       task.status === TaskStatus.COMPLETED || task.status === TaskStatus.FAILED) {
       return;
     }
+    // r1012：外部录制完成不只信调用方 size/partial——落盘校验，
+    // 文件不存在/为空/实际小于宣称大小一律按未录完处理。
+    let actualExternalSize: number = 0;
+    try {
+      const extStat: fs.Stat = fs.statSync(filePath);
+      if (extStat.isFile()) {
+        actualExternalSize = extStat.size;
+      }
+    } catch (e) {
+      actualExternalSize = 0;
+    }
+    let isPartial: boolean = partial;
+    if (!isPartial && (actualExternalSize <= 0 || (size > 0 && actualExternalSize < size))) {
+      logWarn(`[r1012] 外部录制宣称完成但落盘不符 actual=${actualExternalSize} claimed=${size}，按未录完: ${fileName}`);
+      isPartial = true;
+    }
     task.fileName = fileName;
     task.filePath = filePath;
-    task.totalSize = size;
-    task.downloadedSize = size;
+    task.totalSize = size > 0 ? size : actualExternalSize;
+    task.downloadedSize = Math.min(actualExternalSize > 0 ? actualExternalSize : size, task.totalSize);
     task.speed = 0;
-    if (partial) {
-      task.status = TaskStatus.FAILED;
+    if (isPartial) {
+      this.transition(task, TaskStatus.FAILED);
       task.errorMessage = '未录完，已保存部分录制';
     } else {
-      task.status = TaskStatus.COMPLETED;
+      this.transition(task, TaskStatus.COMPLETED);
+      task.completedAt = Date.now();
       task.errorMessage = '';
     }
     DownloadEngine.recordArtifact(task, filePath, 'primary');
@@ -1127,7 +1222,7 @@ export class DownloadEngine {
     this.emitStatus(task);
     logInfo(`外部录制任务收尾 status=${task.status} ${fileName} (${size}B)`);
     // r769：外部录制补完成/失败通知（此前只有普通下载有）
-    if (partial) {
+    if (isPartial) {
       DownloadNotifier.getInstance().notifyFailed(taskId, fileName, '未录完，已保存部分录制')
         .catch((e: Error): void => { logWarn(`外部录制失败通知异常: ${e.message}`); });
     } else {
@@ -1143,7 +1238,7 @@ export class DownloadEngine {
       task.status === TaskStatus.COMPLETED) {
       return;
     }
-    task.status = TaskStatus.FAILED;
+    this.transition(task, TaskStatus.FAILED);
     task.errorMessage = message;
     task.speed = 0;
     await this.persistTask(task);
@@ -1305,12 +1400,6 @@ export class DownloadEngine {
     // r170 的会话内复用正好撞上这一点；新取是静默的、无弹窗）。
     // r167 的沙箱保底仍在：确立失败就先存应用专属目录，完成后点“导出”可移到
     // 系统下载目录。公共目录一旦确立，新下载自动走公共目录。
-    if (uiContext) {
-      await PublicDownloadDir.ensurePublicDirPath(uiContext);
-    }
-    if (PublicDownloadDir.resolveDir().length === 0) {
-      logWarn('系统下载目录未确立，下载先存应用专属目录，完成后点“导出”可移到系统下载目录');
-    }
     const suffixM3u8: boolean = url.split('?')[0].toLowerCase().endsWith('.m3u8');
     const bodyM3u8: boolean = (playlistText ?? '').trim().startsWith('#EXTM3U');
     const typeM3u8: boolean = isM3u8ContentType(contentType ?? '');
@@ -1325,7 +1414,7 @@ export class DownloadEngine {
     task.createdAt = Date.now();
     task.isM3u8 = isM3u8;
     task.isMpd = isMpd;
-    task.status = TaskStatus.QUEUED;
+    this.transition(task, TaskStatus.QUEUED);
     task.referer = referer ?? '';
     task.cookies = cookies ?? '';
     task.additionalHeaders = additionalHeaders ?? '';
@@ -1356,9 +1445,17 @@ export class DownloadEngine {
       }
       task.fileName = sanitizeFileName(hidName);
     }
+    // r1006：媒体一律沙箱暂存，完成登记相册；文件管理分类与相册各只一份
+    const hideAtCreate: boolean =
+      DownloadEngine.mayBeGalleryMedia(task.fileName, isM3u8, isMpd);
+    if (!hideAtCreate && uiContext) {
+      await PublicDownloadDir.ensurePublicDirPath(uiContext);
+    }
+    if (!hideAtCreate && PublicDownloadDir.resolveDir().length === 0) {
+      logWarn('系统下载目录未确立，下载先存应用专属目录，完成后点“导出”可移到系统下载目录');
+    }
     // 同名文件唯一化：两条任务写同一个路径会并发写坏，删其中一个还会把另一个的文件删掉
-    // r185 M-41：保持文件夹结构时把链接传进去，按链接路径建子文件夹
-    task.filePath = this.uniquePathFor(task.fileName, task.id, task.url);
+    task.filePath = this.uniquePathFor(task.fileName, task.id, task.url, hideAtCreate);
     const slash: number = task.filePath.lastIndexOf('/');
     if (slash >= 0) {
       task.fileName = task.filePath.substring(slash + 1);
@@ -1430,10 +1527,10 @@ export class DownloadEngine {
           const swapped: string = await this.resolveWebPageTask(task, url);
           if (swapped === 'fetch-failed') {
             logWarn('网页正文拉取失败，任务保留待重试，不判终局失败');
-            task.status = TaskStatus.QUEUED;
+            this.transition(task, TaskStatus.QUEUED);
             task.totalSize = -1;
           } else if (swapped !== 'ok') {
-            task.status = TaskStatus.FAILED;
+            this.transition(task, TaskStatus.FAILED);
             task.errorMessage = ERR_PAGE_NO_MEDIA;
             this.pageNoMediaTasks.add(task.id);
           } else if (!task.isM3u8) {
@@ -1554,7 +1651,7 @@ export class DownloadEngine {
       mediaName = fallbackMediaName(chosen, chosenIsHls, DownloadEngine.pageTitleOf(html));
     }
     task.fileName = sanitizeFileName(mediaName);
-    task.filePath = this.uniquePathFor(task.fileName, task.id, task.url);
+    task.filePath = this.uniquePathFor(task.fileName, task.id, task.url, true);
     const slash: number = task.filePath.lastIndexOf('/');
     if (slash >= 0) {
       task.fileName = task.filePath.substring(slash + 1);
@@ -1823,6 +1920,54 @@ export class DownloadEngine {
 
   /** 593修复(1337)：完成证据复核——成品已落位且完整才允许进完成流程，
    * 不只凭下载计数达到总量。 */
+  // r1012：明确未下完的证据（完成门第二道防线）。只认确凿口径：
+  // HLS 已写片<总片、直链分段未全 DONE、DASH 已下载<总大小。
+  // 直播录制无总大小、音轨合并字段收尾会清零，都不进此门，
+  // 靠 startTask 清标志防空跑；直链大小不一致已有 r936 完成门。
+  private clearlyIncomplete(task: DownloadTaskInfo): string {
+    // 直播录制豁免：旧点播计数残留不能误杀已录成品（续传会截断重录）
+    if (task.liveRecordedSec > 0 || LiveRecorder.isLiveSource(task as LiveRecordTask)) {
+      return '';
+    }
+    if (task.isM3u8 && task.audioUrl.length > 0) {
+      return '独立音轨未合并';
+    }
+    if (task.isM3u8 && task.hlsTotalSegments > 0 &&
+      task.hlsDoneSegments < task.hlsTotalSegments) {
+      return `HLS 分片 ${task.hlsDoneSegments}/${task.hlsTotalSegments}`;
+    }
+    if (task.segments.length > 0) {
+      // 降级单次拉取后库里留着 downloaded=0 的旧分段，不算未下完；
+      // 有分段已下过、又没全 DONE，才是确凿残缺。
+      let anyProgress: boolean = false;
+      let allDone: boolean = true;
+      for (const seg of task.segments) {
+        if (seg.downloaded > 0 || seg.status === SegmentStatus.DONE) {
+          anyProgress = true;
+        }
+        if (seg.status !== SegmentStatus.DONE) {
+          allDone = false;
+        }
+      }
+      if (anyProgress && !allDone) {
+        // 落盘大小与独立口径总大小一致=真完成，旧分段残留不误杀
+        let landed: number = -1;
+        try {
+          landed = fs.statSync(task.filePath).size;
+        } catch (e) {
+          landed = -1;
+        }
+        if (!(task.totalSize > 0 && landed === task.totalSize)) {
+          return '直链分段未全部完成';
+        }
+      }
+    }
+    if (task.isMpd && task.totalSize > 0 && task.downloadedSize < task.totalSize) {
+      return `DASH 已下载 ${task.downloadedSize}/${task.totalSize}`;
+    }
+    return '';
+  }
+
   private verifyFinishedEvidence(task: DownloadTaskInfo): boolean {
     let size: number = -1;
     try {
@@ -1835,6 +1980,9 @@ export class DownloadEngine {
       return false;
     }
     if (size <= 0) {
+      return false;
+    }
+    if (this.clearlyIncomplete(task).length > 0) {
       return false;
     }
     if (task.segments.length > 0) {
@@ -1862,82 +2010,151 @@ export class DownloadEngine {
   // ---------------- 排队（任务级并发上限） ----------------
 
   private async acquireSlot(task: DownloadTaskInfo): Promise<boolean> {
-    const limit: number = Math.max(1, SettingsStore.getInstance().maxParallelTasks);
-    // r816：PikPak 全局串行——已有 PikPak 任务在跑时本任务排队等待
-    // （不占任务槽位、状态 QUEUED），闸释放后由 wakeWaiters 唤醒复检。
-    const isPikPak: boolean = DownloadEngine.isPikPakTask(task);
-    let pikpakQueueLogged: boolean = false;
-    while (this.activeCount >= limit ||
-      (isPikPak && this.pikpakActiveTaskId.length > 0 &&
-        this.pikpakActiveTaskId !== task.id)) {
-      if (isPikPak && this.pikpakActiveTaskId.length > 0 &&
-        this.pikpakActiveTaskId !== task.id && !pikpakQueueLogged) {
-        pikpakQueueLogged = true;
-        logInfo(`[r816] pikpak 全局串行排队等待: ${task.fileName}`);
-      }
-      if (this.pauseFlags.has(task.id) || this.cancelFlags.has(task.id)) {
-        return false;
-      }
-      // 593修复(1065)：先同步登记 waiter 再落库排队状态，落库期间槽位
-      // 释放/暂停唤醒不会错过；醒来后循环复检槽位与停止标记。
-      let wake: () => void = (): void => {};
-      const waited: Promise<void> = new Promise<void>((resolve: () => void): void => {
-        wake = resolve;
-      });
-      this.waiters.push(wake);
-      if (task.status !== TaskStatus.QUEUED) {
-        task.status = TaskStatus.QUEUED;
-        await this.persistTask(task);
-        this.emitStatus(task);
-      }
-      if ((this.activeCount < limit &&
-          !(isPikPak && this.pikpakActiveTaskId.length > 0 &&
-            this.pikpakActiveTaskId !== task.id)) ||
-        this.pauseFlags.has(task.id) || this.cancelFlags.has(task.id)) {
-        const idx: number = this.waiters.indexOf(wake);
-        if (idx >= 0) {
-          this.waiters.splice(idx, 1);
-        }
-        continue;
-      }
-      await waited;
-    }
     if (this.pauseFlags.has(task.id) || this.cancelFlags.has(task.id)) {
       return false;
     }
-    this.activeCount++;
-    this.slotHolders.add(task.id);
-    if (isPikPak) {
-      this.pikpakActiveTaskId = task.id;
+    // r1010：同一任务重复入队不双占槽位（startTask 的 running 守卫之外再兜底）；
+    // 已持有槽位或已在队列中的重复调用直接返回 false，由首个调用继续。
+    if (this.slotHolders.has(task.id)) {
+      return false;
     }
-    // 取得槽位后才激活极速优先配额登记
-    SpeedLimiter.getInstance().setTaskPriority(task.id, task.priority, true);
+    for (const w of this.waiters) {
+      if (w.task.id === task.id) {
+        return false;
+      }
+    }
+    const isPikPak: boolean = DownloadEngine.isPikPakTask(task);
+    this.waiterSeq++;
+    const waiter: SlotWaiter = new SlotWaiter(task, this.waiterSeq, isPikPak);
+    const waited: Promise<boolean> = new Promise<boolean>(
+      (resolve: (granted: boolean) => void): void => {
+        waiter.resolve = resolve;
+      });
+    this.waiters.push(waiter);
+    // 先同步调度一次：有空位且轮到本任务（极速优先/先来后到）立即授予，
+    // 不闪 QUEUED 状态；新任务也不能插队抢先于已排队的可运行任务。
+    this.scheduleWaiters();
+    if (!waiter.granted) {
+      if (isPikPak && this.pikpakActiveTaskId.length > 0 &&
+        this.pikpakActiveTaskId !== task.id) {
+        logInfo(`[r816] pikpak 全局串行排队等待: ${task.fileName}`);
+      }
+      logInfo(`[r1010] 任务排队等待槽位: ${task.fileName} priority=${task.priority} ` +
+        `seq=${waiter.seq} active=${this.activeCount} waiting=${this.waiters.length}`);
+      if (task.status !== TaskStatus.QUEUED) {
+        this.transition(task, TaskStatus.QUEUED);
+        try {
+          await this.persistTask(task);
+        } catch (persistErr) {
+          // r1010 审查 P1：排队状态落库失败不能留孤儿等待者——摘除队列、
+          // 已授予则释放槽位，再抛给调用方落失败，防槽位/PikPak 闸泄漏。
+          const orphanIdx: number = this.waiters.indexOf(waiter);
+          if (orphanIdx >= 0) {
+            this.waiters.splice(orphanIdx, 1);
+          }
+          if (waiter.granted) {
+            this.releaseSlot(task.id);
+          }
+          throw new Error((persistErr as Error).message);
+        }
+        this.emitStatus(task);
+      }
+      // 落库期间槽位释放/暂停/改优先级都可能改变局面，再调度一次防丢唤醒；
+      // 本等待者若已被授予/清出队列，scheduleWaiters 不会重复处理。
+      this.scheduleWaiters();
+    }
+    const granted: boolean = await waited;
+    if (!granted) {
+      return false;
+    }
+    // 授予后、醒来前被暂停/取消：槽位已预留，必须释放给下一位，
+    // 不能带着暂停标志继续开下（旧广播唤醒靠循环复检，本口径等价）。
+    if (this.pauseFlags.has(task.id) || this.cancelFlags.has(task.id)) {
+      this.releaseSlot(task.id);
+      return false;
+    }
     return true;
   }
 
-  private releaseSlot(taskId: string = ''): void {
-    if (taskId.length > 0) {
-      this.slotHolders.delete(taskId);
-      // r816：释放 PikPak 全局串行闸
-      if (this.pikpakActiveTaskId === taskId) {
-        this.pikpakActiveTaskId = '';
+  /**
+   * r1010：队列调度（第一步，只动槽位授予，不动状态机/续传）。
+   * 同步完成「选人+预留槽位」：极速优先（priority 大）先、同级 seq 小者先；
+   * PikPak 全局串行闸只挡 PikPak 任务本身，队首被闸挡住时后面的普通任务
+   * 仍可使用空槽位。暂停/取消的等待者先清出队列并以 false 唤醒。
+   * 每次授予后循环复检，直到无空位或无可运行等待者——一次释放可补满
+   * 多个空位（并发上限调高后新任务入队也会触发补满，且先补排队者）。
+   */
+  private scheduleWaiters(): void {
+    // 清出排队期间被暂停/取消的等待者
+    for (let i: number = this.waiters.length - 1; i >= 0; i--) {
+      const w: SlotWaiter = this.waiters[i];
+      if (this.pauseFlags.has(w.task.id) || this.cancelFlags.has(w.task.id)) {
+        this.waiters.splice(i, 1);
+        w.resolve(false);
       }
     }
-    if (this.activeCount > 0) {
-      this.activeCount--;
+    while (true) {
+      const limit: number = Math.max(1, Math.min(5, SettingsStore.getInstance().maxParallelTasks));
+      if (this.activeCount >= limit) {
+        return;
+      }
+      let best: SlotWaiter | null = null;
+      for (const w of this.waiters) {
+        if (w.isPikPak && this.pikpakActiveTaskId.length > 0 &&
+          this.pikpakActiveTaskId !== w.task.id) {
+          continue;
+        }
+        if (best === null || w.task.priority > best.task.priority ||
+          (w.task.priority === best.task.priority && w.seq < best.seq)) {
+          best = w;
+        }
+      }
+      if (best === null) {
+        return;
+      }
+      const chosen: SlotWaiter = best;
+      const idx: number = this.waiters.indexOf(chosen);
+      if (idx >= 0) {
+        this.waiters.splice(idx, 1);
+      }
+      this.slotHolders.add(chosen.task.id);
+      this.activeCount = this.slotHolders.size;
+      if (chosen.isPikPak) {
+        this.pikpakActiveTaskId = chosen.task.id;
+      }
+      chosen.granted = true;
+      // 取得槽位后才激活极速优先配额登记
+      SpeedLimiter.getInstance().setTaskPriority(chosen.task.id, chosen.task.priority, true);
+      logInfo(`[r1010] 队列授予槽位: ${chosen.task.fileName} priority=${chosen.task.priority} ` +
+        `seq=${chosen.seq} active=${this.activeCount}/${limit} waiting=${this.waiters.length}`);
+      chosen.resolve(true);
     }
-    // r816：唤醒全部排队者复检（队首可能是被 PikPak 闸挡住的任务，
-    // 只唤醒队首会让后面可跑的任务干等）；醒来各自复检槽位与闸。
-    this.wakeWaiters();
   }
 
-  /** 唤醒所有排队中的任务（暂停/取消时用，让它们重新判断标志位退出等待） */
-  private wakeWaiters(): void {
-    const list: Array<() => void> = this.waiters;
-    this.waiters = [];
-    for (const w of list) {
-      w();
+  private releaseSlot(taskId: string = ''): void {
+    // r1010：只释放确实持有槽位的任务，重复释放不误减 activeCount
+    if (taskId.length === 0 || !this.slotHolders.has(taskId)) {
+      this.scheduleWaiters();
+      return;
     }
+    this.slotHolders.delete(taskId);
+    // r816：释放 PikPak 全局串行闸
+    if (this.pikpakActiveTaskId === taskId) {
+      this.pikpakActiveTaskId = '';
+    }
+    this.activeCount = this.slotHolders.size;
+    // r1010：按优先级+先来后到授予下一位（不再广播唤醒全部抢槽）
+    this.scheduleWaiters();
+  }
+
+  /** 排队局面变化时重新调度（暂停/取消排队任务、改优先级等入口共用） */
+  private wakeWaiters(): void {
+    this.scheduleWaiters();
+  }
+
+  /** r1010：设置里调高任务数后唤醒队列补位（调低不抢占，等自然回落） */
+  wakeQueueScheduling(): void {
+    this.scheduleWaiters();
   }
 
   /** 开始（或继续）一个任务；没空位就排队等着 */
@@ -2186,24 +2403,43 @@ export class DownloadEngine {
     // 不能把这个失败又冲掉）；自动重试走 retryTask，那边也拦，这里是双保险。
     if (this.pageNoMediaTasks.has(taskId) ||
       (task.status === TaskStatus.FAILED && task.errorMessage === ERR_PAGE_NO_MEDIA)) {
-      if (task.status !== TaskStatus.FAILED || task.errorMessage !== ERR_PAGE_NO_MEDIA) {
-        task.status = TaskStatus.FAILED;
+      if ((task.status !== TaskStatus.FAILED || task.errorMessage !== ERR_PAGE_NO_MEDIA) &&
+        task.status !== TaskStatus.CANCELED && task.status !== TaskStatus.COMPLETED) {
+        this.transition(task, TaskStatus.FAILED);
         task.errorMessage = ERR_PAGE_NO_MEDIA;
         await this.persistTask(task);
         this.emitStatus(task);
       }
       return;
     }
+    // r1014 审查 P1-2/P1-3：已完成不被陈旧快照拉起半拦截重下；探测期间
+    // 已取消的任务不被调用方无条件 startTask 清标志复活（手动重试走
+    // retryTask，那边先清取消标志表意）。
+    if (task.status === TaskStatus.COMPLETED) {
+      logInfo(`已完成任务不重新下载: ${task.fileName}`);
+      return;
+    }
+    if (task.status === TaskStatus.CANCELED && this.cancelFlags.has(taskId)) {
+      logInfo(`已取消任务不复活（重试请走 retryTask）: ${task.fileName}`);
+      return;
+    }
+    this.pauseFlags.delete(taskId);
+    this.cancelFlags.delete(taskId);
+    // r1012：任务对象标志与引擎标志同步清——pauseTask 置 task.isPaused=true 后，
+    // 继续时只清引擎标志会让 runOnce 入口直接 return 空跑，尾巴误判完成
+    // （真机 HLS 16/41 片暂停继续后突然已完成）。startTask 即继续意图，
+    // 全类型（HLS/DASH/直链/直播/音轨合并）统一在此清。
+    task.isPaused = false;
+    task.isCanceled = false;
+    // 清标志须在首个 await 之前：窗口内新置的暂停/取消不能被抹掉（审查 P1）
     // 仅 Wi-Fi 设置：当前不是 Wi-Fi 就不开始，任务置为已暂停并写明原因
     if (SettingsStore.getInstance().wifiOnly && !(await DownloadEngine.isWifiConnected())) {
-      task.status = TaskStatus.PAUSED;
+      this.transition(task, TaskStatus.PAUSED);
       task.errorMessage = '仅 Wi-Fi 下载已开启，当前不是 Wi-Fi 网络';
       await this.persistTask(task);
       this.emitStatus(task);
       return;
     }
-    this.pauseFlags.delete(taskId);
-    this.cancelFlags.delete(taskId);
     // r491：任务一旦真正开始（手动点开始、定时到期、自动续传都算），定时标记
     // 即消费掉，防到期检查把在跑/已跑完的任务再拉一次；单任务限速同步登记
     // 给限速器（aria2 直链另经桥的 max-download-limit 下发，见 tryAria2DirectVideo）。
@@ -2240,7 +2476,7 @@ export class DownloadEngine {
       // 不会自己变多，用户清空间后手动重试即可），toast+日志明示。
       const spaceReason: string = this.checkDiskSpace(task);
       if (spaceReason.length > 0) {
-        task.status = TaskStatus.FAILED;
+        this.transition(task, TaskStatus.FAILED);
         task.errorMessage = spaceReason;
         task.speed = 0;
         try {
@@ -2259,7 +2495,7 @@ export class DownloadEngine {
       // QUEUED 等待态显示等待原因，到点自动重试，不发请求不报错
       const coolRemain: number = HttpClient.rateLimitRemainingSec(task.url);
       if (coolRemain > 0 && !task.isM3u8) {
-        task.status = TaskStatus.QUEUED;
+        this.transition(task, TaskStatus.QUEUED);
         task.errorMessage = '';
         task.recoveryText = `等待重试（429限流，${coolRemain}秒后自动继续）`;
         await this.persistTask(task);
@@ -2269,10 +2505,32 @@ export class DownloadEngine {
         this.refreshBackgroundState();
         return;
       }
-      task.status = TaskStatus.DOWNLOADING;
+      // r1010 审查 P1：授予槽位后、开下前被暂停/取消/删除的，不覆盖状态开跑
+      if (this.pauseFlags.has(taskId) || this.cancelFlags.has(taskId) ||
+        !this.tasks.has(taskId)) {
+        if (this.pauseFlags.has(taskId) && !this.cancelFlags.has(taskId) &&
+          this.tasks.has(taskId)) {
+          await this.onTaskPaused(task, '排队期间用户暂停');
+        }
+        return;
+      }
+      this.transition(task, TaskStatus.DOWNLOADING);
       task.errorMessage = '';
       task.recoveryText = '';
       await this.persistTask(task);
+      // 落库期间被暂停/取消/删除：同样不进下载器，finally 释放槽位给下一位
+      if (this.pauseFlags.has(taskId) || this.cancelFlags.has(taskId) ||
+        !this.tasks.has(taskId)) {
+        if (this.pauseFlags.has(taskId) && !this.cancelFlags.has(taskId) &&
+          this.tasks.has(taskId)) {
+          await this.onTaskPaused(task, '排队期间用户暂停');
+        } else if (this.cancelFlags.has(taskId) && this.tasks.has(taskId)) {
+          this.transition(task, TaskStatus.CANCELED);
+          await this.persistTask(task);
+          this.emitStatus(task);
+        }
+        return;
+      }
       this.emitStatus(task);
       this.refreshBackgroundState();
       await this.runTaskWithRecovery(task);
@@ -2290,13 +2548,21 @@ export class DownloadEngine {
           await this.onTaskPaused(task);
         }
       } else if (task.status === TaskStatus.DOWNLOADING && !this.cancelFlags.has(taskId)) {
-        await this.onTaskCompleted(task);
+        // r1012：完成前分片证据门——下载器正常返回但证据明确未下完
+        // （空跑/漏检），落暂停不报完成、不登记相册，用户继续可续传。
+        const incomplete: string = this.clearlyIncomplete(task);
+        if (incomplete.length > 0) {
+          logWarn(`[r1012] 完成证据不足（${incomplete}），不报完成落暂停: ${task.fileName}`);
+          await this.onTaskPaused(task, '未下完，不报完成');
+        } else {
+          await this.onTaskCompleted(task);
+        }
       }
     } catch (e) {
       // 593修复(1347)：加载清单/排队期间异常也要落失败原因，不静默卡等待；
       // 用户暂停/取消/删除导致的异常除外。
       if (!this.pauseFlags.has(taskId) && !this.cancelFlags.has(taskId) &&
-        this.tasks.has(taskId) && task.status !== TaskStatus.COMPLETED &&
+        this.tasks.has(taskId) && (task.status as number) !== TaskStatus.COMPLETED &&
         task.status !== TaskStatus.CANCELED) {
         await this.onTaskFailed(task, (e as Error).message);
       }
@@ -2550,7 +2816,7 @@ export class DownloadEngine {
             let offset: number = from;
             while (offset <= to) {
               const buffer: ArrayBuffer = await HttpClient.fetchRange(url, offset, to,
-                headers, undefined, '', task.totalSize);
+                headers, undefined, '', task.totalSize, this.segmentHooks(task.id));
               if (buffer.byteLength <= 0 || buffer.byteLength > to - offset + 1) {
                 throw new Error(`Range 补齐长度不符（区间 ${offset}-${to}，实际 ${buffer.byteLength}）`);
               }
@@ -2855,6 +3121,7 @@ export class DownloadEngine {
   }
 
   private async tryAria2DirectVideoInner(task: DownloadTaskInfo): Promise<boolean> {
+    task.resumeKindHint = 'aria2';
     const lowerUrl: string = task.url.toLowerCase();
     if (!lowerUrl.startsWith('http://') && !lowerUrl.startsWith('https://') &&
       !lowerUrl.startsWith('ftp://')) {
@@ -3346,6 +3613,10 @@ export class DownloadEngine {
   }
 
   private async runOnce(task: DownloadTaskInfo): Promise<void> {
+    if (this.pauseFlags.has(task.id) || this.cancelFlags.has(task.id) ||
+      task.isPaused || task.isCanceled) {
+      return;
+    }
     this.metric('task_start', task);
     // r587：DASH——isMpd 不落库，重启后按后缀/正文再判定
     if (!task.isM3u8 && (task.isMpd || isMpdUrl(task.url) || looksLikeMpdText(task.playlistText))) {
@@ -3363,6 +3634,10 @@ export class DownloadEngine {
     if (task.isM3u8) {
       const livePlaylistUrl: string =
         await LiveRecorder.probeLiveHls(task as LiveRecordTask);
+      if (this.pauseFlags.has(task.id) || this.cancelFlags.has(task.id) ||
+        task.isPaused || task.isCanceled) {
+        return;
+      }
       if (livePlaylistUrl.length > 0) {
         this.metric('route_selected', task, 'live_hls');
         await LiveRecorder.recordHls(task as LiveRecordTask, livePlaylistUrl,
@@ -3514,6 +3789,7 @@ export class DownloadEngine {
         killed++;
       });
     }
+    killed += HttpClient.destroyByTask(taskId);
     if (killed > 0) {
       logInfo(`[r882] 下载秒断: ${why} 触发，任务 ${taskId} 在途请求 ${killed} 条已 destroy`);
     }
@@ -3522,6 +3798,7 @@ export class DownloadEngine {
   /** r882：分段 fetchRange 登记钩子（请求创建登记、结束注销，只删自己那条）。 */
   private segmentHooks(taskId: string): FetchRangeHooks {
     return {
+      taskId: taskId,
       onRequestReady: (req: http.HttpRequest): void => {
         let set: Set<http.HttpRequest> | undefined =
           this.activeSegmentRequests.get(taskId);
@@ -3562,7 +3839,7 @@ export class DownloadEngine {
     if (task.status === TaskStatus.QUEUED) {
       // 排队中：直接置暂停并叫醒排队循环
       this.pauseFlags.add(taskId);
-      task.status = TaskStatus.PAUSED;
+      this.transition(task, TaskStatus.PAUSED);
       task.errorMessage = '';
       await this.persistTask(task);
       this.emitStatus(task);
@@ -3594,7 +3871,7 @@ export class DownloadEngine {
     // （慢 CDN 上一批要二十多秒，按钮看起来像没反应）。在途分片仍由下载器
     // 自己停下；startTask 的尾巴负责最后对账（见 onTaskPaused，日志在那边打，
     // 这里不重复打）。
-    task.status = TaskStatus.PAUSED;
+    this.transition(task, TaskStatus.PAUSED);
     task.speed = 0;
     task.audioStage = ''; task.recoveryText = ''; // r616/r626：暂停即清阶段文案
     await this.persistTask(task);
@@ -3711,6 +3988,8 @@ export class DownloadEngine {
       return;
     }
     task.priority = priority === 1 ? 1 : 0;
+    // r1010：排队中改优先级即时参与队列排序（有空位时可能当场授予）
+    this.wakeWaiters();
     if (this.slotHolders.has(taskId)) {
       SpeedLimiter.getInstance().setTaskPriority(taskId, task.priority, true);
     }
@@ -3874,14 +4153,14 @@ export class DownloadEngine {
     task.scheduledAt = atMs;
     if (task.status === TaskStatus.QUEUED) {
       this.pauseFlags.add(taskId);
-      task.status = TaskStatus.PAUSED;
+      this.transition(task, TaskStatus.PAUSED);
       task.errorMessage = '';
       await this.persistTask(task);
       this.emitStatus(task);
       this.wakeWaiters();
     } else {
       if (task.status === TaskStatus.FAILED) {
-        task.status = TaskStatus.PAUSED;
+        this.transition(task, TaskStatus.PAUSED);
       }
       await this.persistTask(task);
       this.emitStatus(task);
@@ -4114,7 +4393,7 @@ export class DownloadEngine {
     this.cancelDirectAria2Run(taskId);
     this.wakeWaiters();
     task.sessionWaiting = false; task.parkedWaiting = false; task.audioStage = ''; task.recoveryText = ''; // r473/r626：收尾清阶段标记
-    task.status = TaskStatus.CANCELED;
+    this.transition(task, TaskStatus.CANCELED);
     await this.persistTask(task);
     this.emitStatus(task);
     this.refreshBackgroundState();
@@ -4269,16 +4548,38 @@ export class DownloadEngine {
     // 以前只删本体，导出的副本就留在文件管理器里，看起来像“删了文件还在”。
     // r634：正本在 App 私有沙箱（或公共目录），直接按路径删即可。相册那份由
     // deleteGalleryCopies 走 MediaAssetChangeRequest.deleteAssets 单独从媒体库删除。
-    if (this.isReferencedByOtherTask(taskId, task.filePath)) {
+    // r1009：已完成任务旧路径失效（清洗版文件名）时先找回真实正本再删，
+    // 大小证据对上才认，防删同系列别人的文件
+    let primaryPath: string = task.filePath;
+    if (task.status === TaskStatus.COMPLETED && this.context &&
+      !MediaHelper.pathReadable(primaryPath)) {
+      const resolved: string = MediaHelper.resolveExistingMediaPath(
+        task.filePath, task.fileName, this.context.filesDir,
+        task.totalSize > 0 ? task.totalSize : task.downloadedSize);
+      const artifactOwned: boolean = DownloadEngine.artifactsOf(task)
+        .some((rec: ArtifactRecord): boolean => rec.path === resolved &&
+          DownloadEngine.artifactFileState(task, resolved) === 'valid');
+      if (resolved.length > 0 && (artifactOwned ||
+        ((task.totalSize > 0 || task.downloadedSize > 0) &&
+          DownloadEngine.numberedEvidenceOk(task, resolved)))) {
+        primaryPath = resolved;
+      } else if (resolved.length > 0) {
+        residual = '文件归属无法核实，已保留';
+        logWarn(`删除任务跳过归属未核实的找回正本: ${resolved}`);
+      }
+    }
+    if (this.isReferencedByOtherTask(taskId, primaryPath)) {
       residual = '文件被其他任务引用，已保留';
-      logWarn(`删除任务跳过被其他任务引用的正本: ${task.filePath}`);
-    } else if (DownloadEngine.artifactFileState(task, task.filePath) === 'missing') {
+      logWarn(`删除任务跳过被其他任务引用的正本: ${primaryPath}`);
+    } else if (primaryPath === task.filePath &&
+      DownloadEngine.artifactFileState(task, task.filePath) === 'missing') {
       logInfo(`删除任务：正本文件已不存在，跳过: ${task.filePath}`);
-    } else if (this.primaryReplaced(task, task.filePath)) {
+    } else if (primaryPath === task.filePath &&
+      this.primaryReplaced(task, task.filePath)) {
       residual = '文件可能已被替换，已保留';
       logWarn(`删除任务跳过指纹对不上的正本（可能已被替换）: ${task.filePath}`);
     } else {
-      DownloadEngine.deleteFileIfExists(task.filePath);
+      DownloadEngine.deleteFileIfExists(primaryPath);
     }
     for (const rec of DownloadEngine.artifactsOf(task)) {
       if (rec.path === task.filePath) {
@@ -4544,8 +4845,22 @@ export class DownloadEngine {
     if (dot < 0) {
       return false;
     }
-    return ['jpg', 'jpeg', 'png', 'webp', 'gif', 'avif', 'bmp']
+    return ['jpg', 'jpeg', 'png', 'webp', 'gif', 'avif', 'bmp', 'heic', 'heif']
       .includes(name.substring(dot + 1).toLowerCase());
+  }
+
+  /** 建任务时是否可能是相册媒体：已知非媒体放行公共，未知类型关时先沙箱防曝光 */
+  private static mayBeGalleryMedia(name: string, isM3u8: boolean, isMpd: boolean): boolean {
+    if (isM3u8 || isMpd || DownloadEngine.isSandboxMediaName(name)) {
+      return true;
+    }
+    const dot: number = name.lastIndexOf('.');
+    if (dot < 0) {
+      return true;
+    }
+    const ext: string = name.substring(dot + 1).toLowerCase();
+    const knownNonMedia: string[] = ['pdf', 'zip', 'rar', '7z', 'tar', 'gz', 'apk', 'hap', 'exe', 'msi', 'dmg', 'pkg', 'deb', 'rpm', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'txt', 'srt', 'ass', 'vtt', 'mp3', 'm4a', 'aac', 'ogg', 'opus', 'flac', 'wav', 'torrent', 'iso', 'bin', 'json', 'xml', 'html', 'htm'];
+    return !knownNonMedia.includes(ext);
   }
 
   /** 沙箱媒体名（视频+图片）：正本收敛/孤儿清理的范围判定 */
@@ -4555,7 +4870,7 @@ export class DownloadEngine {
       return false;
     }
     return ['mp4', 'mkv', 'mov', 'webm', 'avi', 'ts', 'm4v',
-      'jpg', 'jpeg', 'png', 'webp', 'gif', 'avif', 'bmp']
+      'jpg', 'jpeg', 'png', 'webp', 'gif', 'avif', 'bmp', 'heic', 'heif']
       .includes(name.substring(dot + 1).toLowerCase());
   }
 
@@ -4680,6 +4995,10 @@ export class DownloadEngine {
         }
       }
     }
+    // r1014：手动重试是明确意图，先清暂停/取消标志再拉起（startTaskInner
+    // 对 CANCELED+cancelFlag 的复活守卫据此区分探测期取消）
+    this.pauseFlags.delete(taskId);
+    this.cancelFlags.delete(taskId);
     await this.startTask(taskId);
   }
 
@@ -4922,7 +5241,7 @@ export class DownloadEngine {
       return; // r894 已删/取消中不再发暂停通知、不落库复活
     }
     task.sessionWaiting = false; task.parkedWaiting = false; task.audioStage = ''; task.recoveryText = ''; // r473/r626：收尾清阶段标记
-    task.status = TaskStatus.PAUSED;
+    this.transition(task, TaskStatus.PAUSED);
     task.speed = 0;
     task.errorMessage = '';
     await this.persistTask(task);
@@ -5084,6 +5403,19 @@ export class DownloadEngine {
   }
 
   private async onTaskCompleted(task: DownloadTaskInfo): Promise<void> {
+    // r1014 审查 P1-1：取消中/已取消不进完成收尾（await 间隙取消后
+    // 不发完成通知、不跑后处理、不覆盖取消态）
+    if (task.status === TaskStatus.CANCELED || this.cancelFlags.has(task.id)) {
+      logWarn(`[r1014] 已取消任务跳过完成收尾: ${task.fileName}`);
+      return;
+    }
+    // r1012：完成入口兜底，任一调用方漏检都不许残缺落完成/登记相册
+    const incompleteGate: string = this.clearlyIncomplete(task);
+    if (incompleteGate.length > 0) {
+      logWarn(`[r1012] onTaskCompleted 拦截残缺完成（${incompleteGate}）: ${task.fileName}`);
+      await this.onTaskPaused(task, '未下完，不报完成');
+      return;
+    }
     if (task.traceId.length > 0) {
       logInfo(`[r925] douyin trace=${task.traceId} stage=download-complete-check task=${task.id} ` +
         `downloaded=${task.downloadedSize} total=${task.totalSize}`);
@@ -5095,7 +5427,7 @@ export class DownloadEngine {
       const landed: LandedHtml = this.readLandedHtml(task);
       if (landed.readFailed) {
         logWarn(`自检A组(H29)：下载完成校验失败，无法读取成品文件（${task.filePath}）: ${task.fileName}`);
-        task.status = TaskStatus.FAILED;
+        this.transition(task, TaskStatus.FAILED);
         task.errorMessage = '下载完成校验失败：无法读取成品文件，请重试';
         task.speed = 0;
         this.metric('task_failed', task, '', 0, 'ERR_LANDED_UNREADABLE');
@@ -5113,7 +5445,7 @@ export class DownloadEngine {
             return;
           }
           this.removeHtmlLandingFile(task);
-          task.status = TaskStatus.FAILED;
+          this.transition(task, TaskStatus.FAILED);
           task.errorMessage = '下载到的不是媒体文件（站点返回非媒体内容），未登记相册';
           task.speed = 0;
           this.metric('task_failed', task, '', 0, 'ERR_HTML_LANDING');
@@ -5162,7 +5494,7 @@ export class DownloadEngine {
         } catch (e) {
           logWarn(`删除过小响应体失败 task=${task.id}: ${(e as Error).message}`);
         }
-        task.status = TaskStatus.FAILED;
+        this.transition(task, TaskStatus.FAILED);
         task.errorMessage = `下载内容过小（${landedSize} 字节），疑似无效链接或网站埋点/统计端点，未登记相册`;
         task.speed = 0;
         this.metric('task_failed', task, '', 0, 'ERR_TINY_MEDIA');
@@ -5180,7 +5512,7 @@ export class DownloadEngine {
       // 593修复(2755)：成品 stat 失败判失败，不再落库完成+成功通知
       logWarn(`自检A组(H30)：查询成品文件状态失败 task=${task.id}: ${(e as Error).message}`);
       logWarn(`下载完成校验失败：成品文件不存在、为空或不是普通文件（${task.filePath}），判为失败: ${task.fileName}`);
-      task.status = TaskStatus.FAILED;
+      this.transition(task, TaskStatus.FAILED);
       task.errorMessage = '下载完成校验失败：成品文件不存在、为空或不是普通文件，请重试';
       task.speed = 0;
       this.metric('task_failed', task, '', 0, 'ERR_LANDED_MISSING');
@@ -5211,7 +5543,7 @@ export class DownloadEngine {
         if (this.pauseFlags.has(task.id) || this.cancelFlags.has(task.id)) {
           // 复探期间用户暂停/取消：抛错会被尾巴按暂停吞掉、状态卡
           // DOWNLOADING，这里直接落暂停态收尾（取消态由尾巴对账）
-          task.status = TaskStatus.PAUSED;
+          this.transition(task, TaskStatus.PAUSED);
           task.speed = 0;
           await this.persistTask(task);
           this.emitStatus(task);
@@ -5226,7 +5558,7 @@ export class DownloadEngine {
     // 成品产物登记（指纹），登记失败判失败不冒充完成
     if (!DownloadEngine.recordArtifact(task, task.filePath, 'primary')) {
       logWarn(`自检A组(H30)：下载完成校验失败，成品登记失败（${task.filePath}）: ${task.fileName}`);
-      task.status = TaskStatus.FAILED;
+      this.transition(task, TaskStatus.FAILED);
       task.errorMessage = '下载完成校验失败：成品登记失败，请重试';
       task.speed = 0;
       this.metric('task_failed', task, '', 0, 'ERR_LANDED_RECORD');
@@ -5242,7 +5574,10 @@ export class DownloadEngine {
     }
     this.metric('task_complete', task);
     CapturedLinksStore.getInstance().markSuccess(task.url).catch(() => {});
-    task.status = TaskStatus.COMPLETED;
+    if (!this.transition(task, TaskStatus.COMPLETED)) {
+      return; // r1014：转移被拦（取消竞态）不写完成时间/不发通知/不跑后处理
+    }
+    task.completedAt = Date.now();
     task.speed = 0;
     // 完成时已下载就是总量：分段/单次路径都可能留下一个中间值，写死总量再落库，列表不再显示 0 B。
     if (task.totalSize > 0) {
@@ -5308,16 +5643,8 @@ export class DownloadEngine {
       logInfo(`音频/BGM 任务完成，跳过视频相册登记与去重: ${task.fileName}`);
     }
     try {
-      if (!isAudioTask && this.context && this.tasks.has(task.id)) {
-        // r751：成品只一份——正本在公共 Download（autoMove 已归位），
-        // 相册登记同一份可见可播；图片同走此链（ImageExtensionFixer 委托）。
-        if (task.fileName.toLowerCase().endsWith('.mp4')) {
-          await MediaHelper.registerVideoInGallery(
-            this.context as common.UIAbilityContext, task.filePath, task.fileName);
-        } else if (DownloadEngine.isImageName(task.fileName)) {
-          await MediaHelper.registerImageInGallery(
-            this.context as common.UIAbilityContext, task.filePath, task.fileName);
-        }
+      if (!isAudioTask && this.tasks.has(task.id)) {
+        await this.registerGalleryAndCollapse(task);
       }
     } catch (e) {
       logWarn(`迁移公共目录失败（保留原处）: ${(e as Error).message}`);
@@ -5357,22 +5684,76 @@ export class DownloadEngine {
     if (!task || task.status !== TaskStatus.COMPLETED) {
       return;
     }
-    await this.autoMoveToPublicDir(task);
-    if (!this.context || !this.tasks.has(taskId)) {
+    if (!this.tasks.has(taskId)) {
       return;
     }
-    if (DownloadEngine.isImageName(task.fileName)) {
-      await MediaHelper.registerImageInGallery(
-        this.context as common.UIAbilityContext, task.filePath, task.fileName);
-    } else if (task.fileName.toLowerCase().endsWith('.mp4')) {
-      await MediaHelper.registerVideoInGallery(
-        this.context as common.UIAbilityContext, task.filePath, task.fileName);
+    await this.registerGalleryAndCollapseInner(task);
+  }
+
+  private static isGalleryMediaName(name: string): boolean {
+    const lower: string = name.toLowerCase();
+    return lower.endsWith('.mp4') || lower.endsWith('.mov') ||
+      DownloadEngine.isImageName(name);
+  }
+
+  /** r1003：相册可见开——主动登记进相册；登记成功后把公共 Download 正本
+   * 收回沙箱，用户侧只看见相册一份、文件管理不重复，软件内仍可播。
+   * 登记失败/无权限排队时保留公共正本不丢文件，回前台补登后再收回。 */
+  private async registerGalleryAndCollapse(task: DownloadTaskInfo): Promise<void> {
+    const prev: Promise<void> = this.collapseChains.get(task.id) ?? Promise.resolve();
+    const run: Promise<void> = prev.then(
+      (): Promise<void> => this.registerGalleryAndCollapseInner(task));
+    this.collapseChains.set(task.id, run.then((): void => {}, (): void => {}));
+    return run;
+  }
+
+  private async registerGalleryAndCollapseInner(task: DownloadTaskInfo): Promise<void> {
+    if (!this.context ||
+      !this.tasks.has(task.id) ||
+      task.status !== TaskStatus.COMPLETED ||
+      !DownloadEngine.isGalleryMediaName(task.fileName)) {
+      return;
+    }
+    {
+      if (DownloadEngine.isImageName(task.fileName)) {
+        await MediaHelper.registerImageInGallery(
+          this.context as common.UIAbilityContext, task.filePath, task.fileName);
+      } else {
+        await MediaHelper.registerVideoInGallery(
+          this.context as common.UIAbilityContext, task.filePath, task.fileName);
+      }
+    }
+    if (this.tasks.has(task.id) && MediaHelper.hasGalleryCopy(task.filePath)) {
+      await this.collapsePublicMediaToSandbox(task);
     }
   }
 
-  /** r751：正本改留公共 Download，此入口保留为空操作兼容旧调用 */
-  private async collapseVideoToSandbox(task: DownloadTaskInfo): Promise<void> {
-    return;
+  private async collapsePublicMediaToSandbox(task: DownloadTaskInfo,
+    requireGalleryCopy: boolean = true): Promise<void> {
+    if (!this.context || !MediaHelper.isInPublicDownloadDir(task.filePath) ||
+      (requireGalleryCopy && !MediaHelper.hasGalleryCopy(task.filePath))) {
+      return;
+    }
+    let srcSize: number = 0;
+    try {
+      const stat: fs.Stat = fs.statSync(task.filePath);
+      if (!stat.isFile() || stat.size <= 0) { return; }
+      srcSize = stat.size;
+    } catch (e) { return; }
+    const dest: string = this.uniquePathFor(task.fileName, task.id, '', true);
+    if (dest.length === 0 || dest === task.filePath) { return; }
+    try {
+      fs.copyFileSync(task.filePath, dest);
+      if (fs.statSync(dest).size !== srcSize) {
+        throw new Error('收回沙箱副本大小校验失败');
+      }
+    } catch (e) {
+      try { if (fs.accessSync(dest)) { fs.unlinkSync(dest); } } catch (e2) {}
+      logWarn(`相册登记后收回沙箱失败（保留公共正本）: ${(e as Error).message}`);
+      return;
+    }
+    await this.commitMovedTask(task, dest, true);
+    logInfo(`相册可见：已登记相册，正本收回软件内: ${task.fileName}`);
   }
 
   /**
@@ -5380,7 +5761,8 @@ export class DownloadEngine {
    * 出现「图库一份 + Download 一份」两个一样的视频。首帧后公共目录就绪时由
    * EntryAbility 调用，逐个走 collapseVideoToSandbox（与新建共用、幂等、失败保留原状）。
    */
-  async dedupeLegacyGalleryVideos(): Promise<void> {
+  async dedupeLegacyGalleryVideos(
+    allowGalleryHideRetry: boolean = false): Promise<void> {
     if (this.dedupeLegacyRunning) {
       return;
     }
@@ -5407,14 +5789,48 @@ export class DownloadEngine {
           logWarn(`存量迁移标记读取失败，按未完成全量处理: ${(e as Error).message}`);
         }
       }
-      await this.backfillGalleryStock(prefs);
-      if (done && pendingIds.length === 0) {
-        logInfo('存量迁移已完成（r735 标记），跳过全量扫描');
-        return;
+      // r1006：删相册开关后一次性恢复存量（旧版关开关可能已删相册资产）：
+      // 清隐藏标记、强制补登记；映射仍在的由登记去重门跳过，不重复建资产
+      let restoreGallery: boolean = false;
+      if (prefs !== null) {
+        try {
+          restoreGallery = !((await prefs.get(
+            'gallery_always_restore_v1', false)) as boolean);
+          if (restoreGallery) {
+            await prefs.put('gallery_hide_pending', false);
+            await prefs.put('gallery_hide_suppressed', false);
+            await prefs.flush();
+          }
+        } catch (e) {
+          restoreGallery = true;
+          logWarn(`相册恢复标记读取失败，按需恢复处理: ${(e as Error).message}`);
+        }
+      }
+      if (restoreGallery && this.context) {
+        await MediaHelper.flushPendingGallery(
+          this.context as common.UIAbilityContext);
+      }
+      await this.reconcileCompletedStock();
+      const backfillOk: boolean =
+        await this.backfillGalleryStock(prefs, restoreGallery);
+      if (restoreGallery && backfillOk && prefs !== null) {
+        try {
+          await prefs.put('gallery_always_restore_v1', true);
+          await prefs.flush();
+          logInfo('r1006 相册存量恢复完成');
+        } catch (e) {
+          logWarn(`相册恢复标记落盘失败，下次启动重试: ${(e as Error).message}`);
+        }
       }
       const tasks: DownloadTaskInfo[] = Array.from(this.tasks.values())
         .filter((t: DownloadTaskInfo): boolean => t.status === TaskStatus.COMPLETED &&
-          (!done || pendingIds.includes(t.id)));
+          (!done || pendingIds.includes(t.id) ||
+            (DownloadEngine.isGalleryMediaName(t.fileName) &&
+              MediaHelper.isInPublicDownloadDir(t.filePath) &&
+              MediaHelper.hasGalleryCopy(t.filePath))));
+      if (tasks.length === 0) {
+        return;
+      }
       if (done) {
         logInfo(`存量迁移定向重试失败任务 ${tasks.length} 个`);
       }
@@ -5422,16 +5838,12 @@ export class DownloadEngine {
       for (const task of tasks) {
         try {
           await this.ensureGalleryForCollapse(task);
-          await this.autoMoveToPublicDir(task);
+          if (!DownloadEngine.isGalleryMediaName(task.fileName)) {
+            await this.autoMoveToPublicDir(task);
+          }
           await this.ensureGalleryForSandbox(task);
           await this.collapseNumberedDuplicate(task);
           await this.cleanPublicOrphanCopy(task);
-          if (DownloadEngine.isSandboxMediaName(task.fileName) &&
-            this.context &&
-            task.filePath.startsWith(
-              MediaHelper.sandboxDownloadDir(this.context) + '/')) {
-            failed.push(task.id);
-          }
         } catch (e) {
           failed.push(task.id);
         }
@@ -5454,12 +5866,128 @@ export class DownloadEngine {
     }
   }
 
-  /** r747/r748：存量相册补注册——已完成媒体无相册映射的补登记，
-   * 标记 gallery748_done/pending，失败下次重扫。 */
-  private async backfillGalleryStock(
-    prefsIn: preferences.Preferences | null): Promise<void> {
+  /** r1008：把找回的真实路径写回任务并落库（文件页/补登记共用）。
+   * completedAtHint>0 且任务已完成未回填时一并回填完成时间（存量用文件 mtime）。
+   * 路径未变且无需回填时不写库，避免扫描期写风暴。 */
+  async reconcileTaskFilePath(taskId: string, resolvedPath: string,
+    completedAtHint: number = 0): Promise<void> {
+    const task: DownloadTaskInfo | undefined = this.tasks.get(taskId);
+    if (!task || resolvedPath.length === 0 ||
+      !MediaHelper.pathReadable(resolvedPath)) {
+      return;
+    }
+    // 非完成任务不找回写回，防下载中/暂停任务误认同名文件
+    if (task.filePath !== resolvedPath &&
+      task.status !== TaskStatus.COMPLETED) {
+      return;
+    }
+    const oldPath: string = task.filePath;
+    const oldName: string = task.fileName;
+    const oldArtifacts: string = task.artifactPathsJson;
+    const oldCompletedAt: number = task.completedAt;
+    let changed: boolean = false;
+    const diskName: string =
+      resolvedPath.substring(resolvedPath.lastIndexOf('/') + 1);
+    if (task.filePath !== resolvedPath) {
+      logInfo(`r1008 任务路径写回: ${task.fileName} ${task.filePath} -> ${resolvedPath}`);
+      task.filePath = resolvedPath;
+      DownloadEngine.recordArtifact(task, resolvedPath, 'primary');
+      changed = true;
+    }
+    // r1009：同步磁盘实际名（清洗版/编号副本），路径已对名还旧也修
+    if (task.status === TaskStatus.COMPLETED && task.fileName !== diskName) {
+      task.fileName = diskName;
+      changed = true;
+    }
+    if (task.status === TaskStatus.COMPLETED && task.completedAt <= 0 &&
+      completedAtHint > 0) {
+      task.completedAt = completedAtHint;
+      changed = true;
+    }
+    if (changed) {
+      try {
+        await this.persistTask(task);
+      } catch (e) {
+        task.filePath = oldPath;
+        task.fileName = oldName;
+        task.artifactPathsJson = oldArtifacts;
+        task.completedAt = oldCompletedAt;
+        throw e as Error;
+      }
+      this.emitStatus(task);
+    }
+  }
+
+  /** r1008：编号副本认领证据——文件名与任务名不同时大小必须对上 */
+  private static numberedEvidenceOk(task: DownloadTaskInfo,
+    resolved: string): boolean {
+    const base: string = resolved.substring(resolved.lastIndexOf('/') + 1);
+    if (base === task.fileName) {
+      return true;
+    }
+    // 清洗变体/编号副本写回与删除须大小证据；大小未知不认（防撞名）
+    try {
+      const size: number = fs.statSync(resolved).size;
+      return (task.totalSize > 0 && size === task.totalSize) ||
+        (task.downloadedSize > 0 && size === task.downloadedSize);
+    } catch (e) {
+      return false;
+    }
+  }
+
+  /** r1008：存量已完成任务全量对账——找回真实路径写回、完成时间用文件
+   * mtime 回填。已被其他任务认领的路径不抢（编号副本防误认）。 */
+  private async reconcileCompletedStock(): Promise<void> {
     if (!this.context) {
       return;
+    }
+    const filesDir: string = this.context.filesDir;
+    const claimed: Map<string, string> = new Map<string, string>();
+    for (const t of this.tasks.values()) {
+      if (t.filePath.length > 0 && MediaHelper.pathReadable(t.filePath)) {
+        claimed.set(t.filePath, t.id);
+      }
+      for (const rec of DownloadEngine.artifactsOf(t)) {
+        if (!claimed.has(rec.path)) {
+          claimed.set(rec.path, t.id);
+        }
+      }
+    }
+    for (const task of Array.from(this.tasks.values())) {
+      if (task.status !== TaskStatus.COMPLETED) {
+        continue;
+      }
+      const resolved: string = MediaHelper.resolveExistingMediaPath(
+        task.filePath, task.fileName, filesDir,
+        task.totalSize > 0 ? task.totalSize : task.downloadedSize);
+      if (resolved.length === 0) {
+        logWarn(`r1008 存量路径未找回: ${task.fileName} old=${task.filePath}`);
+        continue;
+      }
+      const owner: string | undefined = claimed.get(resolved);
+      if ((owner !== undefined && owner !== task.id) ||
+        !DownloadEngine.numberedEvidenceOk(task, resolved)) {
+        logWarn(`r1008 路径已被其他任务认领不抢: ${task.fileName} -> ${resolved}`);
+        continue;
+      }
+      claimed.set(resolved, task.id);
+      let hint: number = 0;
+      try {
+        hint = fs.statSync(resolved).mtime * 1000;
+      } catch (e) {
+        hint = 0;
+      }
+      await this.reconcileTaskFilePath(task.id, resolved, hint);
+    }
+  }
+
+  /** r747/r748：存量相册补注册——已完成媒体无相册映射的补登记，
+   * 标记 gallery1003_done/pending，失败下次重扫。 */
+  private async backfillGalleryStock(
+    prefsIn: preferences.Preferences | null,
+    forceAll: boolean = false): Promise<boolean> {
+    if (!this.context) {
+      return false;
     }
     let prefs: preferences.Preferences | null = prefsIn;
     let done: boolean = false;
@@ -5468,8 +5996,8 @@ export class DownloadEngine {
       if (prefs === null) {
         prefs = await preferences.getPreferences(this.context, 'onedm_maintenance');
       }
-      done = (await prefs.get('gallery748_done', false)) as boolean;
-      const raw: string = (await prefs.get('gallery748_pending', '[]')) as string;
+      done = (await prefs.get('gallery1003_done', false)) as boolean;
+      const raw: string = (await prefs.get('gallery1003_pending', '[]')) as string;
       const parsed: Object = JSON.parse(raw) as Object;
       if (Array.isArray(parsed)) {
         pendingIds = (parsed as Object[])
@@ -5480,11 +6008,10 @@ export class DownloadEngine {
     }
     const targets: DownloadTaskInfo[] = Array.from(this.tasks.values())
       .filter((t: DownloadTaskInfo): boolean => t.status === TaskStatus.COMPLETED &&
-        (DownloadEngine.isImageName(t.fileName) ||
-          t.fileName.toLowerCase().endsWith('.mp4')) &&
-        (!done || pendingIds.includes(t.id)));
+        DownloadEngine.isGalleryMediaName(t.fileName) &&
+        (forceAll || !done || pendingIds.includes(t.id)));
     if (targets.length === 0) {
-      return;
+      return true;
     }
     const granted: boolean = MediaHelper.hasGalleryWritePermission();
     logInfo(`[r748] 存量相册补注册权限 granted=${granted} targets=${targets.length}`);
@@ -5492,29 +6019,51 @@ export class DownloadEngine {
     let adopted: number = 0;
     let skipped: number = 0;
     const pending: string[] = [];
+    // r1008：已被其他任务认领的真实路径不抢（编号副本防误认）
+    const claimedPaths: Map<string, string> = new Map<string, string>();
+    for (const t of this.tasks.values()) {
+      if (t.filePath.length > 0 && MediaHelper.pathReadable(t.filePath)) {
+        claimedPaths.set(t.filePath, t.id);
+      }
+      for (const rec of DownloadEngine.artifactsOf(t)) {
+        if (!claimedPaths.has(rec.path)) {
+          claimedPaths.set(rec.path, t.id);
+        }
+      }
+    }
     for (const task of targets) {
       if (!this.tasks.has(task.id) || task.status !== TaskStatus.COMPLETED) {
         skipped++;
         continue;
       }
+      // r1008：先找回真实路径写回，再登记；旧路径失效不再静默 pending
+      const resolved: string = MediaHelper.resolveExistingMediaPath(
+        task.filePath, task.fileName, this.context.filesDir,
+        task.totalSize > 0 ? task.totalSize : task.downloadedSize);
+      const owner: string | undefined = claimedPaths.get(resolved);
+      if (resolved.length === 0 || (owner !== undefined && owner !== task.id) ||
+        !DownloadEngine.numberedEvidenceOk(task, resolved)) {
+        logWarn(`r1008 相册补登记路径未找回: ${task.fileName} old=${task.filePath}`);
+        pending.push(task.id);
+        continue;
+      }
+      claimedPaths.set(resolved, task.id);
       let ok: boolean = false;
+      let mtimeMs: number = 0;
       try {
-        const stat: fs.Stat = fs.statSync(task.filePath);
+        const stat: fs.Stat = fs.statSync(resolved);
         ok = stat.isFile() && stat.size > 0;
+        mtimeMs = stat.mtime * 1000;
       } catch (e) {
         ok = false;
       }
       if (!ok) {
-        skipped++;
+        logWarn(`r1008 相册补登记文件不可读: ${task.fileName} path=${resolved}`);
+        pending.push(task.id);
         continue;
       }
-      if (MediaHelper.hasGalleryCopy(task.filePath)) {
-        adopted++;
-        continue;
-      }
-      if (MediaHelper.isInPublicDownloadDir(task.filePath)) {
-        // 成品只一份：正本已在公共 Download，系统媒体扫描索引同一份，
-        // 补注册复制进相册只会变双份；视为已完成不进 pending 反复重试
+      await this.reconcileTaskFilePath(task.id, resolved, mtimeMs);
+      if (!this.tasks.has(task.id) || task.status !== TaskStatus.COMPLETED) {
         skipped++;
         continue;
       }
@@ -5529,6 +6078,7 @@ export class DownloadEngine {
           doneReg = uri.length > 0;
         }
         if (doneReg || MediaHelper.hasGalleryCopy(task.filePath)) {
+          await this.collapsePublicMediaToSandbox(task);
           registered++;
         } else {
           pending.push(task.id);
@@ -5538,14 +6088,17 @@ export class DownloadEngine {
       }
     }
     logInfo(`[r747] 存量相册补注册完成 targets=${targets.length} registered=${registered} adopted=${adopted} skipped=${skipped} pending=${pending.length}`);
-    if (prefs !== null) {
-      try {
-        await prefs.put('gallery748_done', true);
-        await prefs.put('gallery748_pending', JSON.stringify(pending));
-        await prefs.flush();
-      } catch (e) {
-        logWarn(`相册补注册标记落盘失败，下次重扫: ${(e as Error).message}`);
-      }
+    if (prefs === null) {
+      return pending.length === 0;
+    }
+    try {
+      await prefs.put('gallery1003_done', true);
+      await prefs.put('gallery1003_pending', JSON.stringify(pending));
+      await prefs.flush();
+      return true;
+    } catch (e) {
+      logWarn(`相册补注册标记落盘失败，下次重扫: ${(e as Error).message}`);
+      return false;
     }
   }
 
@@ -5653,42 +6206,22 @@ export class DownloadEngine {
    * 索引同一份，绝不再 register 复制进相册（旧逻辑正是双份来源之一）。
    * 已有相册副本映射的存量双份不自动删用户文件，只记日志待用户处理。 */
   private async ensureGalleryForCollapse(task: DownloadTaskInfo): Promise<void> {
-    if (!this.context || task.status !== TaskStatus.COMPLETED ||
-      !task.fileName.toLowerCase().endsWith('.mp4')) {
+    if (task.status !== TaskStatus.COMPLETED ||
+      !DownloadEngine.isGalleryMediaName(task.fileName)) {
       return;
     }
-    if (!MediaHelper.isInPublicDownloadDir(task.filePath)) {
-      return;
-    }
-    if (MediaHelper.hasGalleryCopy(task.filePath)) {
-      logInfo(`存量双份对账: ${task.fileName} 公共正本与相册副本并存，` +
-        `不自动删，删任务时同步删副本`);
-    }
+    await this.registerGalleryAndCollapse(task);
   }
 
   private async ensureGalleryForSandbox(task: DownloadTaskInfo): Promise<void> {
-    if (!this.context || MediaHelper.hasGalleryCopy(task.filePath)) {
-      return;
-    }
-    if (MediaHelper.isInPublicDownloadDir(task.filePath)) {
-      // autoMove 已归位公共 Download：只一份，不复制登记相册
+    if (!this.context) {
       return;
     }
     try {
       const stat: fs.Stat = fs.statSync(task.filePath);
-      if (!stat.isFile() || stat.size <= 0) {
-        return;
-      }
-    } catch (e) {
-      return;
-    }
-    if (task.fileName.toLowerCase().endsWith('.mp4')) {
-      await MediaHelper.registerVideoInGallery(
-        this.context as common.UIAbilityContext, task.filePath, task.fileName);
-    } else if (DownloadEngine.isImageName(task.fileName)) {
-      await MediaHelper.registerImageInGallery(
-        this.context as common.UIAbilityContext, task.filePath, task.fileName);
-    }
+      if (!stat.isFile() || stat.size <= 0) { return; }
+    } catch (e) { return; }
+    await this.registerGalleryAndCollapse(task);
   }
 
   /** 未记录公共孤儿清理：沙箱正本与公共同名文件逐字节一致且无他人引用才删 */
@@ -5989,6 +6522,12 @@ export class DownloadEngine {
    */
   private async autoMoveToPublicDir(task: DownloadTaskInfo): Promise<void> {
     if (task.status !== TaskStatus.COMPLETED || !this.tasks.has(task.id)) {
+      return;
+    }
+    if (DownloadEngine.isGalleryMediaName(task.fileName) ||
+      DownloadEngine.mayBeGalleryMedia(task.fileName, task.isM3u8, task.isMpd)) {
+      // r1006：相册媒体不搬公共目录，登记相册后正本留/收回沙箱，
+      // 文件管理分类与相册各只一份、软件内播沙箱正本
       return;
     }
     if (!this.context) {
@@ -6353,10 +6892,10 @@ export class DownloadEngine {
     this.hostBusyWaits.delete(task.id); // r521：落真失败，宿主等待代次一并清掉
     let attribution: string = '';
     if (this.pauseFlags.has(task.id) || this.cancelFlags.has(task.id)) {
-      task.status = TaskStatus.PAUSED;
+      this.transition(task, TaskStatus.PAUSED);
       task.errorMessage = '';
     } else {
-      task.status = TaskStatus.FAILED;
+      this.transition(task, TaskStatus.FAILED);
       task.failCount++;
       this.metric('task_failed', task, '', 0, error.substring(0, 80));
       CapturedLinksStore.getInstance().markFailure(task.url).catch(() => {});
@@ -6418,7 +6957,7 @@ export class DownloadEngine {
       const countLabel: string = unlimited ? '无限' : `${settings.retryCount}`;
       const reason: string = HttpClient.isRateLimitError(error) ? '429限流' :
         (http400 ? '正在重新拉取' : '网络异常');
-      task.status = TaskStatus.QUEUED;
+      this.transition(task, TaskStatus.QUEUED);
       task.errorMessage = '';
       task.recoveryText = http400
         ? `正在重新拉取（第${task.failCount}/${countLabel}次）`
@@ -6687,11 +7226,12 @@ export class DownloadEngine {
 
   /** 下载路径（r167）：公共目录优先；未确立走应用专属目录保底，不再返回 '' 拦下载。
    * r185 M-41：保持文件夹结构下载开着时，按链接路径建子文件夹（去掉文件名那段，只留目录段） */
-  private getDownloadPath(fileName: string, url: string = ''): string {
+  private getDownloadPath(fileName: string, url: string = '', forceSandbox: boolean = false): string {
     if (!this.context) {
       return '';
     }
-    const base: string = MediaHelper.downloadDirForDownload(this.context);
+    const base: string = forceSandbox ? MediaHelper.sandboxDownloadDir(this.context) :
+      MediaHelper.downloadDirForDownload(this.context);
     if (SettingsStore.getInstance().keepFolderStructure && url.length > 0) {
       const folders: string = DownloadEngine.folderSegmentsOf(url);
       if (folders.length > 0) {
@@ -6777,16 +7317,16 @@ export class DownloadEngine {
    * 给文件名找一个不冲突的完整路径：同名任务 / 同名文件已存在时依次加 " (1)"、" (2)"…
    * excludeTaskId 传自己的任务 id（HLS 改后缀时排除自己），新建任务时传新 id 即可。
    */
-  uniquePathFor(fileName: string, excludeTaskId: string = '', url: string = ''): string {
+  uniquePathFor(fileName: string, excludeTaskId: string = '', url: string = '', forceSandbox: boolean = false): string {
     const clean: string = sanitizeFileName(fileName);
-    const dir: string = this.context ? MediaHelper.downloadDirForDownload(this.context) : '';
+    const dir: string = this.context ? (forceSandbox ? MediaHelper.sandboxDownloadDir(this.context) : MediaHelper.downloadDirForDownload(this.context)) : '';
     if (dir.length === 0) {
       return '';
     }
     const dot: number = clean.lastIndexOf('.');
     const base: string = dot > 0 ? clean.substring(0, dot) : clean;
     const ext: string = dot > 0 ? clean.substring(dot) : '';
-    let candidate: string = this.getDownloadPath(clean, url);
+    let candidate: string = this.getDownloadPath(clean, url, forceSandbox);
     // r185 M-41：保持文件夹结构时，同名去重也要在子文件夹里算
     const parentDir: string = candidate.substring(0, candidate.lastIndexOf('/'));
     let n: number = 1;
@@ -7559,7 +8099,8 @@ export class DownloadEngine {
         logWarn(`[r815] 分段 ${seg.index} PikPak 416 探活 ${label}: ` +
           `bytes=${start}-${end}（卡点 ${from}）`);
         const buffer: ArrayBuffer = await HttpClient.fetchRange(
-          sourceUrl, start, end, headers, undefined, ifRange, task.totalSize);
+          sourceUrl, start, end, headers, undefined, ifRange, task.totalSize,
+          this.segmentHooks(task.id));
         const skip: number = from - start;
         if (buffer.byteLength <= skip) {
           // 缩短子区间只给到卡点之前，没有新字节，换下一形态

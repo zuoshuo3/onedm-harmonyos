@@ -19,6 +19,30 @@ export enum TaskStatus {
   CANCELED = 5
 }
 
+/**
+ * r1014 状态机统一转移表（第二步收敛）：任务状态只能经 DownloadEngine.transition
+ * 按此表转移，非法转移拦截打日志、不改状态。此前 35 处 task.status 直接赋值
+ * 散落各处、守卫手写，暂停标志残留空跑误判完成（r1012）就是双轨失同步。
+ * 口径：同态幂等放行；COMPLETED 不直达 QUEUED/DOWNLOADING（存量假完成先拉回
+ * PAUSED 再继续，r1012 对账）；CANCELED 不直达 DOWNLOADING/COMPLETED（重试先
+ * 回 QUEUED）；其余现行路径（重启对账、直播暂停转完成、失败重试、定时转暂停、
+ * 外部录制登记、取消已完成）全部放行，不改变既有行为。
+ */
+export function isLegalTaskTransition(from: TaskStatus, to: TaskStatus): boolean {
+  if (from === to) {
+    return true;
+  }
+  if (from === TaskStatus.COMPLETED) {
+    return to === TaskStatus.PAUSED || to === TaskStatus.FAILED ||
+      to === TaskStatus.CANCELED;
+  }
+  if (from === TaskStatus.CANCELED) {
+    // 取消是终局：收尾竞态不许覆盖成暂停/失败（审查 P1-1），重试先回 QUEUED
+    return to === TaskStatus.QUEUED;
+  }
+  return true;
+}
+
 /** 单个分段的状态 */
 export enum SegmentStatus {
   PENDING = 0,
@@ -81,6 +105,8 @@ export class DownloadTaskInfo {
   speed: number = 0;
   /** 创建时间（毫秒时间戳） */
   createdAt: number = 0;
+  /** r1008：完成时间（毫秒时间戳，落库 completed_at）；0=未完成/存量未回填，排序回退文件 mtime/创建时间 */
+  completedAt: number = 0;
   /** 失败原因 */
   errorMessage: string = '';
   /** 转码失败原因（空 = 没失败过）：下载完成后自动/手动转 MP4 失败时写在这里，任务卡片上红字显示 */
@@ -219,6 +245,10 @@ export class DownloadTaskInfo {
   mirrorUrlsJson: string = '[]';
   /** Phase 1：调度优先级（0 普通 / 1 极速优先），默认 0 */
   priority: number = 0;
+  /** r1015：统一续传记录 JSON（落库 resume_record），四套续传格式的统一摘要 */
+  resumeRecordJson: string = '';
+  /** r1015：最后写入路线标记（运行时，aria2/dash 引擎置位） */
+  resumeKindHint: string = '';
 
   /**
    * Phase 1 rawHeadersJson：嗅探时完整请求头快照。既有 additionalHeaders
@@ -246,6 +276,7 @@ export class DownloadTaskInfo {
     c.isPaused = this.isPaused;
     c.isCanceled = this.isCanceled;
     c.createdAt = this.createdAt;
+    c.completedAt = this.completedAt;
     c.errorMessage = this.errorMessage;
     c.transcodeError = this.transcodeError;
     c.transcodeProgress = this.transcodeProgress;
@@ -277,6 +308,8 @@ export class DownloadTaskInfo {
     c.scheduledAt = this.scheduledAt;
     c.mirrorUrlsJson = this.mirrorUrlsJson;
     c.priority = this.priority;
+    c.resumeRecordJson = this.resumeRecordJson;
+    c.resumeKindHint = this.resumeKindHint;
     c.artifactPathsJson = this.artifactPathsJson;
     c.qualityKey = this.qualityKey;
     c.qualityBandwidth = this.qualityBandwidth;
@@ -324,6 +357,58 @@ export function stageHlsPercent(task: DownloadTaskInfo, videoPercent: number): n
     return 0;
   }
   return videoPercent;
+}
+
+
+/** r1015 第三步：统一续传记录。直链 segments/HLS 四列/DASH resume/aria2 控制文件
+ *  仍是各路线续传真相，本记录是统一摘要：kind/doneUnits/totalUnits/bytesDone/
+ *  totalSize/fingerprint/updatedAt，供对账、完成证据门与日志统一口径，不改下载行为。 */
+export class ResumeRecord {
+  v: number = 1;
+  kind: string = 'direct';
+  doneUnits: number = 0;
+  totalUnits: number = 0;
+  bytesDone: number = 0;
+  totalSize: number = -1;
+  fingerprint: string = '';
+  updatedAt: number = 0;
+}
+
+export function buildResumeRecord(task: DownloadTaskInfo): ResumeRecord {
+  const r: ResumeRecord = new ResumeRecord();
+  r.totalSize = task.totalSize;
+  r.updatedAt = Date.now();
+  if (task.isM3u8) {
+    r.kind = 'hls';
+    r.doneUnits = task.hlsDoneSegments;
+    r.totalUnits = task.hlsTotalSegments;
+    r.bytesDone = task.hlsBytesDone;
+    r.fingerprint = task.hlsPlaylistKey;
+  } else if (task.resumeKindHint === 'dash' || task.isMpd) {
+    r.kind = 'dash';
+    r.doneUnits = -1;
+    r.totalUnits = -1;
+    r.bytesDone = task.downloadedSize;
+    r.fingerprint = task.qualityKey;
+  } else {
+    r.kind = task.resumeKindHint === 'aria2' ? 'aria2' :
+      (task.segments.length > 0 ? 'direct-segments' : 'direct');
+    r.totalUnits = task.segments.length;
+    let done: number = 0;
+    let bytes: number = 0;
+    for (const seg of task.segments) {
+      if (seg.status === SegmentStatus.DONE) { done++; }
+      bytes += seg.downloaded;
+    }
+    r.doneUnits = done;
+    r.bytesDone = task.segments.length > 0 ? bytes : task.downloadedSize;
+    r.fingerprint = task.etag.length > 0 ? task.etag : task.lastModified;
+  }
+  return r;
+}
+
+export function resumeRecordJson(task: DownloadTaskInfo): string {
+  return JSON.stringify(buildResumeRecord(task));
 }
 
 /** 进度回调事件 */

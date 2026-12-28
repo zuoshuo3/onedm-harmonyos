@@ -31,6 +31,38 @@ export class GenericSiteParser {
     return SniffRuleManager.getInstance().matchSiteParsers(url).length > 0;
   }
 
+  /** r964：是否有专用站点规则命中（排除 * 通用网页媒体）——新建下载/
+   * 剪贴板/系统分享据此转平台解析竞速，不落网页嗅探；云端新增站点
+   * 规则下发后自动生效，不用写死域名。返回规则名，无命中空串。 */
+  static specificRuleName(url: string): string {
+    const parsers: SniffSiteParser[] =
+      SniffRuleManager.getInstance().matchSiteParsers(url);
+    for (const parser of parsers) {
+      let specific: boolean = false;
+      for (const pat of parser.hostPatterns) {
+        if (pat !== '*') {
+          specific = true;
+        }
+      }
+      if (specific) {
+        return parser.name;
+      }
+    }
+    return '';
+  }
+
+  /** r965：专用规则是否本地优先（签名绑 IP 站） */
+  static specificRulePreferLocal(url: string): boolean {
+    const parsers: SniffSiteParser[] =
+      SniffRuleManager.getInstance().matchSiteParsers(url);
+    for (const parser of parsers) {
+      if (parser.preferLocal) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   /**
    * 按命中规则逐个试解析，首个出候选的交付；无规则/全失败返回 null
    * （调用方落原有通用流程，不静默吞错）。
@@ -58,8 +90,18 @@ export class GenericSiteParser {
 
   private static async runParser(parser: SniffSiteParser,
     pageUrl: string): Promise<ShareParseResult | null> {
+    let matchUrl: string = pageUrl;
+    if (parser.resolveFirst) {
+      // r967：短链先手动跟跳（只认落点，最终页 403 也不影响）
+      const resolved: FetchOutcome = await GenericSiteParser.fetchText(
+        pageUrl, {}, pageUrl);
+      if (resolved.finalUrl.length > 0 && resolved.finalUrl !== pageUrl &&
+        GenericSiteParser.isPublicHttps(resolved.finalUrl)) {
+        matchUrl = resolved.finalUrl;
+      }
+    }
     const m: RegExpExecArray | null =
-      new RegExp(parser.urlPattern, 'i').exec(pageUrl);
+      new RegExp(parser.urlPattern, 'i').exec(matchUrl);
     if (!m) {
       return null;
     }
@@ -173,6 +215,11 @@ export class GenericSiteParser {
         }
         url = GenericSiteParser.resolveRelative(url, fetched.finalUrl);
         if (!url.startsWith('http://') && !url.startsWith('https://')) {
+          continue;
+        }
+        // r964：DRM 清单（如 Vimeo playlist/drm）下载必 403，不下发；
+        // 只剩 DRM 时整站无候选，调用方如实报错
+        if (/\/drm\//i.test(url)) {
           continue;
         }
         if (seen.has(url)) {

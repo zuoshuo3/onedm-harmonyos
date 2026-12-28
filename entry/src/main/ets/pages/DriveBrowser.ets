@@ -87,7 +87,7 @@ export struct DriveBrowser {
           Text('在 Google Cloud Console 建一个“桌面应用”类型的 OAuth 客户端，把 Client ID 填进来。')
             .fontSize(13)
             .width('100%').textAlign(TextAlign.Start).fontColor(Theme.muted())
-          TextInput({ placeholder: 'OAuth Client ID', text: this.clientId }).backgroundColor(Theme.inputBg()).width('100%').height(44)
+          TextInput({ placeholder: 'OAuth Client ID', text: this.clientId }).backgroundColor(Theme.inputBg()).border({ width: 1, color: Theme.controlBorder() }) /* r1002 输入框描边 */.width('100%').height(44)
             .onChange((value: string) => {
               this.clientId = value;
             })
@@ -123,7 +123,7 @@ export struct DriveBrowser {
                 showOpenFailed();
               }
             })/* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.text()) /* r859 去实时模糊，保留半透明玻璃色 */
-        TextInput({ placeholder: '粘贴授权码（code）', text: this.authCode }).backgroundColor(Theme.inputBg()).width('100%').height(44)
+        TextInput({ placeholder: '粘贴授权码（code）', text: this.authCode }).backgroundColor(Theme.inputBg()).border({ width: 1, color: Theme.controlBorder() }) /* r1002 输入框描边 */.width('100%').height(44)
               .onChange((value: string) => {
                 this.authCode = value;
               })

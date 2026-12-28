@@ -33,7 +33,7 @@ struct Aria2EditDialog {
   build() {
     Column({ space: 8 }) {
       Text(this.title).fontSize(18).fontWeight(FontWeight.Bold).fontColor(Theme.text()).width('100%').textAlign(TextAlign.Start)
-      TextInput({ text: this.local, placeholder: this.value }).backgroundColor(Theme.inputBg()).height(44).borderRadius(22)
+      TextInput({ text: this.local, placeholder: this.value }).backgroundColor(Theme.inputBg()).border({ width: 1, color: Theme.controlBorder() }) /* r1002 输入框描边 */.height(44).borderRadius(22)
         .padding({ left: 16, right: 16 })
         .type(this.isNumber ? InputType.Number : InputType.Normal)
         .onChange((v: string) => {

@@ -22,6 +22,7 @@ import preferences from '@ohos.data.preferences';
 import common from '@ohos.app.ability.common';
 import media from '@ohos.multimedia.media';
 import { Grabber, GrabbedLink } from '../services/Grabber';
+import { QualityProbe } from '../services/QualityProbe';
 import { sanitizeGrabQueueLinks, GrabQueueSanitizeResult, isCaptureNoiseUrl } from '../services/GrabQueueSanitizer';
 import { SettingsStore, SEARCH_ENGINES, SearchEngine } from '../services/SettingsStore';
 import { AdBlocker } from '../services/AdBlocker';
@@ -1279,9 +1280,8 @@ class GrabItem {
   selected: boolean = false;
   /** 第二行显示的元信息，如“MP4 视频 · 12.5 MB”或“查询中…” */
   meta: string = '查询中…';
-  /** r787：DASH 估算大小缓存（按 playlistText 长度失效，防逐帧解析 MPD） */
-  private dashBytesCache: number = -1;
-  private dashPlaylistCache: string = '';
+  /** r973：分片真实采样大小（-1=探测中显示大小获取中，0=探不到待确认，>0=约大小） */
+  probedBytes: number = -1;
 
   constructor(link: GrabbedLink, selected: boolean = false) {
     this.link = link;
@@ -1316,16 +1316,15 @@ class GrabItem {
     const durSec: number = this.link.durationSec > 0 ? this.link.durationSec : this.link.pageDurationSec;
     const dur: string = durSec > 0 ? ` · ${formatDurationLabel(durSec)}` : '';
     if (this.link.isMpd) {
-      // r787：DASH 同 HLS 标估算大小（清单时长×最高视频+音频码率，标约）
-      const dashBytes: number = this.dashEstimatedBytes();
-      const dashSize: string = dashBytes > 0 ? ` · 约 ${formatSize(dashBytes)}` : '';
+      // r973：只显示分片真实采样大小，探明前大小获取中，不露峰值码率估算
+      const dashSize: string = this.probedBytes > 0 ? ` · 约 ${formatSize(this.probedBytes)}`
+        : (this.probedBytes === 0 ? ' · 大小待下载时确认' : ' · 大小获取中…');
       return `${star}${ad}DASH 视频${dur}${dashSize}`;
     }
     if (this.link.isM3u8) {
       const q: string = this.qualityLabel;
-      // r712：显示估算文件大小（HLS 用码率×时长估，清单带 BANDWIDTH 时更准）
-      const bytes: number = estimateHlsBytes(this.link);
-      const sizeText: string = bytes > 0 ? ` · 约 ${formatSize(bytes)}` : '';
+      const sizeText: string = this.probedBytes > 0 ? ` · 约 ${formatSize(this.probedBytes)}`
+        : (this.probedBytes === 0 ? ' · 大小待下载时确认' : ' · 大小获取中…');
       return `${star}${ad}HLS 视频${q.length > 0 ? ` · ${q}` : ''}${dur}${sizeText}`;
     }
     // 直链：meta 探测后形如“MP4 视频 · 12.5 MB”，拆成“类型 · 时长 · 大小”统一顺序
@@ -1339,62 +1338,6 @@ class GrabItem {
     return `${star}${ad}${typePart}${dur}${sizePart}`;
   }
 
-  /** r787：MPD 正文估算成品大小——mediaPresentationDuration ×
-   * (最高视频 Representation bandwidth + 最高音频 bandwidth)/8。
-   * bandwidth 为清单声明码率（偏峰值），故只作「约」估算；正文
-   * 未抓到/时长缺失返回 -1 不标大小。结果按正文长度缓存。 */
-  private dashEstimatedBytes(): number {
-    const text: string = this.link.playlistText ?? '';
-    if (this.dashPlaylistCache === text && text.length > 0) {
-      return this.dashBytesCache;
-    }
-    this.dashPlaylistCache = text;
-    this.dashBytesCache = -1;
-    if (text.length === 0 || text.indexOf('<MPD') < 0) {
-      return -1;
-    }
-    const durMatch: RegExpExecArray | null =
-      /mediaPresentationDuration="PT(?:(\d+(?:\.\d+)?)H)?(?:(\d+(?:\.\d+)?)M)?(?:(\d+(?:\.\d+)?)S)?"/.exec(text);
-    if (!durMatch) {
-      return -1;
-    }
-    const durSec: number = Number(durMatch[1] ?? 0) * 3600 +
-      Number(durMatch[2] ?? 0) * 60 + Number(durMatch[3] ?? 0);
-    if (!Number.isFinite(durSec) || durSec <= 0) {
-      return -1;
-    }
-    let videoBps: number = 0;
-    let audioBps: number = 0;
-    // 只算第一个 Period（与 MpdParser 选轨口径一致，多 Period 不叠加虚高）；
-    // 抓取下载默认最高视频+最高音频轨，估算按该组合标「约」
-    const periodParts: string[] = text.split('<Period');
-    const firstPeriod: string = periodParts.length > 1 ? periodParts[1] : text;
-    const sets: string[] = firstPeriod.split('<AdaptationSet');
-    for (let i: number = 1; i < sets.length; i++) {
-      const block: string = sets[i];
-      const head: string = block.substring(0, Math.min(block.length, 600)).toLowerCase();
-      const isAudio: boolean = head.indexOf('audio') >= 0 ||
-        head.indexOf('mp4a') >= 0 || head.indexOf('opus') >= 0;
-      const bwRe: RegExp = /bandwidth="(\d+)"/g;
-      let m: RegExpExecArray | null = bwRe.exec(block);
-      while (m !== null) {
-        const bw: number = parseInt(m[1], 10);
-        if (Number.isFinite(bw) && bw > 0) {
-          if (isAudio) {
-            if (bw > audioBps) { audioBps = bw; }
-          } else if (bw > videoBps) {
-            videoBps = bw;
-          }
-        }
-        m = bwRe.exec(block);
-      }
-    }
-    if (videoBps <= 0) {
-      return -1;
-    }
-    this.dashBytesCache = Math.round((videoBps + audioBps) * durSec / 8);
-    return this.dashBytesCache;
-  }
 }
 
 /** 等主线程处理的嗅探结果：单条 pending 会丢——正片和预览前后脚报上来，后到的会覆盖先到的。 */
@@ -1872,79 +1815,6 @@ function formatDurationLabel(sec: number): string {
   return out;
 }
 
-/** r712：HLS 条目估算视频大小（字节）——清单里带 BANDWIDTH(bps) 就用最高档×时长，
- * 否则按画质给经验码率×时长。返回 -1 表示估不出（清单无时长）。
- * HLS 探测 HEAD 只能拿到清单文本大小（几 KB），不是视频大小，故必须按码率估。 */
-function estimateHlsBytes(link: GrabbedLink): number {
-  const dur: number = link.durationSec;
-  if (dur <= 0) {
-    return -1;
-  }
-  // r714：变体自身画质档（文件名最准）。xhamster 每条变体挂的都是含全档的 master
-  // 清单，旧版取所有 BANDWIDTH 最大值 → 144p/720p/1080p 全按 1080p 码率算、大小一样。
-  // 改为按自身画质档匹配清单里 RESOLUTION 对应的 BANDWIDTH，各档各算各的。
-  const selfQ: number = primaryQualityOf(link);
-  let bps: number = 0;
-  let avgBps: number = 0;
-  const lines: string[] = (link.playlistText ?? '').split('\n');
-  let maxBps: number = 0;
-  let maxAvgBps: number = 0;
-  for (const raw of lines) {
-    const line: string = raw.trim();
-    if (!line.startsWith('#EXT-X-STREAM-INF')) {
-      continue;
-    }
-    const rm: RegExpExecArray | null = /RESOLUTION=\d+x(\d+)/.exec(line);
-    const selfMatch: boolean = selfQ > 0 && rm !== null &&
-      parseInt(rm[1], 10) === selfQ;
-    // r787：AVERAGE-BANDWIDTH 是真实平均码率优先，BANDWIDTH 为峰值，
-    // 按峰值估大小可虚高数倍（与 HlsDownloader r785 口径一致）
-    const am: RegExpExecArray | null = /AVERAGE-BANDWIDTH=(\d+)/.exec(line);
-    if (am) {
-      const abw: number = parseInt(am[1], 10);
-      if (abw > maxAvgBps) {
-        maxAvgBps = abw;
-      }
-      if (selfMatch && abw > avgBps) {
-        avgBps = abw;
-      }
-    }
-    const bm: RegExpExecArray | null = /(?:^|[,:\\s])BANDWIDTH=(\d+)/.exec(line);
-    if (!bm) {
-      continue;
-    }
-    const bw: number = parseInt(bm[1], 10);
-    if (bw > maxBps) {
-      maxBps = bw;
-    }
-    if (selfMatch && bw > bps) {
-      bps = bw;
-    }
-  }
-  if (avgBps > 0) {
-    bps = avgBps;
-  }
-  if (bps <= 0) {
-    // 没匹配到该档带宽：按自身画质给经验码率（通用经验值，非针对特定站）
-    if (selfQ >= 1080) {
-      bps = 3000000;
-    } else if (selfQ >= 720) {
-      bps = 1800000;
-    } else if (selfQ >= 480) {
-      bps = 1000000;
-    } else if (selfQ >= 360) {
-      bps = 650000;
-    } else if (selfQ >= 240) {
-      bps = 400000;
-    } else if (selfQ > 0) {
-      bps = 250000;
-    } else {
-      // 纯 master、连自身画质都没有：退回清单最大平均码率，无则峰值
-      bps = maxAvgBps > 0 ? maxAvgBps : maxBps;
-    }
-  }
-  return bps > 0 ? Math.round(bps * dur / 8) : -1;
-}
 
 /** r712：抓取列表最终排序用的通用比较——HLS 之间按“真实时长→最高画质→评分”
  * （hlsPrimaryCompare），非 HLS 仍按原评分。返回正数 = a 排前。
@@ -3016,7 +2886,7 @@ struct SiteSettingsDialog {
           .fontColor($r('sys.color.font_primary'))
           .layoutWeight(1)
           .margin({ right: 8 })
-        TextInput({ text: this.localUserAgent, placeholder: '留空 = 跟随全局' }).backgroundColor(Theme.inputBg())
+        TextInput({ text: this.localUserAgent, placeholder: '留空 = 跟随全局' }).backgroundColor(Theme.inputBg()).border({ width: 1, color: Theme.controlBorder() }) /* r1002 输入框描边 */
           .height(40)
           .fontSize(13)
           .layoutWeight(2)
@@ -6763,6 +6633,7 @@ export struct BrowserLite {
       // 新地址分一样或更高都替换（同分时新地址更新鲜，旧的签名可能已过期）：保留原来的勾选状态
       const replacement: GrabItem = new GrabItem(link, cur.selected);
       replacement.meta = cur.meta;
+      replacement.probedBytes = cur.probedBytes;
       this.grabItems.splice(idx, 1, replacement);
       return;
     }
@@ -7461,9 +7332,8 @@ export struct BrowserLite {
       }
       // 逐个探测大小（带 Referer），逐行更新
       for (const item of this.grabItems) {
-        if (!item.link.isM3u8) {
-          this.probeGrabItem(item.link.url);
-        }
+        // r973：HLS/DASH 也探真实分片大小回填（探明前显示大小获取中）
+        this.probeGrabItem(item.link.url);
       }
     } catch (e) {
       if (generation === this.grabGeneration) {
@@ -7510,6 +7380,56 @@ export struct BrowserLite {
   private async doProbeGrabItem(url: string, generation: number): Promise<void> {
     this.probeRunning++;
     try {
+      const streamItem: GrabItem | undefined =
+        this.grabItems.find((it: GrabItem) => it.link.url === url);
+      if (streamItem !== undefined && (streamItem.link.isM3u8 || streamItem.link.isMpd)) {
+        // r973：HLS/DASH 探真实分片大小汇总回填，探不到标待确认
+        const headers: Record<string, string> = { 'Referer': this.currentUrl };
+        if (streamItem.link.headersJson.length > 0) {
+          try {
+            const parsed: Record<string, string> =
+              JSON.parse(streamItem.link.headersJson) as Record<string, string>;
+            for (const key of Object.keys(parsed)) {
+              headers[key] = parsed[key];
+            }
+          } catch (e) {
+            // 请求头 JSON 坏了就只带 Referer 探
+          }
+        }
+        let sampled: number = 0;
+        try {
+          const text: string = streamItem.link.playlistText.length > 0
+            ? streamItem.link.playlistText
+            : await HttpClient.fetchText(url, headers);
+          if (streamItem.link.isMpd) {
+            sampled = await QualityProbe.sampleDashBytes(text, url, '', 0, headers,
+              new Map<string, number>());
+          } else if (text.indexOf('#EXT-X-STREAM-INF:') >= 0) {
+            const estimates = await QualityProbe.fetchHlsEstimates(text, url, headers,
+              Date.now() + 12000);
+            estimates.sampledBytes.forEach((value: number): void => {
+              if (value > sampled) {
+                sampled = value;
+              }
+            });
+          } else {
+            sampled = await QualityProbe.sampleHlsBytes(text, url, headers);
+          }
+        } catch (e) {
+          sampled = 0;
+        }
+        if (generation !== this.grabGeneration) { return; }
+        const idx2: number = this.grabItems.findIndex((it: GrabItem) => it.link.url === url);
+        if (idx2 >= 0) {
+          const replacement2: GrabItem =
+            new GrabItem(this.grabItems[idx2].link, this.grabItems[idx2].selected);
+          replacement2.meta = this.grabItems[idx2].meta;
+          replacement2.probedBytes = sampled > 0 ? sampled : 0;
+          this.grabItems.splice(idx2, 1, replacement2);
+          this.grabItems = [...this.grabItems];
+        }
+        return;
+      }
       const result = await HttpClient.probe(url, { 'Referer': this.currentUrl }, true);
       if (generation !== this.grabGeneration) { return; }
       const item: GrabItem | undefined = this.grabItems.find((it: GrabItem) => it.link.url === url);
@@ -7521,6 +7441,7 @@ export struct BrowserLite {
       if (idx >= 0) {
         const replacement: GrabItem = new GrabItem(item.link, item.selected);
         replacement.meta = item.meta;
+        replacement.probedBytes = item.probedBytes;
         this.grabItems.splice(idx, 1, replacement);
       }
     } catch (e) {

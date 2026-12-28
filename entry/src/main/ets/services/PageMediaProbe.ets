@@ -144,6 +144,8 @@ export class PageMediaCandidate {
   /** 大小为接口精确值（PikPak detail），弹窗不再后台复探 */
   sizeExact: boolean = false;
   defaultQualityKind: string = '';
+  /** r971 探针已拉清单正文，建任务复用省一次拉清单 */
+  playlistText: string = '';
 }
 
 export class PageMediaResult {
@@ -1541,7 +1543,7 @@ export class PageMediaProbe {
         return null;
       }
       const fetched: QualityFetchResult =
-        await QualityProbe.parseOptionsFromText(playlist, candidate.url);
+        await QualityProbe.parseOptionsFromText(playlist, candidate.url, undefined, 0, true); // r974
       const options: QualityOption[] = fetched.options;
       const host: string = hostnameOf(candidate.url);
       const heights: number[] = options.map((option: QualityOption): number => option.height);
@@ -1631,7 +1633,7 @@ export class PageMediaProbe {
           PageMediaProbe.mergeCookies(cookies, readCookies) : readCookies;
         headers = PageMediaProbe.buildHlsProbeHeaders(pageUrl, candidate.url, effectiveCookies, attempt);
         const fetched: QualityFetchResult =
-          await QualityProbe.fetchOptions(candidate.url, false, headers);
+          await QualityProbe.fetchOptions(candidate.url, false, headers, true); // r974 秒开后台探大小
         playlist = fetched.playlistText.trim();
         if (!/^#EXTM3U(?:\s|$)/i.test(playlist)) {
           reason = 'invalid_playlist';
@@ -1694,18 +1696,10 @@ export class PageMediaProbe {
             logInfo(`[PageMediaProbe] HLS 尺寸探测 host=${hostnameOf(candidate.url)} result=${result} source=${source}`);
           }
           {
-            // r785：分片实测采样校准优先于码率估算（峰值码率可高估数倍）
-            const sampled: number = await QualityProbe.sampleHlsBytes(playlist,
-              candidate.url, headers);
-            if (sampled > 0) {
-              candidate.estimatedBytes = sampled;
-            } else if (!(candidate.estimatedBytes > 0)) {
-              const estimated: number = QualityProbe.estimateHlsBytesFromText(playlist,
-                candidate.bandwidth, candidate.height);
-              if (estimated > 0) {
-                candidate.estimatedBytes = estimated;
-              }
-            }
+            // r973：只认分片真实采样汇总，探不到清零显示大小获取中/待确认，
+            // 不再退回峰值码率×时长虚高估算
+            // r974：大小后台回填（弹窗 probeStreamCandidateSizes），不阻塞嗅探
+            candidate.estimatedBytes = 0;
           }
           return [candidate];
         }
@@ -1715,6 +1709,7 @@ export class PageMediaProbe {
       }
       if (options.length === 1) {
         PageMediaProbe.applyHlsQualityOption(candidate, candidate.url, options[0], playlist);
+        candidate.playlistText = playlist;
         candidate.referer = pageUrl;
         candidate.cookies = effectiveCookies;
         stats.addReason('single_option');
@@ -1738,6 +1733,7 @@ export class PageMediaProbe {
         item.isHls = true;
         item.isDash = false;
         PageMediaProbe.applyHlsQualityOption(item, candidate.url, option, playlist);
+        item.playlistText = playlist;
         item.referer = pageUrl;
         item.cookies = effectiveCookies;
         item.headersJson = candidate.headersJson;
@@ -1775,7 +1771,7 @@ export class PageMediaProbe {
         candidate.url;
       if (!/#EXTINF\s*:/im.test(text) && variantUrl.length > 0) {
         const fetched: QualityFetchResult =
-          await QualityProbe.fetchOptions(variantUrl, false, headers);
+          await QualityProbe.fetchOptions(variantUrl, false, headers, true); // r974
         text = fetched.playlistText.trim();
       }
       if (/#EXTINF\s*:/im.test(text)) {
@@ -2922,7 +2918,8 @@ export class PageMediaProbe {
     option.width = 1920;
     option.height = 1080;
     option.bandwidth = bandwidth;
-    option.estimatedBytes = bandwidth > 0 ? Math.round(durationSec * bandwidth / 8) : 0;
+    // r973：合成 1080 档无真实分片采样，大小留 0 显示获取中/待确认，不按码率虚估
+    option.estimatedBytes = 0;
     option.label = '';
     option.subLabel = '';
     return option;

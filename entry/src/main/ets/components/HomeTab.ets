@@ -34,6 +34,8 @@ import { TabScrollers, HOME_BAR_BOTTOM_HEIGHT, TabBarScrollHideTracker } from '.
 import { DownloadTaskInfo, ProgressEvent, TaskStatus, audioStageText, stageHlsPercent } from '../models/DownloadTask';
 import { ShareParser, ShareParseResult, ShareCandidate } from '../services/ShareParser';
 import { ShareParseSession, registerHostYtExtractor } from '../services/ShareParseSession';
+import { GenericSiteParser } from '../services/GenericSiteParser';
+import { SniffRuleManager } from '../services/SniffRuleManager';
 import { ServerParseFallback } from '../services/ServerParseFallback';
 import { ShareCandidateDispatcher } from '../services/ShareCandidateDispatcher';
 import { QualityProbe, QualityOption, QualityFetchResult } from '../services/QualityProbe';
@@ -590,6 +592,9 @@ export struct HomeTab {
    * 批次簇发、间隔 >2 秒，窗口永远采不到字节增量），卡片改用事件时间戳算尾部
    * 平均速度（见 hlsDisplaySpeed）。纯数据收集，与渲染修复无关 */
   private hlsSpeedSamples: Map<string, HlsSpeedSample[]> = new Map<string, HlsSpeedSample[]>();
+  // r970：HLS 显示进度单调地板（taskId|stage -> 百分比/字节），只进不退
+  private hlsPctFloor: Map<string, number> = new Map<string, number>();
+  private hlsBytesFloor: Map<string, number> = new Map<string, number>();
   /** r475：停滞节拍定时器（1 秒）——分片批次被节流卡住时进度事件断流，卡片
    * 无人重渲染，hlsDisplaySpeed 的停滞判定没机会被求值、速度冻在卡住前的值
    * （真机实证：后台节流卡 61 秒、卡面恒显 4.7M，详情图表却如实归零）。本
@@ -1270,6 +1275,14 @@ export struct HomeTab {
       this.openShareParse(url);
       return;
     }
+    // r964：云端专用规则站（Reddit/Dailymotion/Vimeo 等动态匹配）
+    // 同样转解析竞速，不落网页嗅探
+    const incomingRule: string = GenericSiteParser.specificRuleName(url);
+    if (incomingRule.length > 0) {
+      logInfo(`[r964] 外部分享规则站转解析 name=${incomingRule}`);
+      this.openShareParse(url);
+      return;
+    }
     // r963：视频号/网盘分享链接同样不落网页嗅探——预填新建编辑器，
     // 点下载走 probePageQualityAndAdd 的专用解析（服务器竞速+本地）
     const incomingHostMatch: RegExpExecArray | null = /^https?:\/\/([^/?#]+)/i.exec(url);
@@ -1431,7 +1444,15 @@ export struct HomeTab {
       return this.visibleCache;
     }
     const list: DownloadTaskInfo[] = this.tasks.slice();
-    list.sort((a: DownloadTaskInfo, b: DownloadTaskInfo) => b.createdAt - a.createdAt);
+    // r1008：已完成按完成时间排列（存量未回填回退创建时间），下载中按创建时间
+    list.sort((a: DownloadTaskInfo, b: DownloadTaskInfo) => {
+      if (this.segment === 'completed') {
+        const at: number = a.completedAt > 0 ? a.completedAt : a.createdAt;
+        const bt: number = b.completedAt > 0 ? b.completedAt : b.createdAt;
+        return (bt - at) || (b.createdAt - a.createdAt);
+      }
+      return b.createdAt - a.createdAt;
+    });
     const result: DownloadTaskInfo[] = list.filter((t: DownloadTaskInfo) => {
       const inSegment: boolean = this.segment === 'completed'
         ? t.status === TaskStatus.COMPLETED
@@ -1527,6 +1548,18 @@ export struct HomeTab {
   }
 
   private progressPercent(taskIn: DownloadTaskInfo): number {
+    const task: DownloadTaskInfo = this.liveTask(taskIn);
+    const raw: number = this.progressPercentRaw(taskIn);
+    if (!task.isM3u8 || task.status !== TaskStatus.DOWNLOADING) {
+      return raw;
+    }
+    const key: string = `${task.id}|${task.audioStage}`;
+    const floor: number = this.hlsPctFloor.get(key) ?? 0;
+    if (raw > floor) { this.hlsPctFloor.set(key, raw); return raw; }
+    return floor;
+  }
+
+  private progressPercentRaw(taskIn: DownloadTaskInfo): number {
     this.stallTickDep(taskIn);
     const task: DownloadTaskInfo = this.liveTask(taskIn);
     if (task.isM3u8) {
@@ -1587,6 +1620,15 @@ export struct HomeTab {
         return written;
       }
     }
+    if (task.isM3u8 && task.status === TaskStatus.DOWNLOADING) {
+      const key: string = `${task.id}|${task.audioStage}`;
+      const floor: number = this.hlsBytesFloor.get(key) ?? 0;
+      if (task.downloadedSize > floor) {
+        this.hlsBytesFloor.set(key, task.downloadedSize);
+        return task.downloadedSize;
+      }
+      return floor;
+    }
     return task.downloadedSize;
   }
 
@@ -1608,6 +1650,34 @@ export struct HomeTab {
     return this.formatSizeCompact(downloaded);
   }
 
+  /** r1001：卡面总大小（只显示不动引擎）：可信 totalSize 用之；HLS 无可信值时
+   * 按落盘字节/已写片数外推并标约；都无回 0 只显已下载 */
+  private displayTotalBytes(task: DownloadTaskInfo): number {
+    const downloaded: number = this.displayDownloadedBytes(task);
+    if (task.isM3u8 && !task.isLiveRecording) {
+      const prog = HlsDownloader.getInstance().getSegmentProgress(task.id);
+      const totalSegs: number = prog && prog.total > 0 ? prog.total : task.hlsTotalSegments;
+      if (totalSegs > 0 && task.hlsDoneSegments > 0 && task.hlsBytesDone > 0) {
+        const est: number = Math.floor(task.hlsBytesDone / task.hlsDoneSegments * totalSegs);
+        // 未下完估算不大于已下载视为失效，只显已下载不造完成感
+        return est > downloaded || task.hlsDoneSegments >= totalSegs ? Math.max(downloaded, est) : 0;
+      }
+      // 无分片信息时才用 totalSize，且须严格大于已下载（防临时值冒充总大小）
+      return task.totalSize > downloaded ? task.totalSize : 0;
+    }
+    return task.totalSize > 0 && task.totalSize >= downloaded ? task.totalSize : 0;
+  }
+
+  private cardProgressBase(task: DownloadTaskInfo): string {
+    const downloaded: number = this.displayDownloadedBytes(task);
+    const total: number = this.displayTotalBytes(task);
+    if (total > 0) {
+      const approx: string = task.isM3u8 && total !== task.totalSize ? '约' : '';
+      return `已下载${this.formatSizeCompact(downloaded)}/${approx}${this.formatSizeCompact(total)}`;
+    }
+    return `已下载${this.formatSizeCompact(downloaded)}`;
+  }
+
   private progressText(taskIn: DownloadTaskInfo): string {
     const task: DownloadTaskInfo = this.liveTask(taskIn);
     // r751：直播录制中卡面显示已录时长 + 已录大小（无总大小/分片数）
@@ -1623,25 +1693,9 @@ export struct HomeTab {
     // r616：独立音轨/合并阶段副标题换阶段文案（音轨 X/总数），不再停「分片 100/100」
     const stageText: string = audioStageText(task);
     if (stageText.length > 0) {
-      base = stageText;
-    } else if (task.isM3u8) {
-      const prog = HlsDownloader.getInstance().getSegmentProgress(task.id);
-      if (prog) {
-        base = `已下载${this.formatSizeCompact(this.displayDownloadedBytes(task))}·分片${prog.done}/${prog.total}`;
-      } else if (task.hlsTotalSegments > 0) {
-        // 暂停/重启后内存分片表不在，用落库分片数兜底，不再只剩「HLS流·已下载」
-        base = `已下载${this.formatSizeCompact(this.displayDownloadedBytes(task))}·分片${task.hlsDoneSegments}/${task.hlsTotalSegments}`;
-      } else {
-        base = `HLS流·已下载${this.formatSizeCompact(this.displayDownloadedBytes(task))}`;
-      }
-    } else if (task.totalSize > 0) {
-      // r769：任务卡带百分比（下载中封顶99%，完成才100%）
-      const pctRaw: number = Math.floor(task.downloadedSize / task.totalSize * 100);
-      const pct: number = task.status === TaskStatus.DOWNLOADING
-        ? Math.min(99, Math.max(0, pctRaw)) : Math.min(100, Math.max(0, pctRaw));
-      base = `已下载${this.formatProgressCompact(task.downloadedSize, task.totalSize)}·${pct}%`;
+      base = task.audioStage === 'audio' ? '拉取独立音轨' : stageText;
     } else {
-      base = `已下载${this.formatSizeCompact(task.downloadedSize)}`;
+      base = this.cardProgressBase(task);
     }
     return base;
   }
@@ -1888,27 +1942,9 @@ export struct HomeTab {
       // progressText，副标题故停在「分片 100/100」（真机截图实证）
       const stageText: string = audioStageText(task);
       if (stageText.length > 0 && task.status === TaskStatus.DOWNLOADING) {
-        return stageText;
+        return task.audioStage === 'audio' ? '拉取独立音轨' : stageText;
       }
-      const prog = HlsDownloader.getInstance().getSegmentProgress(task.id);
-      if (prog) {
-        // r455：重要项前置，分片数放尾；速度不在串内（taskSpeedText 行尾
-        // 单挂，见 taskCard）。r458：撤掉「剩余 ETA」段——中列仅约 190vp，
-        // 已下载 + 剩余 + 分片仍塞不下、ETA 与分片数被省略号整段吃掉
-        // （用户截图「已下载 38.6 MB · … · 162.2 KB/s」），用户拍板去掉
-        // 剩余时间，分片数完整显示：已下载 X · 分片 d/t
-        // r459：紧凑格式——本串内全部空格撤除（已下载后、· 两侧、分片后、
-        // 大小内部的单位空格），定版「已下载41.0MB·分片123/388」；配合
-        // 行尾速度紧凑格式（formatSpeedCompact）、速度前分隔点去空格与
-        // 本行字号 11.5（见 taskCard），三项在中列内全显不截。仅本组合
-        // 串内处理，formatSize 本体、暂停态 progressText 逐字不动
-        return `已下载${formatSize(this.displayDownloadedBytes(task)).replace(' ', '')}·分片${prog.done}/${prog.total}`;
-      }
-      if (task.hlsTotalSegments > 0) {
-        // 暂停/排队/失败态内存分片表不在：落库分片数兜底，信息与下载中同口径
-        return `已下载${this.formatSizeCompact(this.displayDownloadedBytes(task))}·分片${task.hlsDoneSegments}/${task.hlsTotalSegments}`;
-      }
-      return `HLS流·已下载${this.formatSizeCompact(this.displayDownloadedBytes(task))}`;
+      return this.cardProgressBase(task);
     }
     if (task.status === TaskStatus.DOWNLOADING && task.totalSize > 0) {
       // 统一口径：已下载/总大小（速度行尾单挂）；原先只报总大小，
@@ -2919,6 +2955,10 @@ export struct HomeTab {
     } else if (platform === 'huya') {
       platformName = '虎牙';
     }
+    const ruleName: string = GenericSiteParser.specificRuleName(url);
+    if (ruleName.length > 0) {
+      return { url: url, label: ruleName, host: host };
+    }
     if (platformName.length > 0 && ShareParser.isContentUrl(url)) {
       // r933：斗鱼/虎牙房间页标明直播（非房间页下方落「网页（可嗅探）」）
       const label: string = (platform === 'douyu' || platform === 'huya') ?
@@ -3103,7 +3143,8 @@ export struct HomeTab {
 
   private async startClipboardDownload(url: string, label: string): Promise<void> {
     logInfo(`[r886] clipboard download clicked type=${label} host=${clipboardHostOf(url)}`);
-    if (ShareParser.isContentUrl(url)) {
+    if (ShareParser.isContentUrl(url) ||
+      GenericSiteParser.specificRuleName(url).length > 0) {
       this.openShareParse(url, true);
       return;
     }
@@ -3269,8 +3310,19 @@ export struct HomeTab {
     const platform: string = ShareParser.detectPlatform(url);
     // r886：只认内容页转分享解析；平台首页/搜索等普通页落下面的网页嗅探
     // （剪贴板提示点下载也走本分流，非内容页不能在这里返回空转）
-    if (this.editorMode !== 'm3u8' && ShareParser.isContentUrl(url)) {
-      logInfo(`新建下载平台链接同弹窗转解析 platform=${platform}`);
+    // r964：云端专用规则站动态匹配（无命中先刷新规则再判，云端刚
+    // 适配的新站不用更新软件）；命中同弹窗转解析竞速，不走嗅探
+    let ruleName: string = '';
+    if (this.editorMode !== 'm3u8' && !ShareParser.isContentUrl(url)) {
+      ruleName = GenericSiteParser.specificRuleName(url);
+      if (ruleName.length === 0) {
+        await SniffRuleManager.getInstance().refreshForParse();
+        ruleName = GenericSiteParser.specificRuleName(url);
+      }
+    }
+    if (this.editorMode !== 'm3u8' &&
+      (ShareParser.isContentUrl(url) || ruleName.length > 0)) {
+      logInfo(`新建下载平台链接同弹窗转解析 platform=${platform} rule=${ruleName}`);
       // 键盘手动控制（用户明确要求）：同一弹窗内切解析段，链接输入框
       // 不销毁、焦点不转移，键盘不自动收起也不自动弹出。
       ++this.shareParseGeneration;
@@ -3453,7 +3505,8 @@ export struct HomeTab {
     onPick: (indices: number[]) => void, errorText: string = '',
     fallbackText: string = '', fallbackHint: string = '',
     noteText: string = '',
-    sizeCandidates: PageMediaCandidate[] = []): void {
+    sizeCandidates: PageMediaCandidate[] = [],
+    sizeProbeTask: ((onOne: (index: number, bytes: number) => void) => Promise<void>) | null = null): void {
     const normalizedOptions: QualityOption[] = this.normalizeQualityOptions(options);
     const openQuality = (): void => {
       this.qualityController?.close();
@@ -3462,6 +3515,7 @@ export struct HomeTab {
           title: title,
           options: normalizedOptions,
           sizeCandidates: sizeCandidates,
+          sizeProbeTask: sizeProbeTask,
           noteText: noteText,
           errorText: errorText,
           fallbackText: fallbackText,
@@ -3551,7 +3605,7 @@ export struct HomeTab {
     let result: QualityFetchResult | null = null;
     let errorText: string = '';
     try {
-      result = await QualityProbe.fetchOptions(url, isDash);
+      result = await QualityProbe.fetchOptions(url, isDash, undefined, true); // r974 秒开
     } catch (e) {
       errorText = (e as Error).message;
       logWarn(`读取画质失败: ${errorText}`);
@@ -3574,25 +3628,44 @@ export struct HomeTab {
         errorText = '清单里没有可选择的画质档';
       }
     }
+    const sizeProbeTask = playlistText.length > 0 && errorText.length === 0
+      ? (onOne: (index: number, bytes: number) => void): Promise<void> =>
+        QualityProbe.fillOptionSizes(playlistText, url, isDash, options, undefined, onOne)
+      : null;
     this.openQualityDialog('选择画质', options, (indices: number[]) => {
       const picked: number = indices.length > 0 ? indices[0] : 0;
       const option: QualityOption = options[Math.min(picked, options.length - 1)];
       this.createQualityTask(url, fileName, option, playlistText, isDash);
     }, errorText.length > 0 ? `清单拉取/解析失败：${errorText}` : '',
       errorText.length > 0 ? '仍按原始档下载' : '',
-      errorText.length > 0 ? '可以仍按原始画质下载，或取消后改链接重试' : '');
+      errorText.length > 0 ? '可以仍按原始画质下载，或取消后改链接重试' : '',
+      '', [], sizeProbeTask);
   }
 
   /** 页面候选建任务（带 referer/cookie/请求头与画质键，成品只建一份） */
   private async createPageCandidateTask(candidate: PageMediaCandidate,
     title: string): Promise<boolean> {
     try {
-      const task: DownloadTaskInfo = await this.engine.addTask(candidate.url,
+      // r969：嗅探直链候选也走中转（HLS 由分片中转覆盖、DASH 不走）；
+      // 大小已知且 ≤200MB、带令牌才走，未知大小直连防超限 413
+      const relayUrl: string = (candidate.isHls || candidate.isDash) ? '' :
+        ServerParseFallback.relayUrlFor(candidate.url,
+          candidate.estimatedBytes, candidate.referer);
+      if (relayUrl.length > 0) {
+        logInfo(`[r969] sniff relay download file=${candidate.fileName} ` +
+          `size=${candidate.estimatedBytes}`);
+      }
+      const task: DownloadTaskInfo = await this.engine.addTask(
+        relayUrl.length > 0 ? relayUrl : candidate.url,
         candidate.fileName.length > 0 ? candidate.fileName : undefined,
         candidate.referer.length > 0 ? candidate.referer : undefined,
-        candidate.cookies.length > 0 ? candidate.cookies : undefined,
-        candidate.headersJson.length > 0 ? candidate.headersJson : undefined,
-        undefined, candidate.isHls ? true : undefined,
+        relayUrl.length > 0 ? undefined :
+          (candidate.cookies.length > 0 ? candidate.cookies : undefined),
+        relayUrl.length > 0 ?
+          ServerParseFallback.relayHeaders(candidate.headersJson) :
+          (candidate.headersJson.length > 0 ? candidate.headersJson : undefined),
+        candidate.playlistText.length > 0 ? candidate.playlistText : undefined,
+        candidate.isHls ? true : undefined,
         candidate.contentType.length > 0 ? candidate.contentType : undefined,
         getContext(this) as common.UIAbilityContext, undefined,
         candidate.qualityKey.length > 0 ? candidate.qualityKey : undefined,
@@ -4910,7 +4983,7 @@ export struct HomeTab {
             NavStore.push('TaskDetails', { taskId: t.id });
           }
         })
-            Button('删除任务').width('100%').height(42).fontSize(16).fontColor(Color.Red)
+            Button('删除任务').width('100%').height(42).fontSize(16).fontColor(Theme.dangerText())
         .backgroundColor(Color.Transparent).borderRadius(0).border({ width: { bottom: 0.5 }, color: 'rgba(128,128,128,0.18)' }).onClick(() => {
           this.menuController?.close();
           this.openDeleteConfirm(this.menuTask!);
@@ -4938,7 +5011,7 @@ export struct HomeTab {
       customStyle: false,
       backgroundColor: Color.Transparent,
       cornerRadius: 16,
-      width: calcMenuWidth(['清空已完成', '打开日志', '关于', '退出应用'], false), // r781
+      width: calcMenuWidth(['清空已完成', '打开日志', '退出应用'], false), // r781
       maskColor: 'rgba(0, 0, 0, 0.22)',
       openAnimation: { duration: 0 },
       closeAnimation: { duration: 0 },
@@ -4951,7 +5024,7 @@ export struct HomeTab {
   @Builder
   private clearCompletedMenuButton(hasCompleted: boolean) {
     Button('清空已完成').width('100%').height(42).borderRadius(0).fontSize(16).backgroundColor(Color.Transparent).border({ width: { bottom: 0.5 }, color: 'rgba(128,128,128,0.18)' })
-      .fontColor(hasCompleted ? Theme.text() : Theme.muted())
+      .fontColor(hasCompleted ? Theme.dangerText() : Theme.muted()) /* r1002 清空红字 */
       .enabled(hasCompleted)
       .opacity(hasCompleted ? 1 : 0.5)
       .onClick(() => {
@@ -4968,11 +5041,6 @@ export struct HomeTab {
         .onClick(() => {
           this.moreController?.close();
           NavStore.push('Logs');
-        })
-      Button('关于').width('100%').height(42).borderRadius(0).fontSize(16).backgroundColor(Color.Transparent).border({ width: { bottom: 0.5 }, color: 'rgba(128,128,128,0.18)' }).fontColor(Theme.text())
-        .onClick(() => {
-          this.moreController?.close();
-          NavStore.push('About');
         })
       Button('退出应用').width('100%').height(42).borderRadius(0).fontSize(16).backgroundColor(Color.Transparent).border({ width: { bottom: 0.5 }, color: 'rgba(128,128,128,0.18)' }).fontColor(Theme.text())
         .onClick(() => {
@@ -5042,7 +5110,7 @@ export struct HomeTab {
       })
       Row({ space: 12 }) {
         SymbolGlyph($r('sys.symbol.play_circle')).fontSize(20).fontColor([Theme.text()])
-        Text('抖音/小红书/YouTube/推特/B站/斗鱼/虎牙直播').fontSize(16).fontColor(Theme.text()).layoutWeight(1)
+        Text('聚合解析').fontSize(16).fontColor(Theme.text()).layoutWeight(1)
         SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(14).fontColor([Theme.muted()])
       }.padding(16).width('100%')
       .backgroundColor(Theme.dialogBtnBg()).borderRadius(16) // r825 选择下载方式行半透明白，同弹窗按钮
@@ -5068,14 +5136,39 @@ export struct HomeTab {
 
   /** r268：左滑分享按钮只在已完成且文件存在时出现（其余任务不显示绿按钮） */
   private canShareTask(task: DownloadTaskInfo): boolean {
-    if (task.status !== TaskStatus.COMPLETED || task.filePath.length === 0) {
-      return false;
+    // r1009：与点卡片同路找回真实路径（清洗版文件名旧路径失效时
+    // 分享/另存/浏览位置不再误报文件不存在）
+    return task.status === TaskStatus.COMPLETED &&
+      this.resolvedTaskPath(task).length > 0;
+  }
+
+  /**
+   * r1007：任务真实路径。存量图片/视频 filePath 可能指公共 Download 旧
+   * 路径、正本已收回沙箱，accessSync 失败曾让点卡片落详情（视频已收回
+   * 故直开、图片 pending 故进详情）。按文件名找回真实路径，图片与
+   * 视频同路直开；找不到回 ''。
+   */
+  private resolvedTaskPath(task: DownloadTaskInfo): string {
+    if (task.status !== TaskStatus.COMPLETED) {
+      return '';
     }
+    let filesDir: string = '';
     try {
-      return fs.accessSync(task.filePath);
+      filesDir = (getContext(this) as common.UIAbilityContext).filesDir;
     } catch (e) {
-      return false;
+      filesDir = '';
     }
+    return MediaHelper.resolveExistingMediaPath(task.filePath, task.fileName, filesDir,
+      task.totalSize > 0 ? task.totalSize : task.downloadedSize);
+  }
+
+  /** r1009：卡片缩略图真实路径（只解析一次，渲染期走正缓存） */
+  private thumbPath(task: DownloadTaskInfo): string {
+    if (task.status !== TaskStatus.COMPLETED) {
+      return task.filePath;
+    }
+    const resolved: string = this.resolvedTaskPath(task);
+    return resolved.length > 0 ? resolved : task.filePath;
   }
 
   /** r282：左滑分享（绿）：ShareKit 系统分享面板（原手拼 sendData Want 已换掉），分享已下载完成的文件 */
@@ -5085,12 +5178,14 @@ export struct HomeTab {
       return;
     }
     const ctx = getContext(this) as common.UIAbilityContext;
+    const realPath: string = this.resolvedTaskPath(task);
+    const realName: string = realPath.substring(realPath.lastIndexOf('/') + 1);
     try {
       const data: systemShare.SharedData = new systemShare.SharedData({
-        utd: MediaHelper.shareUtdOfFileName(task.fileName),
-        label: MediaHelper.shareLabelOfFileName(task.fileName),
-        uri: MediaHelper.toShareUri(task.filePath),
-        title: task.fileName
+        utd: MediaHelper.shareUtdOfFileName(realName),
+        label: MediaHelper.shareLabelOfFileName(realName),
+        uri: MediaHelper.toShareUri(realPath),
+        title: realName
       });
       const controller: systemShare.ShareController = new systemShare.ShareController(data);
       await controller.show(ctx, {});
@@ -5106,7 +5201,9 @@ export struct HomeTab {
       return;
     }
     const ctx = getContext(this) as common.UIAbilityContext;
-    const savedUri: string = await MediaHelper.exportViaSavePicker(ctx, task.filePath, task.fileName);
+    const realPath: string = this.resolvedTaskPath(task);
+    const savedUri: string = await MediaHelper.exportViaSavePicker(ctx, realPath,
+      realPath.substring(realPath.lastIndexOf('/') + 1));
     promptAction.showToast({ message: savedUri.length > 0 ? '已另存' : '另存未完成' });
   }
 
@@ -5124,12 +5221,21 @@ export struct HomeTab {
       return;
     }
     const ctx = getContext(this) as common.UIAbilityContext;
+    const realPath: string = this.resolvedTaskPath(task);
+    const realName: string = realPath.substring(realPath.lastIndexOf('/') + 1);
     let publicPath: string = '';
-    if (task.filePath.startsWith('/storage/')) {
-      publicPath = task.filePath;
+    if (realPath.startsWith('/storage/')) {
+      publicPath = realPath;
     } else {
-      const existing: string = await MediaHelper.findPublicCopy(ctx, task.fileName);
-      if (existing.length > 0 && MediaHelper.isPublicCopyComplete(existing, task.filePath)) {
+      let realSize: number = 0;
+      try {
+        realSize = fs.statSync(realPath).size;
+      } catch (e) {
+        realSize = 0;
+      }
+      const existing: string =
+        await MediaHelper.findPublicCopy(ctx, realName, realSize);
+      if (existing.length > 0 && MediaHelper.isPublicCopyComplete(existing, realPath)) {
         publicPath = existing;
       } else {
         // 593修复(3380)：沙箱文件复制到公共目录前明确确认，不静默扩大可见范围
@@ -5177,7 +5283,7 @@ export struct HomeTab {
         if (!confirmed) {
           return;
         }
-        const res = await MediaHelper.exportToPublicDir(ctx, task.filePath, task.fileName);
+        const res = await MediaHelper.exportToPublicDir(ctx, realPath, realName);
         publicPath = res.path;
         if (publicPath.length > 0) {
           await this.engine.recordTaskArtifact(task.id, publicPath, 'primary').catch((e: Error) => {
@@ -5216,6 +5322,15 @@ export struct HomeTab {
    * → 直接打开文件；其余（下载中/暂停/失败、已完成但文件没了）仍进任务详情。
    */
   private onTaskCardTap(task: DownloadTaskInfo): void {
+    // r1007：图片与视频同路——已完成且真实路径找得到就直接打开，
+    // 不因存量旧路径 accessSync 失败落详情；其余类型维持原判定
+    if (task.status === TaskStatus.COMPLETED &&
+      (MediaHelper.isImageFile(task.fileName) ||
+        MediaHelper.isVideoFile(task.fileName)) &&
+      this.resolvedTaskPath(task).length > 0) {
+      this.openTaskFile(task);
+      return;
+    }
     if (this.canShareTask(task)) {
       this.openTaskFile(task);
       return;
@@ -5227,43 +5342,61 @@ export struct HomeTab {
   private async openTaskFile(task: DownloadTaskInfo): Promise<void> {
     // r295：视频改走内置播放器（长按快进/快退、横竖屏），其余文件保持原路
     if (MediaHelper.isVideoFile(task.fileName)) {
-      // r296：给播放器写队列——当前显示列表里能直接打开的视频任务（canShareTask 同一
-      // 判定 + 视频），按显示顺序，播放器里可上/下一个切换
-      const queue: PlayerQueueItem[] = this.visibleTasks()
-        .filter((t: DownloadTaskInfo) => t.status === TaskStatus.COMPLETED && MediaHelper.isVideoFile(t.fileName) && this.canShareTask(t))
-        .map((t: DownloadTaskInfo): PlayerQueueItem => {
-          const item: PlayerQueueItem = { filePath: t.filePath, fileName: t.fileName };
-          return item;
-        });
+      // r296：给播放器写队列——当前显示列表里能直接打开的视频任务，按显示顺序；
+      // r1007：路径逐条解析真实位置（存量旧路径不再被过滤/喂错）
+      const queue: PlayerQueueItem[] = [];
+      for (const t of this.visibleTasks()) {
+        if (t.status === TaskStatus.COMPLETED && MediaHelper.isVideoFile(t.fileName)) {
+          const p: string = this.resolvedTaskPath(t);
+          if (p.length > 0) {
+            queue.push({ filePath: p, fileName: p.substring(p.lastIndexOf('/') + 1) });
+          }
+        }
+      }
       PlayerQueue.set(queue);
-      NavStore.push('VideoPlayer', { filePath: task.filePath, fileName: task.fileName });
+      const videoPath: string = this.resolvedTaskPath(task);
+      NavStore.push('VideoPlayer', {
+        filePath: videoPath.length > 0 ? videoPath : task.filePath,
+        fileName: task.fileName
+      });
       return;
     }
     // r344：图片改走内置查看器（与文件页同路；此前图片任务走 PreviewKit 只出通用文档页）。
-    // 队列与视频同规矩——当前显示列表里能直接打开的图片任务（canShareTask 同一判定），按显示顺序
+    // 队列与视频同规矩，按显示顺序；r1007 路径逐条解析
     if (MediaHelper.isImageFile(task.fileName)) {
-      const imgQueue: ImageQueueItem[] = this.visibleTasks()
-        .filter((t: DownloadTaskInfo) => t.status === TaskStatus.COMPLETED && MediaHelper.isImageFile(t.fileName) && this.canShareTask(t))
-        .map((t: DownloadTaskInfo): ImageQueueItem => {
-          const item: ImageQueueItem = { filePath: t.filePath, fileName: t.fileName };
-          return item;
-        });
+      const imgQueue: ImageQueueItem[] = [];
+      for (const t of this.visibleTasks()) {
+        if (t.status === TaskStatus.COMPLETED && MediaHelper.isImageFile(t.fileName)) {
+          const p: string = this.resolvedTaskPath(t);
+          if (p.length > 0) {
+            imgQueue.push({ filePath: p, fileName: p.substring(p.lastIndexOf('/') + 1) });
+          }
+        }
+      }
       ImageQueue.set(imgQueue);
-      NavStore.push('ImageViewer', { filePath: task.filePath, fileName: task.fileName });
+      const imagePath: string = this.resolvedTaskPath(task);
+      NavStore.push('ImageViewer', {
+        filePath: imagePath.length > 0 ? imagePath : task.filePath,
+        fileName: task.fileName
+      });
       return;
     }
     const ctx = getContext(this) as common.UIAbilityContext;
-    const uri: string = MediaHelper.toDocumentUri(task.filePath);
+    // r1009：非媒体类型同样用找回的真实路径打开（清洗版文件名同类）
+    const realPath: string = this.resolvedTaskPath(task);
+    const openPath: string = realPath.length > 0 ? realPath : task.filePath;
+    const openName: string = openPath.substring(openPath.lastIndexOf('/') + 1);
+    const uri: string = MediaHelper.toDocumentUri(openPath);
     try {
       const can: boolean = await filePreview.canPreview(ctx, uri);
       if (can) {
-        await filePreview.openPreview(ctx, { title: task.fileName, uri: uri, mimeType: MediaHelper.mimeOf(task.fileName) });
+        await filePreview.openPreview(ctx, { title: openName, uri: uri, mimeType: MediaHelper.mimeOf(openName) });
         return;
       }
     } catch (e) {
       // 预览不可用，落到原来的打开方式
     }
-    const ok: boolean = await MediaHelper.openPublicFile(ctx, task.filePath, task.fileName);
+    const ok: boolean = await MediaHelper.openPublicFile(ctx, openPath, openName);
     if (!ok) {
       promptAction.showToast({ message: '打不开这个文件（没有能打开它的应用）' });
     }
@@ -5330,7 +5463,7 @@ export struct HomeTab {
       this.taskSwipeCircleButton('#007AFF', $r('sys.symbol.info_circle_fill'), () => {
         this.openTaskDetails(task);
       })
-      this.taskSwipeCircleButton('#FF0000', $r('sys.symbol.trash_fill'), () => {
+      this.taskSwipeCircleButton(Theme.dangerText(), $r('sys.symbol.trash_fill'), () => {
         this.openDeleteConfirm(task);
       })
     }.height('100%').alignItems(VerticalAlign.Center).padding({ left: 16, right: 8 })
@@ -5344,7 +5477,7 @@ export struct HomeTab {
         // taskTileSymbol）——原写死 video_fill 致图片任务也顶摄像机（用户截图报障）；
         // 砖几何 r878 与文件页统一 56×56、圆角 12
         FileThumbnail({
-          path: task.filePath,
+          path: this.thumbPath(task),
           kind: MediaHelper.isVideoFile(task.fileName) ? ThumbKind.VIDEO : ThumbKind.PHOTO,
           fileSize: task.totalSize > 0 ? task.totalSize : task.downloadedSize,
           mtime: task.createdAt,
@@ -5405,7 +5538,7 @@ export struct HomeTab {
             }
           }.width('100%')
           if (task.status === TaskStatus.FAILED && task.recoveryText.length === 0 && task.errorMessage.length > 0) {
-            Text(task.errorMessage).fontSize(12).fontColor(Color.Red)
+            Text(task.errorMessage).fontSize(12).fontColor(Theme.dangerText())
               .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
           }
         }.layoutWeight(1).justifyContent(FlexAlign.Center)

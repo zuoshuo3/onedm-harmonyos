@@ -12,6 +12,7 @@
  */
 import { logInfo } from '../utils/Logger';
 import { ShareParser } from './ShareParser';
+import { GenericSiteParser } from './GenericSiteParser';
 
 /**
  * 尝试把输入当平台内容链接路由到分享解析。
@@ -35,7 +36,8 @@ export function tryRouteShareUrl(input: string): boolean {
       return false;
     }
   }
-  if (!ShareParser.isContentUrl(url)) {
+  if (!ShareParser.isContentUrl(url) &&
+    GenericSiteParser.specificRuleName(url).length === 0) {
     return false;
   }
   logInfo(`URL输入框平台链接转分享解析 platform=${ShareParser.detectPlatform(url)}`);

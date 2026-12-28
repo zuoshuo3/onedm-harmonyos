@@ -47,11 +47,11 @@ export struct Shortcuts {
 
       Column({ space: 12 }) {
         Text('新增快捷方式').fontSize(15).fontColor(Theme.text())
-        TextInput({ placeholder: '标题，如 谷歌', text: this.titleInput }).backgroundColor(Theme.inputBg())
+        TextInput({ placeholder: '标题，如 谷歌', text: this.titleInput }).backgroundColor(Theme.inputBg()).border({ width: 1, color: Theme.controlBorder() }) /* r1002 输入框描边 */
           .onChange((v: string) => {
             this.titleInput = v;
           })
-        TextInput({ placeholder: '链接，如 https://www.google.com', text: this.urlInput }).backgroundColor(Theme.inputBg())
+        TextInput({ placeholder: '链接，如 https://www.google.com', text: this.urlInput }).backgroundColor(Theme.inputBg()).border({ width: 1, color: Theme.controlBorder() }) /* r1002 输入框描边 */
           .onChange((v: string) => {
             this.urlInput = v;
           })
@@ -99,7 +99,7 @@ export struct Shortcuts {
         Button('删除').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).onClick(async () => {
                 await ShortcutStore.getInstance().remove(item.id);
                 await this.reload();
-              })/* r819 内容区假挂载删，统一玻璃回落 */
+              })/* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.dangerText()) /* r1002 删除红字 */
             }.padding(12).backgroundColor(Theme.surface()).borderRadius(8)
           }
         })

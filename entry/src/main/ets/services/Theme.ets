@@ -175,6 +175,19 @@ export class Theme {
     return SettingsStore.getInstance().accentColor;
   }
 
+  /** r1002 主按钮蓝：与图五设置页开关的系统蓝同色，固定 #007DFF 不随
+   * 强调色变（开关也不随强调色变）；主操作实心按钮统一用它+白字，
+   * 不再靠 Button 默认蓝（各处默认渲染色差/材质叠加读作不统一）。 */
+  static primaryBlue(): string {
+    return '#007DFF';
+  }
+
+  /** r1002 删除/清空统一红字（用户定）：固定 #FF3B30，深浅色同值；
+   * 删除按钮一律玻璃/半透明白/透明底+红字，不再蓝底白字或黑字。 */
+  static dangerText(): string {
+    return '#FF3B30';
+  }
+
   // ---------------- 沉浸光感（API 26 / HarmonyOS 7.0 的 uiMaterial） ----------------
 
   /**

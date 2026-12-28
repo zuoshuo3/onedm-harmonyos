@@ -1,5 +1,5 @@
 /**
- * 内置图片查看器（r344 新增，原创实现，与 VideoPlayer r295 同构）。
+ * 内置图片/动图查看器（r344 新增，r1006 扩 HEIC/HEIF/AVIF 入口，GIF/WebP 动图由 Image 原生逐帧播放，原创实现，与 VideoPlayer r295 同构）。
  * 从文件页 / 首页任务卡打开图片时进来（参数 filePath + fileName），不再走系统
  * PreviewKit 预览——JPG 在系统预览里只出一张通用「?」文档页（文件名/大小/日期），
  * 看不到图本身。黑色沉浸页 + Swiper 左右翻页（队列来自 ImageQueue，入口页写入，
@@ -16,9 +16,11 @@
  *   1 倍时设为 10000（永不触发，翻页全归 Swiper），放大后设为 5 且 Swiper
  *   disableSwipe 锁定，切页时倍率归 1、平移随之失效。
  */
+import common from '@ohos.app.ability.common';
 import { MediaHelper } from '../services/MediaHelper';
 import { NavStore } from '../services/NavStore';
 import { ImageQueue, ImageQueueItem } from '../services/ImageQueue';
+import { logInfo, logWarn } from '../utils/Logger';
 
 @Component
 export struct ImageViewer {
@@ -35,8 +37,14 @@ export struct ImageViewer {
   @State zoomScale: number = 1;
   @State offsetX: number = 0;
   @State offsetY: number = 0;
-  /** 文档 URI 加载失败过的路径集合（这些路径改喂原始路径，只回退一次） */
-  @State rawFallback: string[] = [];
+  /** r1007：源候选推进版本号（候选下标/暂存结果存私有 Map，靠它触发重渲染） */
+  @State srcVersion: number = 0;
+  /** 每张图的源候选下标（key=filePath） */
+  private srcIndex: Map<string, number> = new Map<string, number>();
+  /** 每张图暂存沙箱后的路径（key=filePath，''=暂存失败） */
+  private staged: Map<string, string> = new Map<string, string>();
+  /** 全部候选与暂存都失败的图（显示提示，不留纯黑屏） */
+  private failed: Set<string> = new Set<string>();
   /** 状态栏高度（顶栏避让用，与 VideoPlayer 同款） */
   @StorageProp('topInsetVp') topInsetVp: number = 48;
 
@@ -65,23 +73,68 @@ export struct ImageViewer {
       this.queue = [{ filePath: this.filePath, fileName: this.fileName }];
       this.queueIndex = 0;
     }
+    // r1007：队列逐条解析真实路径（存量 filePath 可能指已被收回沙箱的
+    // 公共旧路径），解析不到保留原路径走候选链+暂存兜底
+    try {
+      const filesDir: string = (getContext(this) as common.UIAbilityContext).filesDir;
+      this.queue = this.queue.map((it: ImageQueueItem): ImageQueueItem => {
+        const resolved: string = MediaHelper.resolveExistingMediaPath(
+          it.filePath, it.fileName, filesDir);
+        if (resolved.length > 0 && resolved !== it.filePath) {
+          return { filePath: resolved, fileName: it.fileName };
+        }
+        return it;
+      });
+      this.filePath = this.queue[this.queueIndex].filePath;
+    } catch (e) {
+      logWarn(`图片队列路径解析失败: ${(e as Error).message}`);
+    }
+    logInfo(`图片查看器打开: ${this.fileName} path=${this.filePath} queue=${this.queue.length}`);
   }
 
-  /** 图片源：文档 URI 优先，失败过的路径回退原始路径（同 VideoPlayer 回退链的前两级） */
-  private srcFor(item: ImageQueueItem): string {
-    if (this.rawFallback.includes(item.filePath)) {
-      return item.filePath;
+  /** r1007：图片源候选链，暂存沙箱成功后优先喂暂存路径（GIF 动画保留） */
+  private srcFor(item: ImageQueueItem, version: number): string {
+    // version 仅作响应式依赖，候选推进后强制 Image 换源
+    if (version < 0) { return ''; }
+    const stagedPath: string | undefined = this.staged.get(item.filePath);
+    if (stagedPath !== undefined && stagedPath.length > 0) {
+      return MediaHelper.imageSrcCandidates(stagedPath)[0];
     }
-    return MediaHelper.toDocumentUri(item.filePath);
+    const cands: string[] = MediaHelper.imageSrcCandidates(item.filePath);
+    const idx: number = this.srcIndex.get(item.filePath) ?? 0;
+    return cands[Math.min(idx, cands.length - 1)];
   }
 
   private onImageError(item: ImageQueueItem): void {
-    if (this.rawFallback.includes(item.filePath)) {
+    const cands: string[] = MediaHelper.imageSrcCandidates(item.filePath);
+    const idx: number = this.srcIndex.get(item.filePath) ?? 0;
+    if (idx + 1 < cands.length) {
+      this.srcIndex.set(item.filePath, idx + 1);
+      this.srcVersion++;
       return;
     }
-    const next: string[] = this.rawFallback.slice();
-    next.push(item.filePath);
-    this.rawFallback = next;
+    if (!this.staged.has(item.filePath)) {
+      // 候选全失败：暂存沙箱再喂一次（公共目录 Image 读不到的正解）
+      let stagedPath: string = '';
+      try {
+        stagedPath = MediaHelper.stageImageForViewer(
+          getContext(this) as common.UIAbilityContext, item.filePath, item.fileName);
+      } catch (e) {
+        logWarn(`图片暂存异常: ${item.fileName} ${(e as Error).message}`);
+      }
+      this.staged.set(item.filePath, stagedPath);
+      if (stagedPath.length === 0) {
+        this.failed.add(item.filePath);
+        logWarn(`图片打不开: ${item.fileName} path=${item.filePath}`);
+      }
+      this.srcVersion++;
+      return;
+    }
+    if (!this.failed.has(item.filePath)) {
+      this.failed.add(item.filePath);
+      logWarn(`图片打不开(暂存后仍失败): ${item.fileName} path=${item.filePath}`);
+      this.srcVersion++;
+    }
   }
 
   private isCurrent(item: ImageQueueItem): boolean {
@@ -194,7 +247,14 @@ export struct ImageViewer {
   @Builder
   private slide(item: ImageQueueItem) {
     Stack() {
-      Image(this.srcFor(item))
+      if (this.srcVersion >= 0 && this.failed.has(item.filePath)) {
+        Text('图片打不开（文件可能已移动或删除）')
+          .fontSize(16)
+          .fontColor(Color.White)
+          .textAlign(TextAlign.Center)
+          .padding({ left: 32, right: 32 })
+      }
+      Image(this.srcFor(item, this.srcVersion))
         .objectFit(ImageFit.Contain)
         .width('100%')
         .height('100%')

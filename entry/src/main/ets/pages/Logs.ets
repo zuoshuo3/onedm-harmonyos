@@ -288,7 +288,7 @@ export struct Logs {
         CrashRecorder.clearFile();
         this.refresh(true);
         promptAction.showToast({ message: '已清空' });
-      })/* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.text()) /* r859 去实时模糊，保留半透明玻璃色 */
+      })/* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.dangerText()) /* r859 去实时模糊，保留半透明玻璃色 */
     }.padding({ left: inList ? 0 : 16, right: inList ? 0 : 16, bottom: 8 })
   }
 

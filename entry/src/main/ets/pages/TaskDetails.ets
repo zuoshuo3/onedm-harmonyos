@@ -27,6 +27,7 @@ import { DeleteConfirmDialog, SpeedLimitDialog } from '../components/TaskDialogs
 import { HashUtil, HashControl, HASH_CANCELLED } from '../services/HashUtil';
 import { NavStore } from '../services/NavStore';
 import { PlayerQueue, PlayerQueueItem } from '../services/PlayerQueue';
+import { ImageQueue, ImageQueueItem } from '../services/ImageQueue';
 import { UiActivity } from '../utils/UiActivity';
 
 /** r491：定时开始时间的显示文案（如「12/3 23:00」，与首页卡片同口径） */
@@ -308,7 +309,26 @@ export struct TaskDetails {
 
   // ---------------- 进度与采样 ----------------
 
+  private hlsPctFloor: number = 0;
+  private hlsBytesFloor: number = 0;
+  private hlsFloorStage: string = '';
+
   private progressPercent(): number {
+    const raw: number = this.progressPercentRaw();
+    const task: DownloadTaskInfo | null = this.task;
+    if (!task || !task.isM3u8 || task.status !== TaskStatus.DOWNLOADING) {
+      return raw;
+    }
+    if (task.audioStage !== this.hlsFloorStage) {
+      this.hlsFloorStage = task.audioStage;
+      this.hlsPctFloor = 0;
+      this.hlsBytesFloor = 0;
+    }
+    if (raw > this.hlsPctFloor) { this.hlsPctFloor = raw; }
+    return this.hlsPctFloor;
+  }
+
+  private progressPercentRaw(): number {
     const task: DownloadTaskInfo | null = this.task;
     if (!task) {
       return 0;
@@ -369,6 +389,17 @@ export struct TaskDetails {
       // r751：暂停态直接返回落盘字节（尚无完整分片时为 0，不回退含在途的 downloadedSize）
       const live: DownloadTaskInfo | undefined = this.engine.getTask(task.id);
       return live ? live.hlsBytesDone : task.hlsBytesDone;
+    }
+    if (task.isM3u8 && task.status === TaskStatus.DOWNLOADING) {
+      if (task.audioStage !== this.hlsFloorStage) {
+        this.hlsFloorStage = task.audioStage;
+        this.hlsPctFloor = 0;
+        this.hlsBytesFloor = 0;
+      }
+      if (task.downloadedSize > this.hlsBytesFloor) {
+        this.hlsBytesFloor = task.downloadedSize;
+      }
+      return this.hlsBytesFloor;
     }
     return task.downloadedSize;
   }
@@ -810,6 +841,20 @@ export struct TaskDetails {
     });
   }
 
+  /** r1009：详情页统一真实路径（清洗版文件名旧路径失效同类） */
+  private resolvedTaskPath(task: DownloadTaskInfo): string {
+    try {
+      const ctx: common.UIAbilityContext =
+        getContext(this) as common.UIAbilityContext;
+      const resolved: string = MediaHelper.resolveExistingMediaPath(
+        task.filePath, task.fileName, ctx.filesDir,
+        task.totalSize > 0 ? task.totalSize : task.downloadedSize);
+      return resolved.length > 0 ? resolved : task.filePath;
+    } catch (e) {
+      return task.filePath;
+    }
+  }
+
   private async openFile(): Promise<void> {
     const task: DownloadTaskInfo | null = this.task;
     if (!task) {
@@ -823,6 +868,13 @@ export struct TaskDetails {
     }
     if (path.length === 0) {
       path = task.filePath;
+    }
+    // r1007：存量旧路径找回真实位置（图片黑屏/视频同路），找不到保留原路径
+    const resolved: string = MediaHelper.resolveExistingMediaPath(
+      path, task.fileName, context.filesDir,
+      task.totalSize > 0 ? task.totalSize : task.downloadedSize);
+    if (resolved.length > 0) {
+      path = resolved;
     }
     const name: string = path.substring(path.lastIndexOf('/') + 1);
     const lower: string = name.toLowerCase();
@@ -841,6 +893,13 @@ export struct TaskDetails {
       const single: PlayerQueueItem = { filePath: path, fileName: name };
       PlayerQueue.set([single]);
       NavStore.push('VideoPlayer', { filePath: path, fileName: name });
+      return;
+    }
+    // r1006：图片/动图走软件内查看器（GIF/WebP 由 Image 原生逐帧播放）
+    if (MediaHelper.isImageFile(name)) {
+      const single: ImageQueueItem = { filePath: path, fileName: name };
+      ImageQueue.set([single]);
+      NavStore.push('ImageViewer', { filePath: path, fileName: name });
       return;
     }
     const pubDir: string = await PublicDownloadDir.ensurePublicDirPath(context);
@@ -871,7 +930,7 @@ export struct TaskDetails {
       kind = 'audio';
     }
     if (src.length === 0) {
-      src = task.filePath;
+      src = this.resolvedTaskPath(task);
       kind = 'primary';
     }
     const fileName: string = src.substring(src.lastIndexOf('/') + 1);
@@ -920,11 +979,12 @@ export struct TaskDetails {
     if (!task || this.converting) {
       return;
     }
-    if (task.filePath.toLowerCase().endsWith('.mp4')) {
+    const srcPath: string = this.resolvedTaskPath(task);
+    if (srcPath.toLowerCase().endsWith('.mp4')) {
       promptAction.showToast({ message: '源文件已是 MP4，无需转码' });
       return;
     }
-    const dst: string = this.uniqueArtifactDst(task, this.artifactDstPath(task.filePath, '.mp4'));
+    const dst: string = this.uniqueArtifactDst(task, this.artifactDstPath(srcPath, '.mp4'));
     if (dst.length === 0) {
       promptAction.showToast({ message: '同名文件太多，无法生成 MP4 文件' });
       return;
@@ -934,7 +994,7 @@ export struct TaskDetails {
     this.convertingPercent = 0;
     try {
       const dstTmp: string = `${TempDirs.taskTempDir(task)}/transcode.mp4`; // r631
-      await MediaConverter.convertToMp4(task.filePath, dstTmp,
+      await MediaConverter.convertToMp4(srcPath, dstTmp,
         (dstSize: number, srcSize: number, elapsedMs: number) => {
           const pct: number = srcSize > 0 ? Math.min(99, Math.floor((dstSize / srcSize) * 100)) : 0;
           this.convertingPercent = pct;
@@ -959,11 +1019,12 @@ export struct TaskDetails {
     if (!task || this.converting) {
       return;
     }
-    if (task.filePath.toLowerCase().endsWith('.m4a')) {
+    const srcPath: string = this.resolvedTaskPath(task);
+    if (srcPath.toLowerCase().endsWith('.m4a')) {
       promptAction.showToast({ message: '源文件已是 M4A，无需提取音频' });
       return;
     }
-    const dst: string = this.uniqueArtifactDst(task, this.artifactDstPath(task.filePath, '.m4a'));
+    const dst: string = this.uniqueArtifactDst(task, this.artifactDstPath(srcPath, '.m4a'));
     if (dst.length === 0) {
       promptAction.showToast({ message: '同名文件太多，无法生成音频文件' });
       return;
@@ -973,7 +1034,7 @@ export struct TaskDetails {
     this.convertingPercent = 0;
     this.convertingText = '正在提取音频…';
     try {
-      await MediaConverter.extractAudio(task.filePath, dstTmp,
+      await MediaConverter.extractAudio(srcPath, dstTmp,
         (dstSize: number, srcSize: number, elapsedMs: number) => {
           const pct: number = srcSize > 0 ? Math.min(99, Math.floor((dstSize / srcSize) * 100)) : 0;
           this.convertingPercent = pct;
@@ -1053,14 +1114,33 @@ export struct TaskDetails {
     }
     this.deleteBusy = true;
     try {
-      if (task.filePath.length > 0) {
+      {
         let failed: string[] = [];
+        const galleryKeys: string[] = task.filePath.length > 0 ?
+          [task.filePath] : [];
+        // r1009：找回路径删相册须大小证据核实归属，防误认删别人相册
+        const resolvedKey: string = this.resolvedTaskPath(task);
+        let resolvedVerified: boolean = resolvedKey === task.filePath;
+        if (!resolvedVerified && resolvedKey.length > 0 &&
+          (task.totalSize > 0 || task.downloadedSize > 0)) {
+          try {
+            const sz: number = fs.statSync(resolvedKey).size;
+            resolvedVerified = sz === task.totalSize ||
+              sz === task.downloadedSize;
+          } catch (e) {
+            resolvedVerified = false;
+          }
+        }
+        if (resolvedVerified && resolvedKey.length > 0 &&
+          !galleryKeys.includes(resolvedKey)) {
+          galleryKeys.push(resolvedKey);
+        }
         try {
-          const res = await MediaHelper.deleteGalleryCopies([task.filePath],
+          const res = await MediaHelper.deleteGalleryCopies(galleryKeys,
             getContext(this) as common.UIAbilityContext);
           failed = res.failedPaths;
         } catch (e) {
-          failed = [task.filePath];
+          failed = galleryKeys;
         }
         if (failed.length > 0) {
           promptAction.showToast({ message: '相册副本未删除，已保留任务' });
@@ -1163,7 +1243,7 @@ export struct TaskDetails {
     const control: HashControl = new HashControl();
     this.hashControl = control;
     try {
-      const value: string = await HashUtil.hashFile(task.filePath, 'MD5',
+      const value: string = await HashUtil.hashFile(this.resolvedTaskPath(task), 'MD5',
         (done: number, total: number) => {
           this.md5Progress = total > 0 ? Math.floor((done / total) * 100) : 100;
         }, control);
@@ -1210,7 +1290,7 @@ export struct TaskDetails {
   private actionButton(label: string, isDanger: boolean, action: () => void) {
     Button(label).border({ width: 1, color: Theme.controlBorder() }).padding({ left: 16, right: 16 }).height(36).borderRadius(18).fontSize(13)
       /* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass())
-      .fontColor(isDanger ? Color.Red : Theme.text()).backgroundEffect(Theme.glassEffect())
+      .fontColor(isDanger ? Theme.dangerText() : Theme.text()).backgroundEffect(Theme.glassEffect())
       .onClick(action)
   }
 
@@ -1405,7 +1485,7 @@ export struct TaskDetails {
                   Row({ space: 8 }) {
                     TextInput({ placeholder: '粘贴期望的 MD5 值', text: this.md5Expected })
                       .height(36).borderRadius(18).padding({ left: 14, right: 14 }).layoutWeight(1)
-                      .backgroundColor(Theme.inputBg())
+                      .backgroundColor(Theme.inputBg()).border({ width: 1, color: Theme.controlBorder() }) /* r1002 输入框描边 */
                       .placeholderColor('#8E8E93').fontColor(Theme.text()).fontSize(13)
                       .onChange((v: string) => {
                         this.md5Expected = v;
@@ -1418,7 +1498,7 @@ export struct TaskDetails {
                   if (this.md5Verdict === 'match') {
                     Text('✓ 一致，文件完整').fontSize(13).fontColor('#34C759').margin({ top: 8 })
                   } else if (this.md5Verdict === 'mismatch') {
-                    Text('✗ 不一致，文件可能损坏或期望值填错').fontSize(13).fontColor(Color.Red).margin({ top: 8 })
+                    Text('✗ 不一致，文件可能损坏或期望值填错').fontSize(13).fontColor(Theme.dangerText()).margin({ top: 8 })
                   }
                 }
               }.padding(16).width('100%')

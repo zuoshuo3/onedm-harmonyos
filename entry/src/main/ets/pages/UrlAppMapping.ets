@@ -100,7 +100,7 @@ export struct UrlAppMappingPage {
               Button('删除').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).flexShrink(0).onClick(async () => {
                 await UrlAppMappingStore.getInstance().remove(m.domain);
                 await this.reload();
-              }).backgroundColor(Color.White).fontColor('#FF3B30') // r861 删除白底红字
+              }).backgroundColor(Theme.glass()).fontColor(Theme.dangerText()) // r861 删除白底红字
             }.width('100%').padding(12).backgroundColor(Theme.surface()).borderRadius(8)
           }
         })

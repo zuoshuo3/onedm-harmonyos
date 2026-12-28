@@ -33,8 +33,80 @@ import { readFully, writeFully } from '../utils/FsIo';
 import { copyFileChunked } from '../utils/ChunkedFileCopy';
 import { isSensitiveHeaderName, sameSiteUrl } from '../utils/UrlUtils';
 
-const BATCH: number = 4;
+const BATCH: number = 8; // r974 DASH 总配额 8（视频 6 + 音频 2）
+const DASH_WINDOW: number = 12; // r971 乱序缓冲窗口上限，防队头阻塞膨胀
 const SEG_RETRIES: number = 3;
+const DASH_TAIL_RACE_MS: number = 3000; // r973 尾片慢竞速阈值
+const DASH_TAIL_RACE_MAX: number = 2; // r973 同时竞速的尾片上限
+
+/** r973 音视频并行共享配额：总在途 <=6，单轨 <=4（双轨时保另一轨
+ * 至少 2 路，音频小片不再等视频整轨下完）；任一轨终局失败置 failure，
+ * 另一轨在途分片随即中止，检查点保留已拼轨进度。 */
+class DashSharedPool {
+  limit: number = BATCH;
+  perTrackLimit: number = BATCH;
+  trackLimits: Map<string, number> = new Map<string, number>();
+  inFlight: number = 0;
+  perTrack: Map<string, number> = new Map<string, number>();
+  failure: string = '';
+
+  tryAcquire(trackKey: string): boolean {
+    if (this.failure.length > 0 || this.inFlight >= this.limit) {
+      return false;
+    }
+    const mine: number = this.perTrack.get(trackKey) ?? 0;
+    const cap: number = this.trackLimits.get(trackKey) ?? this.perTrackLimit;
+    if (mine >= cap) {
+      return false;
+    }
+    this.inFlight++;
+    this.perTrack.set(trackKey, mine + 1);
+    return true;
+  }
+
+  /** 尾片竞速可突破单轨上限（尾部在途已满单轨额时仍能起竞速），
+   * 但不突破总配额，防连接数失控发烫 */
+  tryAcquireRace(trackKey: string): boolean {
+    if (this.failure.length > 0 || this.inFlight >= this.limit) {
+      return false;
+    }
+    this.inFlight++;
+    this.perTrack.set(trackKey, (this.perTrack.get(trackKey) ?? 0) + 1);
+    return true;
+  }
+
+  release(trackKey: string): void {
+    this.inFlight = Math.max(0, this.inFlight - 1);
+    const mine: number = this.perTrack.get(trackKey) ?? 0;
+    this.perTrack.set(trackKey, Math.max(0, mine - 1));
+  }
+}
+
+/** r973 双轨并行进度记账：base=续传已完成字节，appended/received 按轨
+ * 分开记，downloadedSize = base + 已拼 + 在途已收（竞速重复片取大不双计） */
+class DashProgressState {
+  base: number = 0;
+  appended: Map<string, number> = new Map<string, number>();
+  received: Map<string, number> = new Map<string, number>();
+
+  downloaded(): number {
+    let total: number = this.base;
+    this.appended.forEach((v: number): void => { total += v; });
+    this.received.forEach((v: number): void => { total += v; });
+    return total;
+  }
+
+  settledDownloaded(): number {
+    let total: number = this.base;
+    this.appended.forEach((v: number): void => { total += v; });
+    return total;
+  }
+}
+
+/** r973 尾片竞速令牌：先完成的一路置另一路 aborted，败者中止并丢弃 */
+class DashRaceToken {
+  aborted: boolean = false;
+}
 
 /** 双轨文件三件套路径（ready 缓存与续传稳定轨共用形状） */
 interface DashTrackPaths {
@@ -120,6 +192,7 @@ export class DashDownloader {
     if (DashDownloader.generations.has(taskId)) {
       DashDownloader.paused.add(taskId);
     }
+    HttpClient.destroyByTask(taskId);
   }
 
   static cancel(taskId: string): void {
@@ -127,6 +200,7 @@ export class DashDownloader {
       DashDownloader.canceled.add(taskId);
       DashDownloader.paused.add(taskId);
     }
+    HttpClient.destroyByTask(taskId);
     DashDownloader.clearRegisteredCache(taskId);
     DashDownloader.clearPausedPaths(taskId);
   }
@@ -798,7 +872,7 @@ export class DashDownloader {
     try {
       let xml: string = task.playlistText;
       if (!looksLikeMpdText(xml)) {
-        xml = await HttpClient.fetchText(task.url, headers);
+        xml = await HttpClient.fetchText(task.url, headers, task.id);
       }
       if (DashDownloader.stopped(task, generation).length > 0) {
         return;
@@ -816,12 +890,8 @@ export class DashDownloader {
         DashDownloader.clearRegisteredCache(task.id);
         throw new Error('DASH 清单中没有可下载的音视频轨');
       }
-      let estimate: number = 0;
-      for (const track of tracks) {
-        if (track.bandwidth > 0 && manifest.durationSec > 0) {
-          estimate += Math.floor(track.bandwidth * manifest.durationSec / 8);
-        }
-      }
+      // r973：总大小不再用峰值码率×时长估算（BBB 虚高 700 多 MB、实际
+      // 629MB）；下载中按已拼分片真实字节外推校准，见 trackProgress。
       logInfo(`DASH 开始: ${task.fileName} 时长 ${Math.round(manifest.durationSec)}s ` +
         tracks.map((t: DashTrack): string =>
           `${t.kind} ${t.codecs} ${Math.round(t.bandwidth / 1000)}kbps ${t.segments.length}片`).join(' + ') +
@@ -829,6 +899,25 @@ export class DashDownloader {
       const trackProgress = (): void => {
         if (DashDownloader.stopped(task, generation).length > 0) {
           return;
+        }
+        // r973：按每轨已拼分片真实字节外推总大小（已拼字节/已拼片数×总片数），
+        // 随下载推进收敛到真实值；未开拼的轨只计其续传已完成字节。
+        if (!tracksComplete && tracks.length > 0) {
+          let extrapolated: number = 0;
+          let anyExtrapolated: boolean = false;
+          for (let i: number = 0; i < tracks.length; i++) {
+            const doneSegs: number = resumeState.completedSegments[i] ?? 0;
+            const doneBytes: number = resumeState.completedBytes[i] ?? 0;
+            if (doneSegs > 0 && tracks[i].segments.length > doneSegs) {
+              extrapolated += Math.round(doneBytes / doneSegs * tracks[i].segments.length);
+              anyExtrapolated = true;
+            } else {
+              extrapolated += doneBytes;
+            }
+          }
+          if (anyExtrapolated && extrapolated > 0) {
+            task.totalSize = Math.max(extrapolated, task.downloadedSize);
+          }
         }
         if (task.downloadedSize > task.totalSize) {
           task.totalSize = task.downloadedSize;
@@ -887,29 +976,53 @@ export class DashDownloader {
           completedBytes += bytes;
         }
         task.downloadedSize = completedBytes;
-        task.totalSize = Math.max(estimate, completedBytes);
+        task.totalSize = completedBytes; // r973 探明前不露虚高估算，随分片校准
         trackProgress();
-        for (let index: number = 0; index < tracks.length; index++) {
-          const trackIndex: number = index;
-          await DashDownloader.downloadTrack(task, tracks[index],
-            DashDownloader.resumePathFor(resume, tracks[index].kind), generation,
-            resumeState.completedSegments[index] ?? 0,
-            resumeState.completedBytes[index] ?? 0,
-            (completedSegments: number, completedTrackBytes: number): void => {
-              resumeState.completedSegments[trackIndex] = completedSegments;
-              resumeState.completedBytes[trackIndex] = completedTrackBytes;
-              try {
-                DashDownloader.writeResumeMeta(task, tracks, resumeState,
-                  manifest.durationSec, resume, generation);
-              } catch (e) {
-                logWarn(`DASH 续传元数据更新失败: ${task.fileName} ` +
-                  `${(e as Error).message}`);
-              }
-            },
-            trackProgress);
-          if (DashDownloader.stopped(task, generation).length > 0) {
-            return;
+        // r973：音视频并行下载、共享 6 路配额（单轨上限 4 保另一轨），
+        // 音频不再等视频整轨下完（BBB 音频尾等 27 秒）；一轨失败另一轨
+        // 中止，Promise 全部落定后才抛错，防清理时另一轨还在写文件。
+        const pool: DashSharedPool = new DashSharedPool();
+        // r974：视频 6 路 + 音频 2 路 = 总 8，视频不再被音频分走并发；
+        // 单轨（纯视频/纯音频）用满 8
+        pool.perTrackLimit = BATCH;
+        if (tracks.length > 1) {
+          for (const t of tracks) {
+            pool.trackLimits.set(t.kind, t.kind === 'audio' ? 2 : 6);
           }
+        }
+        const progressState: DashProgressState = new DashProgressState();
+        progressState.base = completedBytes;
+        logInfo(`[r974] dash parallel tracks=${tracks.length} quota=${pool.limit} video=6 audio=2`);
+        let trackFailure: string = '';
+        await Promise.all(tracks.map(async (track: DashTrack, index: number): Promise<void> => {
+          try {
+            await DashDownloader.downloadTrack(task, track,
+              DashDownloader.resumePathFor(resume, track.kind), generation,
+              resumeState.completedSegments[index] ?? 0,
+              resumeState.completedBytes[index] ?? 0,
+              (completedSegments: number, completedTrackBytes: number): void => {
+                resumeState.completedSegments[index] = completedSegments;
+                resumeState.completedBytes[index] = completedTrackBytes;
+                try {
+                  DashDownloader.writeResumeMeta(task, tracks, resumeState,
+                    manifest.durationSec, resume, generation);
+                } catch (e) {
+                  logWarn(`DASH 续传元数据更新失败: ${task.fileName} ` +
+                    `${(e as Error).message}`);
+                }
+              },
+              trackProgress, pool, progressState, `${index}:${track.kind}`);
+          } catch (e) {
+            if (trackFailure.length === 0) {
+              trackFailure = e instanceof Error ? e.message : `${e}`;
+            }
+          }
+        }));
+        if (DashDownloader.stopped(task, generation).length > 0) {
+          return;
+        }
+        if (trackFailure.length > 0) {
+          throw new Error(trackFailure);
         }
         trackBytes = [];
         for (const track of tracks) {
@@ -1118,7 +1231,8 @@ export class DashDownloader {
 
   private static async fetchSegmentToFile(task: DownloadTaskInfo,
     seg: DashSegment, partPath: string, generation: number,
-    onReceived: (received: number) => void): Promise<number> {
+    onReceived: (received: number) => void,
+    shouldAbort: () => boolean = (): boolean => false): Promise<number> {
     const headers: Record<string, string> =
       DashDownloader.segmentHeaders(task, seg);
     if (seg.rangeStart >= 0) {
@@ -1127,7 +1241,7 @@ export class DashDownloader {
     }
     let lastErr: Error = new Error('DASH 分片拉取失败');
     for (let attempt: number = 0; attempt < SEG_RETRIES; attempt++) {
-      if (DashDownloader.stopped(task, generation).length > 0) {
+      if (DashDownloader.stopped(task, generation).length > 0 || shouldAbort()) {
         throw new Error('DASH 下载已暂停/取消');
       }
       try {
@@ -1137,6 +1251,9 @@ export class DashDownloader {
             onReceived(received);
           },
           (): StreamStopDecision => {
+            if (shouldAbort()) {
+              return 'cancel';
+            }
             const stop: string = DashDownloader.stopped(task, generation);
             if (stop === 'pause') {
               return 'pause';
@@ -1145,7 +1262,7 @@ export class DashDownloader {
               return 'cancel';
             }
             return 'continue';
-          });
+          }, undefined, { resumeFrom: 0, taskId: task.id });
         if (seg.rangeStart > 0 && result.responseCode !== 206) {
           throw new Error(
             `DASH 分片 Range 未被接受（HTTP ${result.responseCode}，期望 206）`);
@@ -1161,7 +1278,7 @@ export class DashDownloader {
         return result.written;
       } catch (e) {
         lastErr = e instanceof Error ? e : new Error(`${e}`);
-        if (DashDownloader.stopped(task, generation).length > 0) {
+        if (DashDownloader.stopped(task, generation).length > 0 || shouldAbort()) {
           throw lastErr;
         }
         if (attempt + 1 < SEG_RETRIES) {
@@ -1210,7 +1327,8 @@ export class DashDownloader {
     tmpPath: string, generation: number, startSegment: number,
     startBytes: number,
     onCheckpoint: (completedSegments: number, completedBytes: number) => void,
-    onProgress: () => void): Promise<void> {
+    onProgress: () => void, pool: DashSharedPool,
+    progressState: DashProgressState, trackKey: string): Promise<void> {
     if (startSegment >= track.segments.length) {
       logInfo(`DASH ${track.kind} 轨完成: ${track.segments.length} 片`);
       return;
@@ -1220,65 +1338,203 @@ export class DashDownloader {
         (startSegment > 0 ? fs.OpenMode.APPEND : fs.OpenMode.TRUNC));
     let idx: number = startSegment;
     let appendedTotal: number = 0;
-    try {
-      while (idx < track.segments.length) {
-        if (DashDownloader.stopped(task, generation).length > 0) {
-          return;
-        }
-        const batch: DashSegment[] = track.segments.slice(idx, idx + BATCH);
-        const batchParts: string[] = batch.map(
-          (_seg: DashSegment, bi: number): string =>
-            `${tmpPath}.gen${generation}.part${idx + bi}`);
-        const receivedByPart: number[] = batch.map((): number => 0);
-        const errors: string[] = [];
-        const baseDownloaded: number = task.downloadedSize;
-        await Promise.all(batch.map((seg: DashSegment, bi: number): Promise<void> =>
-          DashDownloader.fetchSegmentToFile(task, seg, batchParts[bi], generation,
-            (received: number): void => {
-              receivedByPart[bi] = received;
-              if (DashDownloader.generations.get(task.id) === generation) {
-                let inFlight: number = 0;
-                for (const value of receivedByPart) {
-                  inFlight += value;
-                }
-                task.downloadedSize = baseDownloaded + inFlight;
-                onProgress();
-              }
-            }).then((): void => {
-              // 成功无事，字节数在拼轨时按实际文件对账
-            }).catch((e: Error): void => {
-              errors.push(e.message);
-            })));
-        if (errors.length > 0) {
-          if (DashDownloader.generations.get(task.id) === generation) {
-            task.downloadedSize = baseDownloaded;
-          }
-          DashDownloader.cleanup(batchParts);
-          throw new Error(errors[0]);
-        }
-        if (DashDownloader.stopped(task, generation).length > 0) {
-          if (DashDownloader.generations.get(task.id) === generation) {
-            task.downloadedSize = baseDownloaded;
-          }
-          DashDownloader.cleanup(batchParts);
-          return;
-        }
-        let appended: number = 0;
-        try {
-          for (const partPath of batchParts) {
-            appended += DashDownloader.appendPartFile(file.fd, partPath);
-            DashDownloader.cleanup([partPath]);
-          }
-        } catch (e) {
-          DashDownloader.cleanup(batchParts);
-          throw e instanceof Error ? e : new Error(`${e}`);
-        }
-        idx += batch.length;
-        appendedTotal += appended;
-        task.downloadedSize = baseDownloaded + appended;
-        onCheckpoint(idx, startBytes + appendedTotal);
-        onProgress();
+    // r971 滚动并发池 + r973 音视频共享配额（pool）+ 尾片慢竞速：
+    // 拼轨与检查点严格按序号水位推进，乱序 part 只暂存文件不进内存，
+    // 窗口封顶 12 防队头阻塞时 part 无限堆积。失败/暂停不推进水位。
+    const total: number = track.segments.length;
+    const partOf = (i: number): string => `${tmpPath}.gen${generation}.part${i}`;
+    const racePartOf = (i: number): string => `${partOf(i)}.race`;
+    const done: Set<number> = new Set<number>();
+    const donePart: Map<number, string> = new Map<number, string>();
+    const receivedByIdx: Map<number, number> = new Map<number, number>();
+    const startedAt: Map<number, number> = new Map<number, number>();
+    const attempts: Map<number, number> = new Map<number, number>();
+    const tokens: Map<number, DashRaceToken[]> = new Map<number, DashRaceToken[]>();
+    const raced: Set<number> = new Set<number>();
+    let nextDispatch: number = idx;
+    let inFlight: number = 0;
+    let raceInFlight: number = 0;
+    let failure: string = '';
+
+    const publishProgress = (): void => {
+      if (DashDownloader.generations.get(task.id) !== generation) {
+        return;
       }
+      let receivedSum: number = 0;
+      receivedByIdx.forEach((v: number): void => { receivedSum += v; });
+      progressState.appended.set(trackKey, appendedTotal);
+      progressState.received.set(trackKey, receivedSum);
+      task.downloadedSize = progressState.downloaded();
+      onProgress();
+    };
+
+    const dispatch = (segIdx: number, partPath: string, isRace: boolean): void => {
+      const token: DashRaceToken = new DashRaceToken();
+      const list: DashRaceToken[] = tokens.get(segIdx) ?? [];
+      list.push(token);
+      tokens.set(segIdx, list);
+      attempts.set(segIdx, (attempts.get(segIdx) ?? 0) + 1);
+      if (!isRace) {
+        startedAt.set(segIdx, Date.now());
+      } else {
+        raceInFlight++;
+      }
+      inFlight++;
+      DashDownloader.fetchSegmentToFile(task, track.segments[segIdx],
+        partPath, generation, (received: number): void => {
+          const prev: number = receivedByIdx.get(segIdx) ?? 0;
+          if (received > prev) {
+            receivedByIdx.set(segIdx, received);
+          }
+          publishProgress();
+        },
+        (): boolean => token.aborted || pool.failure.length > 0)
+        .then((): void => {
+          if (token.aborted || done.has(segIdx)) {
+            return;
+          }
+          done.add(segIdx);
+          donePart.set(segIdx, partPath);
+          // 胜者出，败者中止丢弃
+          for (const other of tokens.get(segIdx) ?? []) {
+            if (other !== token) {
+              other.aborted = true;
+            }
+          }
+          if (isRace) {
+            logInfo(`[r973] dash tail race won kind=${track.kind} seg=${segIdx}`);
+          }
+        }).catch((e: Error): void => {
+          if (token.aborted || done.has(segIdx) ||
+            DashDownloader.stopped(task, generation).length > 0 ||
+            pool.failure.length > 0) {
+            return;
+          }
+          // 还有另一路在跑（竞速/原路）就等它，不判整轨失败
+          if ((attempts.get(segIdx) ?? 0) > 1) {
+            logInfo(`[r973] dash tail race attempt failed kind=${track.kind} seg=${segIdx} race=${isRace}`);
+            return;
+          }
+          if (failure.length === 0) {
+            failure = e.message;
+            pool.failure = e.message;
+          }
+        }).finally((): void => {
+          inFlight--;
+          if (isRace) {
+            raceInFlight--;
+          }
+          attempts.set(segIdx, Math.max(0, (attempts.get(segIdx) ?? 1) - 1));
+          pool.release(trackKey);
+        });
+    };
+
+    try {
+      while (idx < total) {
+        if (DashDownloader.stopped(task, generation).length > 0) {
+          break;
+        }
+        if (failure.length > 0 || pool.failure.length > 0) {
+          break;
+        }
+        while (nextDispatch < total && nextDispatch - idx < DASH_WINDOW &&
+          failure.length === 0 && pool.failure.length === 0 &&
+          pool.tryAcquire(trackKey)) {
+          const segIdx: number = nextDispatch;
+          nextDispatch++;
+          dispatch(segIdx, partOf(segIdx), false);
+        }
+        // r973 尾片慢竞速：剩余片数进入尾部且某片在途超 3 秒，另起一路
+        // 新连接竞速同一片（共享配额有空位才起），先完成者拼轨、败者中止。
+        if (total - idx <= BATCH && raceInFlight < DASH_TAIL_RACE_MAX) {
+          for (let i: number = idx; i < nextDispatch; i++) {
+            if (raceInFlight >= DASH_TAIL_RACE_MAX) {
+              break;
+            }
+            if (done.has(i) || raced.has(i) || track.segments[i].isInit) {
+              continue;
+            }
+            const started: number = startedAt.get(i) ?? 0;
+            if (started <= 0 || Date.now() - started < DASH_TAIL_RACE_MS) {
+              continue;
+            }
+            if (!pool.tryAcquireRace(trackKey)) {
+              break;
+            }
+            raced.add(i);
+            logInfo(`[r973] dash tail race start kind=${track.kind} seg=${i} ` +
+              `elapsedMs=${Date.now() - started} remain=${total - idx}`);
+            dispatch(i, racePartOf(i), true);
+          }
+        }
+        if (done.has(idx)) {
+          const winnerPart: string = donePart.get(idx) ?? partOf(idx);
+          const appended: number = DashDownloader.appendPartFile(file.fd, winnerPart);
+          DashDownloader.cleanup([partOf(idx), racePartOf(idx)]);
+          receivedByIdx.delete(idx);
+          done.delete(idx);
+          donePart.delete(idx);
+          idx++;
+          appendedTotal += appended;
+          publishProgress();
+          onCheckpoint(idx, startBytes + appendedTotal);
+          onProgress();
+          continue;
+        }
+        if (inFlight === 0 && !done.has(idx)) {
+          // 配额被另一轨占满时 inFlight 可为 0，等它释放再派发；
+          // 只有无在途、无可派发（窗口/配额都不是原因）才算卡死退出
+          if (nextDispatch < total && pool.failure.length === 0 &&
+            DashDownloader.stopped(task, generation).length === 0) {
+            await new Promise<void>((resolve: () => void): void => {
+              setTimeout(resolve, 30);
+            });
+            continue;
+          }
+          break;
+        }
+        await new Promise<void>((resolve: () => void): void => {
+          setTimeout(resolve, 30);
+        });
+      }
+      // 等在途落定再清理 part，防删正在写的文件
+      while (inFlight > 0) {
+        await new Promise<void>((resolve: () => void): void => {
+          setTimeout(resolve, 30);
+        });
+      }
+      const leftovers: string[] = [];
+      for (let i: number = idx; i < nextDispatch; i++) {
+        leftovers.push(partOf(i));
+        leftovers.push(racePartOf(i));
+      }
+      DashDownloader.cleanup(leftovers);
+      progressState.received.set(trackKey, 0);
+      progressState.appended.set(trackKey, appendedTotal);
+      if (DashDownloader.generations.get(task.id) === generation) {
+        task.downloadedSize = progressState.settledDownloaded();
+      }
+      if (failure.length > 0 &&
+        DashDownloader.stopped(task, generation).length === 0) {
+        throw new Error(failure);
+      }
+      if (pool.failure.length > 0 && failure.length === 0 &&
+        DashDownloader.stopped(task, generation).length === 0) {
+        throw new Error(pool.failure);
+      }
+    } catch (e) {
+      while (inFlight > 0) {
+        await new Promise<void>((resolve: () => void): void => {
+          setTimeout(resolve, 30);
+        });
+      }
+      const leftovers2: string[] = [];
+      for (let i: number = idx; i < nextDispatch; i++) {
+        leftovers2.push(partOf(i));
+        leftovers2.push(racePartOf(i));
+      }
+      DashDownloader.cleanup(leftovers2);
+      throw e instanceof Error ? e : new Error(`${e}`);
     } finally {
       try {
         fs.closeSync(file.fd);

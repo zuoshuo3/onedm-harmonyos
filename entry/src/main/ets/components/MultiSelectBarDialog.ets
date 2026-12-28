@@ -244,7 +244,7 @@ export struct MultiSelectBarHost {
       }.alignItems(VerticalAlign.Center).width(64)
       this.barButton($r('sys.symbol.share'), Theme.text(), 'share')
       this.barButton($r('sys.symbol.square_and_arrow_down'), Theme.text(), 'save')
-      this.barButton($r('sys.symbol.trash'), '#FF0000', 'delete')
+      this.barButton($r('sys.symbol.trash'), Theme.dangerText(), 'delete')
     }.width('100%').height(64).padding({ left: 12, right: 12 }).translate({ y: -9 })
     // r834：垂直居中补偿 -5→-9。r833 真机截图实测胶囊高约 60vp、
     // 三钮圆心比胶囊中心低约 4vp（用户：「还是靠下没有居中」）——

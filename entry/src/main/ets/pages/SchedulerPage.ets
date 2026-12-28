@@ -61,7 +61,7 @@ export struct SchedulerPage {
   private schedulerFormCard(inList: boolean) {
     Column({ space: 12 }) {
       Text('新建定时任务').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text()) // r873
-      TextInput({ placeholder: '下载链接（http/https 开头）', text: this.url }).backgroundColor(Theme.inputBg()).width('100%').enabled(!this.submitting)
+      TextInput({ placeholder: '下载链接（http/https 开头）', text: this.url }).backgroundColor(Theme.inputBg()).border({ width: 1, color: Theme.controlBorder() }) /* r1002 输入框描边 */.width('100%').enabled(!this.submitting)
         .onChange((value: string) => {
           this.url = value;
         })
@@ -83,13 +83,13 @@ export struct SchedulerPage {
           this.repeatDaily = !this.repeatDaily;
         })/* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundEffect(Theme.glassEffect())
       }.width('100%')
-      TextInput({ placeholder: '文件名（空 = 自动）', text: this.fileName }).backgroundColor(Theme.inputBg()).width('100%').enabled(!this.submitting)
+      TextInput({ placeholder: '文件名（空 = 自动）', text: this.fileName }).backgroundColor(Theme.inputBg()).border({ width: 1, color: Theme.controlBorder() }) /* r1002 输入框描边 */.width('100%').enabled(!this.submitting)
         .onChange((value: string) => {
           this.fileName = value;
         })
       Button('添加定时任务').enabled(!this.submitting).border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).width('100%').height(40).onClick(() => {
         this.addTask();
-      })/* r819 内容区假挂载删，统一玻璃回落 */
+      }).backgroundColor(Theme.primaryBlue()).fontColor(Color.White) /* r1002 主钮图五蓝 */
       Text('到点自动开始下载；选的时间已过会自动顺延到明天并提示。应用在前台时每分钟检查一次；被杀掉后不会自动执行，打开应用后补执行。')
         .width('100%')
         .fontSize(12)
@@ -153,7 +153,7 @@ export struct SchedulerPage {
                     Button('删除').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(32).fontSize(13).onClick(async () => {
                       await Scheduler.getInstance().removeTask(task.id);
                       this.refresh();
-                    }).systemMaterial(Theme.material())
+                    }).backgroundColor(Theme.glass()).fontColor(Theme.dangerText()) /* r1002 删除红字 */
                   }
                 }.width('100%').padding(12).backgroundColor(Theme.surface()).borderRadius(8)
                 .alignItems(HorizontalAlign.Start)

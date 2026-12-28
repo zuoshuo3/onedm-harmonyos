@@ -52,6 +52,7 @@ import { SniffRuleManager } from '../services/SniffRuleManager';
 import { ExternalDownloadItem } from '../services/ExternalDownloadItem';
 import { TaskStatus } from '../models/DownloadTask';
 import { ShareParser } from '../services/ShareParser';
+import { GenericSiteParser } from '../services/GenericSiteParser';
 import { WeixinChannelsShare } from '../services/WeixinChannelsShare';
 import { QuarkShare } from '../services/QuarkShare';
 import { BaiduShare } from '../services/BaiduShare';
@@ -276,7 +277,8 @@ export default class EntryAbility extends UIAbility {
     const host: string = m !== null ? m[1].toLowerCase() : '';
     return WeixinChannelsShare.isShareUrl(url) || QuarkShare.isShareHost(host) ||
       BaiduShare.isShareHost(host) || PikPakShare.isShareHost(host) ||
-      OneDriveShare.isShareHost(host);
+      OneDriveShare.isShareHost(host) ||
+      GenericSiteParser.specificRuleName(url).length > 0;
   }
 
   private static dispatchSharedUrl(url: string, fileName?: string,
@@ -614,7 +616,7 @@ export default class EntryAbility extends UIAbility {
       })
     ]);
     await run('LegacyCookieCleanup', async (): Promise<void> => { await LegacyCookieCleanup.runOnce(ctx); });
-    DownloadEngine.getInstance().dedupeLegacyGalleryVideos().then((): void => {
+    DownloadEngine.getInstance().dedupeLegacyGalleryVideos(true).then((): void => {
       logInfo('存量相册视频去重检查完成');
     }).catch((e: Error): void => {
       logWarn(`存量相册视频去重异常（不影响使用）: ${e.message}`);

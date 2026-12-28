@@ -70,7 +70,7 @@ export struct Passwords {
                   await PasswordStore.getInstance().deletePassword(e.host, e.username);
                   this.reload();
                   promptAction.showToast({ message: '已删除' });
-                }).systemMaterial(Theme.material())
+                }).backgroundColor(Theme.glass()).fontColor(Theme.dangerText()) /* r1002 删除红字 */
               }.padding(12).backgroundColor(Theme.surface()).borderRadius(8)
             }
           })

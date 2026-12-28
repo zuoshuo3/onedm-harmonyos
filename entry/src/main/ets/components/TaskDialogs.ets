@@ -206,7 +206,7 @@ import { buildFtpUri, formatSize, hostOf, sanitizeFileName } from '../utils/UrlU
 import { ServerParseFallback } from '../services/ServerParseFallback';
 import { PageMediaCandidate, PageMediaProbe } from '../services/PageMediaProbe';
 import { readFully, writeTextFully } from '../utils/FsIo';
-import { QualityOption } from '../services/QualityProbe';
+import { QualityOption, QualityProbe } from '../services/QualityProbe';
 import { ShareWebExtractor, unregisterHostYtExtractor } from '../services/ShareParseSession';
 import { redactUrlForLog } from '../utils/Logger';
 import util from '@ohos.util';
@@ -2436,7 +2436,7 @@ export struct NewDownloadDialog {
         .defaultFocus(true)
         .enableKeyboardOnFocus(true)
         .height(40)
-        .backgroundColor(Theme.inputBg())
+        .backgroundColor(Theme.inputBg()).border({ width: 1, color: Theme.controlBorder() }) /* r1002 输入框描边 */
         .borderRadius(20)
         .placeholderColor('#8E8E93')
         .fontColor($r('sys.color.font_primary'))
@@ -2447,7 +2447,7 @@ export struct NewDownloadDialog {
       if (this.stage === 'edit' && this.mode === 'ftp') {
         TextInput({ placeholder: '用户名（可空 = 匿名）', text: this.localUser }).height(44).borderRadius(22).padding({ left: 16, right: 16 })
           .height(40)
-          .backgroundColor(Theme.inputBg())
+          .backgroundColor(Theme.inputBg()).border({ width: 1, color: Theme.controlBorder() }) /* r1002 输入框描边 */
           .borderRadius(20)
           .placeholderColor('#8E8E93')
           .fontColor($r('sys.color.font_primary'))
@@ -2456,7 +2456,7 @@ export struct NewDownloadDialog {
           })
         TextInput({ placeholder: '密码（可空）', text: this.localPass }).height(44).borderRadius(22).padding({ left: 16, right: 16 })
           .height(40)
-          .backgroundColor(Theme.inputBg())
+          .backgroundColor(Theme.inputBg()).border({ width: 1, color: Theme.controlBorder() }) /* r1002 输入框描边 */
           .borderRadius(20)
           .placeholderColor('#8E8E93')
           .fontColor($r('sys.color.font_primary'))
@@ -2471,7 +2471,7 @@ export struct NewDownloadDialog {
       Column({ space: 8 }) {
       TextInput({ placeholder: '文件名（空 = 自动）', text: this.localFileName, controller: this.fileNameInputController }).height(44).borderRadius(22).padding({ left: 16, right: 16 })
         .height(40)
-        .backgroundColor(Theme.inputBg())
+        .backgroundColor(Theme.inputBg()).border({ width: 1, color: Theme.controlBorder() }) /* r1002 输入框描边 */
         .borderRadius(20)
         .placeholderColor('#8E8E93')
         .fontColor($r('sys.color.font_primary'))
@@ -2596,6 +2596,8 @@ export struct QualitySelectDialog {
   /** r785 P2：与 options 等长对齐的候选（可空=不回填）；大小未知者弹窗
    * 打开后后台探测回填行内，不阻塞弹窗（分享候选同款口径） */
   sizeCandidates: PageMediaCandidate[] = [];
+  /** r974：直链 mpd/m3u8 弹窗秒开后后台逐档探大小回填（与 options 同序） */
+  sizeProbeTask: ((onOne: (index: number, bytes: number) => void) => Promise<void>) | null = null;
   @State selectedIndices: number[] = [0];
   @State creating: boolean = false;
   @State probedSizes: number[] = [];
@@ -2613,9 +2615,10 @@ export struct QualitySelectDialog {
       // 探到真实大小再回填会从 200MB 跳到 60MB）；探明前标获取中，
       // 探不到标待确认，估算值只留在 option 里不进展示。HLS/DASH
       // 不可探，清单估算照常标「约」。
-      const probeable: boolean = this.sizeCandidates.length === this.options.length &&
-        this.sizeCandidates[i].url.startsWith('http') && !this.sizeCandidates[i].sizeExact &&
-        !this.sizeCandidates[i].isHls && !this.sizeCandidates[i].isDash;
+      const probeable: boolean = this.options[i].estimatedBytes <= 0 &&
+        ((this.sizeCandidates.length === this.options.length &&
+          this.sizeCandidates[i].url.startsWith('http') && !this.sizeCandidates[i].sizeExact) ||
+          this.sizeProbeTask !== null);
       sizes.push(probeable ? 0 :
         (this.options[i].estimatedBytes > 0 ? this.options[i].estimatedBytes : 0));
       done.push(!probeable);
@@ -2623,6 +2626,7 @@ export struct QualitySelectDialog {
     this.probedSizes = sizes;
     this.sizeProbeDone = done;
     this.probeOptionSizes();
+    this.runSizeProbeTask();
   }
 
   aboutToDisappear(): void {
@@ -2630,12 +2634,118 @@ export struct QualitySelectDialog {
     this.onDismiss();
   }
 
-  /** 后台探测缺大小的直链候选（批4、单条8s竞速；HLS/DASH 不探，
-   * 大小靠清单估算/待下载时确认）；完成整表新数组赋值触发行刷新 */
+  /** r974：直链画质档后台探大小，逐档回填，不挡弹窗与下载 */
+  private async runSizeProbeTask(): Promise<void> {
+    const task = this.sizeProbeTask;
+    if (task === null) {
+      return;
+    }
+    try {
+      await task((index: number, bytes: number): void => {
+        if (!this.dialogAlive || index < 0 || index >= this.options.length) {
+          return;
+        }
+        const nextSizes: number[] = this.probedSizes.slice();
+        const nextDone: boolean[] = this.sizeProbeDone.slice();
+        if (bytes > 0) {
+          nextSizes[index] = bytes;
+          this.options[index].estimatedBytes = bytes;
+        }
+        nextDone[index] = true;
+        this.probedSizes = nextSizes;
+        this.sizeProbeDone = nextDone;
+      });
+    } catch (e) {
+      // 探不到走待确认文案
+    }
+    if (this.dialogAlive) {
+      this.sizeProbeDone = this.sizeProbeDone.map((): boolean => true);
+    }
+  }
+
+  /** r974：页面嗅探 HLS/DASH 候选后台探真实分片大小回填（同清单分组
+   * 只探一轮）；探不到标待确认，不阻塞弹窗 */
+  private async probeStreamCandidateSizes(): Promise<void> {
+    if (this.sizeCandidates.length !== this.options.length) {
+      return;
+    }
+    const groups: Map<string, number[]> = new Map<string, number[]>();
+    for (let i: number = 0; i < this.sizeCandidates.length; i++) {
+      const c: PageMediaCandidate = this.sizeCandidates[i];
+      if ((c.isHls || c.isDash) && c.estimatedBytes <= 0 && c.url.startsWith('http')) {
+        const key: string = `${c.isDash ? 'dash' : 'hls'}|${c.url}`;
+        const group: number[] | undefined = groups.get(key);
+        if (group !== undefined) { group.push(i); } else { groups.set(key, [i]); }
+      }
+    }
+    const groupList: number[][] = [];
+    groups.forEach((g: number[]): void => { groupList.push(g); });
+    for (const group of groupList) {
+      if (!this.dialogAlive) { return; }
+      const src: PageMediaCandidate = this.sizeCandidates[group[0]];
+      const headers: Record<string, string> = {};
+      if (src.referer.length > 0) { headers['Referer'] = src.referer; }
+      if (src.cookies.length > 0) { headers['Cookie'] = src.cookies; }
+      if (src.headersJson.length > 0) {
+        try {
+          const parsed: Record<string, string> =
+            JSON.parse(src.headersJson) as Record<string, string>;
+          for (const k of Object.keys(parsed)) { headers[k] = parsed[k]; }
+        } catch (e) { /* 头坏了只带 referer/cookie 探 */ }
+      }
+      const found: Map<number, number> = new Map<number, number>();
+      try {
+        if (src.isDash) {
+          const audioCache: Map<string, number> = new Map<string, number>();
+          const text: string = src.playlistText.length > 0 ? src.playlistText : '';
+          if (text.length > 0) {
+            for (const i of group) {
+              const c: PageMediaCandidate = this.sizeCandidates[i];
+              const bytes: number = await QualityProbe.sampleDashBytes(text, c.url,
+                c.qualityKey, c.bandwidth, headers, audioCache);
+              if (bytes > 0) { found.set(i, bytes); }
+            }
+          }
+        } else if (src.playlistText.indexOf('#EXT-X-STREAM-INF:') >= 0) {
+          const estimates = await QualityProbe.fetchHlsEstimates(src.playlistText,
+            src.url, headers, Date.now() + 30000);
+          for (const i of group) {
+            const c: PageMediaCandidate = this.sizeCandidates[i];
+            const bytes: number = estimates.sampledBytes.get(c.qualityKey) ?? 0;
+            if (bytes > 0) { found.set(i, bytes); }
+          }
+        } else if (src.playlistText.length > 0) {
+          const bytes: number = await QualityProbe.sampleHlsBytes(src.playlistText,
+            src.url, headers);
+          if (bytes > 0) {
+            for (const i of group) { found.set(i, bytes); }
+          }
+        }
+      } catch (e) { /* 探不到待确认 */ }
+      if (!this.dialogAlive) { return; }
+      const nextSizes: number[] = this.probedSizes.slice();
+      const nextDone: boolean[] = this.sizeProbeDone.slice();
+      for (const i of group) {
+        const bytes: number = found.get(i) ?? 0;
+        if (bytes > 0) {
+          nextSizes[i] = bytes;
+          this.sizeCandidates[i].estimatedBytes = bytes;
+          this.options[i].estimatedBytes = bytes;
+        }
+        nextDone[i] = true;
+      }
+      this.probedSizes = nextSizes;
+      this.sizeProbeDone = nextDone;
+    }
+  }
+
+  /** 后台探测缺大小的直链候选（批4、单条8s竞速）；HLS/DASH 走
+   * probeStreamCandidateSizes 后台分片采样回填；完成整表新数组赋值触发行刷新 */
   private async probeOptionSizes(): Promise<void> {
     if (this.sizeCandidates.length !== this.options.length) {
       return;
     }
+    this.probeStreamCandidateSizes();
     // 同 URL 多行只探一次、结果回填全部对应行；已知大小未知分辨率也入队补探
     const groups: Map<string, number[]> = new Map<string, number[]>();
     for (let i: number = 0; i < this.sizeCandidates.length; i++) {
@@ -2735,17 +2845,21 @@ export struct QualitySelectDialog {
       }
     }
     const size: number = index < this.probedSizes.length ? this.probedSizes[index] : 0;
-    if (size > 0 && size !== this.options[index].estimatedBytes) {
-      // 实测真实大小：替换原估算文案（约 X / 大小待确认），不标约
-      const text: string = formatSize(size);
+    if (size > 0 && base.indexOf(formatSize(size)) < 0) {
+      // r974 分片采样大小标「约」；直链实测精确大小不标约
+      const isStream: boolean = this.sizeProbeTask !== null ||
+        (this.sizeCandidates.length === this.options.length &&
+          (this.sizeCandidates[index].isHls || this.sizeCandidates[index].isDash));
+      const text: string = isStream ? `约 ${formatSize(size)}` : formatSize(size);
       const replaced: string = base.replace(/约\s*[\d.]+\s*(?:[KMGTPE]i?B|B)/i, text)
         .replace('大小待下载时确认', text);
       return replaced !== base ? replaced
         : (base.length > 0 ? `${text} · ${base}` : text);
     }
-    const probeable: boolean = this.sizeCandidates.length === this.options.length &&
-      this.sizeCandidates[index].url.startsWith('http') && !this.sizeCandidates[index].sizeExact &&
-      !this.sizeCandidates[index].isHls && !this.sizeCandidates[index].isDash;
+    const probeable: boolean = this.sizeProbeTask !== null ||
+      (this.sizeCandidates.length === this.options.length &&
+        this.sizeCandidates[index].url.startsWith('http') &&
+        !this.sizeCandidates[index].sizeExact);
     if (probeable && size <= 0) {
       // r794：探明前/探不到都不露虚高估算，统一占位文案不跳变
       const placeholder: string = index < this.sizeProbeDone.length &&
@@ -2893,7 +3007,7 @@ export struct QualitySelectDialog {
           .lineHeight(16)
       }
       if (this.errorText.length > 0) {
-        Text(this.errorText).fontSize(13).fontColor(Color.Red).width('100%')
+        Text(this.errorText).fontSize(13).fontColor(Theme.dangerText()).width('100%')
         Text(this.fallbackHint).fontSize(12).fontColor(Theme.muted()).width('100%')
       }
       if (this.options.length > 1) {
@@ -7005,8 +7119,8 @@ export struct ShareParsePanel {
    */
   private async sabrRegisterLocalFile(ctx: common.UIAbilityContext,
     srcPath: string, fileName: string): Promise<string> {
-    await PublicDownloadDir.ensurePublicDirPath(ctx);
-    const dir: string = MediaHelper.downloadDirForDownload(ctx);
+    // r1006：正本留沙箱并登记相册，文件管理分类与相册各只一份
+    const dir: string = MediaHelper.sandboxDownloadDir(ctx);
     // 593残余(4259)：唯一文件名排他分配，拷贝失败抛错（不退回沙箱冒充入库），
     // 部分拷贝按 inode 复核清理；成品只留公共目录一份
     const dot: number = fileName.lastIndexOf('.');
@@ -7047,11 +7161,17 @@ export struct ShareParsePanel {
       throw new Error(`拷到下载目录失败: ${(e as Error).message}`);
     }
     this.ytSabrRegisterNote = '';
-    try {
-      await MediaHelper.registerVideoInGallery(ctx, dest, destName);
-    } catch (e) {
-      logWarn(`ShareParseWeb yt SABR 相册登记失败: ${(e as Error).message}`);
-      this.ytSabrRegisterNote += '（相册登记失败，文件在下载目录）';
+    if (!this.ytSabrIncomplete) {
+      try {
+        const uri: string =
+          await MediaHelper.registerVideoInGallery(ctx, dest, destName);
+        if (uri.length === 0 && !MediaHelper.hasGalleryCopy(dest)) {
+          this.ytSabrRegisterNote += '（相册待补登记，文件在软件内）';
+        }
+      } catch (e) {
+        logWarn(`ShareParseWeb yt SABR 相册登记失败: ${(e as Error).message}`);
+        this.ytSabrRegisterNote += '（相册登记失败，文件在软件内）';
+      }
     }
     try {
       let size: number = 0;
@@ -7065,7 +7185,7 @@ export struct ShareParsePanel {
       }
     } catch (e) {
       logWarn(`ShareParseWeb yt SABR 登记下载任务失败: ${(e as Error).message}`);
-      this.ytSabrRegisterNote += '（下载列表登记失败，文件在下载目录）';
+      this.ytSabrRegisterNote += '（下载列表登记失败，文件在软件内）';
     }
     return dest;
   }
@@ -8283,13 +8403,13 @@ export struct ShareParsePanel {
         // 收尾（撤 r435–r437 的整页式 Blank 锚定/居中，见结构体头注）。
         if (!this.embedded) {
           Text('解析分享链接').fontSize(18).fontWeight(FontWeight.Bold).fontColor(Theme.text()).width('100%').textAlign(TextAlign.Start)
-          TextInput({ placeholder: '粘贴分享链接或整段分享文案', text: this.localText, controller: this.parseInputController }).backgroundColor(Theme.inputBg())
+          TextInput({ placeholder: '粘贴分享链接或整段分享文案', text: this.localText, controller: this.parseInputController }).backgroundColor(Theme.inputBg()).border({ width: 1, color: Theme.controlBorder() }) /* r1002 输入框描边 */
           .id('shareParseInput')
           // 打开自动获焦弹输入法；autoParse 入口马上自动解析并收键盘，不先弹免闪
           .defaultFocus(!this.autoParse)
           .enableKeyboardOnFocus(true)
           .height(40)
-          .backgroundColor(Theme.inputBg())
+          .backgroundColor(Theme.inputBg()).border({ width: 1, color: Theme.controlBorder() }) /* r1002 输入框描边 */
           .borderRadius(20)
           .padding({ left: 16, right: 16 })
           .placeholderColor('#8E8E93')
@@ -9292,7 +9412,7 @@ export struct DeleteConfirmDialog {
             this.controller?.close();
           })
         Button('删除').border({ width: 1, color: Theme.controlBorder() })/* r819 内容区假挂载删，统一玻璃回落 */.padding({ left: 12, right: 12 }).layoutWeight(1).height(48).borderRadius(24).fontSize(15)
-          .backgroundColor(Theme.dialogBtnBg()) /* r821 弹窗按钮白底 */.fontColor(Color.Red).borderRadius(24)
+          .backgroundColor(Theme.dialogBtnBg()) /* r821 弹窗按钮白底 */.fontColor(Theme.dangerText()).borderRadius(24)
           .onClick(() => {
             this.onConfirm();
           })
@@ -9335,7 +9455,7 @@ export struct SpeedLimitDialog {
         .defaultFocus(true)
         .enableKeyboardOnFocus(true)
         .height(40).borderRadius(20).padding({ left: 16, right: 16 })
-        .backgroundColor(Theme.inputBg())
+        .backgroundColor(Theme.inputBg()).border({ width: 1, color: Theme.controlBorder() }) /* r1002 输入框描边 */
         .placeholderColor('#8E8E93')
         .fontColor($r('sys.color.font_primary'))
         .type(InputType.Number)
@@ -9392,7 +9512,7 @@ export struct MirrorUrlDialog {
         .defaultFocus(true)
         .enableKeyboardOnFocus(true)
         .height(40).borderRadius(20).padding({ left: 16, right: 16 })
-        .backgroundColor(Theme.inputBg())
+        .backgroundColor(Theme.inputBg()).border({ width: 1, color: Theme.controlBorder() }) /* r1002 输入框描边 */
         .placeholderColor('#8E8E93')
         .fontColor($r('sys.color.font_primary'))
         .onChange((v: string) => {

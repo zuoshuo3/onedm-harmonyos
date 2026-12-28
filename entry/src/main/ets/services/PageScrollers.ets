@@ -10,8 +10,6 @@
  * ThemePreview 本身没有滚动容器，scroller 只供宿主绑定用（无害）。
  */
 export class PageScrollers {
-  /** 关于页 Scroll 的控制器 */
-  static about: Scroller = new Scroller();
   /** 运行日志页 List 的控制器 */
   static logs: Scroller = new Scroller();
   /** 开源许可页 Scroll 的控制器 */

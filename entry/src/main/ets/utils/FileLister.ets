@@ -9,7 +9,7 @@ import { BusinessError } from '@ohos.base';
 import { PublicDownloadDir } from '../services/PublicDownloadDir';
 import { MediaHelper } from '../services/MediaHelper';
 import { DownloadEngine } from '../services/DownloadEngine';
-import { DownloadTaskInfo } from '../models/DownloadTask';
+import { DownloadTaskInfo, TaskStatus } from '../models/DownloadTask';
 import { FILE_CATEGORIES } from '../services/FilePostProcess';
 import { logInfo, logWarn } from './Logger';
 import { writeTextFully } from './FsIo';
@@ -36,12 +36,15 @@ export class ListedFile {
   /** r491：所在子文件夹（相对扫描根目录，如「视频」或「a/b」）；就在根目录
    * 下时为空。文件页在大小后以小字标注，让分类后的文件能认出归属 */
   folderLabel: string = '';
+  /** r1008：排序时间（毫秒）——任务文件用完成时间，散文件/存量用 mtime */
+  sortTime: number = 0;
 
   constructor(name: string, path: string, size: number, mtime: number) {
     this.name = name;
     this.path = path;
     this.size = size;
     this.mtime = mtime;
+    this.sortTime = mtime;
     const dot: number = name.lastIndexOf('.');
     this.ext = dot >= 0 ? name.substring(dot + 1).toLowerCase() : '';
     this.kind = FileLister.kindOf(this.ext);
@@ -83,6 +86,7 @@ interface FileSnapshotRow {
   size?: number;
   mtime?: number;
   folderLabel?: string;
+  sortTime?: number;
 }
 
 /** r751：文件列表快照文件结构（version 1） */
@@ -97,6 +101,8 @@ interface FileSnapshot {
  * artifactPathsJson，不改引擎可见性） */
 interface ArtifactPathRow {
   path?: string;
+  size?: number;
+  mtime?: number;
 }
 
 /** 按筛选统计数量 */
@@ -213,8 +219,13 @@ export class FileLister {
           typeof row.size === 'number' ? row.size : 0,
           typeof row.mtime === 'number' ? row.mtime : 0);
         listed.folderLabel = typeof row.folderLabel === 'string' ? row.folderLabel : '';
+        if (typeof row.sortTime === 'number' && row.sortTime > 0) {
+          listed.sortTime = row.sortTime;
+        }
         out.push(listed);
       }
+      out.sort((a: ListedFile, b: ListedFile) =>
+        (b.sortTime - a.sortTime) || (b.mtime - a.mtime));
       FileLister.cachedFiles = out;
       FileLister.cachedDirtyTick = -2;
       logInfo(`[文件快照] 秒开载入 files=${out.length}`);
@@ -237,7 +248,8 @@ export class FileLister {
           path: f.path,
           size: f.size,
           mtime: f.mtime,
-          folderLabel: f.folderLabel
+          folderLabel: f.folderLabel,
+          sortTime: f.sortTime
         };
       });
       const payload: FileSnapshot = { version: 1, savedAt: Date.now(), files: rows };
@@ -362,9 +374,12 @@ export class FileLister {
       logInfo(`FileLister: 目录 ${dir} 扫到 ${out.length - before} 个文件`);
     }
     const scanned: number = out.length;
-    const taskAdded: number = await FileLister.collectFromTasks(out);
+    const taskAdded: number = await FileLister.collectFromTasks(out, context);
     logInfo(`FileLister: 目录扫描 ${scanned} 个，任务记录补入 ${taskAdded} 个，合计 ${out.length} 个`);
-    out.sort((a: ListedFile, b: ListedFile) => b.mtime - a.mtime);
+    // r1008：文件页全部按完成时间排列（任务完成时间，散文件/存量 mtime）
+    out.sort((a: ListedFile, b: ListedFile) =>
+      (b.sortTime - a.sortTime) || (b.mtime - a.mtime) ||
+      a.name.localeCompare(b.name));
     FileLister.cachedFiles = out;
     FileLister.cachedKey = dirs.join('|');
     FileLister.cachedDirtyTick = out.length > 0 ? dirtyTick : -1;
@@ -383,7 +398,8 @@ export class FileLister {
    * 文件名全局去重（不同目录同名文件互不隐藏）。应用自己的日志
    * 导出文件同样排除。返回补入的条数。
    */
-  private static async collectFromTasks(out: ListedFile[]): Promise<number> {
+  private static async collectFromTasks(out: ListedFile[],
+    context: common.Context | undefined): Promise<number> {
     let added: number = 0;
     let tasks: DownloadTaskInfo[];
     try {
@@ -393,39 +409,111 @@ export class FileLister {
       logWarn(`FileLister: 读任务记录失败 code=${be.code} message=${be.message}`);
       return 0;
     }
-    const paths: Set<string> = new Set<string>();
+    const filesDir: string = context ? context.filesDir : '';
+    const byPath: Map<string, ListedFile> = new Map<string, ListedFile>();
     for (const f of out) {
-      paths.add(f.path);
+      byPath.set(f.path, f);
+    }
+    // r1008：已被其他任务认领的真实路径不抢（编号副本防误认）
+    const claimed: Map<string, string> = new Map<string, string>();
+    for (const t of tasks) {
+      if (t.filePath.length > 0 && MediaHelper.pathReadable(t.filePath)) {
+        claimed.set(t.filePath, t.id);
+      }
+      try {
+        const parsed: Object = JSON.parse(t.artifactPathsJson) as Object;
+        if (Array.isArray(parsed)) {
+          for (const item of parsed as Object[]) {
+            const rec: ArtifactPathRow = item as ArtifactPathRow;
+            if (typeof rec.path === 'string' && !claimed.has(rec.path)) {
+              claimed.set(rec.path, t.id);
+            }
+          }
+        }
+      } catch (e) {
+        // 脏产物记录忽略
+      }
     }
     for (const t of tasks) {
-      if (!t.filePath || t.filePath.length === 0) {
+      if (t.fileName.length === 0 && t.filePath.length === 0) {
         continue;
       }
-      if (paths.has(t.filePath)) {
+      // r1008：已完成先找回真实路径（与首页/查看器同口径，空路径按文件名找）；
+      // 非完成只认原路径，防下载中/暂停误认同名文件
+      const resolved: string = t.status === TaskStatus.COMPLETED
+        ? MediaHelper.resolveExistingMediaPath(t.filePath, t.fileName, filesDir,
+          t.totalSize > 0 ? t.totalSize : t.downloadedSize)
+        : (MediaHelper.pathReadable(t.filePath) ? t.filePath : '');
+      if (resolved.length === 0) {
+        if (t.status === TaskStatus.COMPLETED) {
+          logWarn(`FileLister: 任务文件未找回 ${t.fileName} old=${t.filePath}`);
+        }
         continue;
       }
-      if (FileLister.artifactPathKnown(t, paths)) {
+      const owner: string | undefined = claimed.get(resolved);
+      if (owner !== undefined && owner !== t.id) {
         continue;
       }
+      // 编号副本认领证据：文件名不同时大小必须对上任务总量/已下
+      const resolvedBase: string =
+        resolved.substring(resolved.lastIndexOf('/') + 1);
+      if (resolvedBase !== t.fileName && t.fileName.length > 0) {
+        let sizeOk: boolean = false;
+        try {
+          const sz: number = fs.statSync(resolved).size;
+          sizeOk = (t.totalSize > 0 && sz === t.totalSize) ||
+            (t.downloadedSize > 0 && sz === t.downloadedSize);
+        } catch (e) {
+          sizeOk = false;
+        }
+        if (!sizeOk) {
+          continue;
+        }
+      }
+      claimed.set(resolved, t.id);
       let st: fs.Stat;
       try {
-        st = await fs.stat(t.filePath);
+        st = await fs.stat(resolved);
       } catch (e) {
         continue;
       }
       if (!st.isFile()) {
         continue;
       }
-      const name: string = t.fileName.length > 0
-        ? t.fileName
-        : t.filePath.substring(t.filePath.lastIndexOf('/') + 1);
+      // r1009：已完成显示名对齐磁盘实际名（清洗版）；非完成保持任务名
+      const name: string = t.status === TaskStatus.COMPLETED ?
+        resolved.substring(resolved.lastIndexOf('/') + 1) :
+        (t.fileName.length > 0 ? t.fileName :
+          resolved.substring(resolved.lastIndexOf('/') + 1));
       if (FileLister.isInternalTempName(name)) {
         continue;
       }
-      paths.add(t.filePath);
-      const listed: ListedFile = new ListedFile(name, t.filePath, st.size, st.mtime * 1000);
+      const sortTime: number = t.completedAt > 0 ? t.completedAt : st.mtime * 1000;
+      // 写回真实路径+存量完成时间（引擎内真实任务落库，克隆改了不算）
+      DownloadEngine.getInstance()
+        .reconcileTaskFilePath(t.id, resolved, st.mtime * 1000)
+        .catch((e: Error): void => {
+          logWarn(`FileLister: 路径写回失败 ${name}: ${e.message}`);
+        });
+      const existing: ListedFile | undefined = byPath.get(resolved);
+      if (existing !== undefined) {
+        // 已被目录扫描收录：只对齐完成时间排序，不重复出现
+        existing.sortTime = sortTime;
+        continue;
+      }
+      // 产物副本已被扫描收录且大小一致时不重复补正本（只一份）；
+      // 大小不一致说明产物是别的文件，不能藏正本
+      const artifact: ListedFile | null =
+        FileLister.artifactListed(t, byPath);
+      if (artifact !== null && artifact.size === st.size) {
+        artifact.sortTime = sortTime;
+        continue;
+      }
+      const listed: ListedFile = new ListedFile(name, resolved, st.size, st.mtime * 1000);
+      listed.sortTime = sortTime;
+      byPath.set(resolved, listed);
       // r491：任务兜底补入的文件若正处在分类子文件夹里，同样标出归属
-      const parentName: string = t.filePath.substring(0, t.filePath.lastIndexOf('/'));
+      const parentName: string = resolved.substring(0, resolved.lastIndexOf('/'));
       const folderName: string = parentName.substring(parentName.lastIndexOf('/') + 1);
       if (FILE_CATEGORIES.includes(folderName)) {
         listed.folderLabel = folderName;
@@ -438,21 +526,27 @@ export class FileLister {
 
   /** r751：任务产物记录里任一路径已在列表中（等价引擎 artifactsOf 的
    * path 集合核对，本地解析 artifactPathsJson，脏数据按无记录处理） */
-  private static artifactPathKnown(task: DownloadTaskInfo, paths: Set<string>): boolean {
+  private static artifactListed(task: DownloadTaskInfo,
+    byPath: Map<string, ListedFile>): ListedFile | null {
     try {
       const parsed: Object = JSON.parse(task.artifactPathsJson) as Object;
       if (!Array.isArray(parsed)) {
-        return false;
+        return null;
       }
       for (const item of parsed as Object[]) {
         const rec: ArtifactPathRow = item as ArtifactPathRow;
-        if (typeof rec.path === 'string' && paths.has(rec.path)) {
-          return true;
+        if (typeof rec.path === 'string' && rec.path !== task.filePath) {
+          const found: ListedFile | undefined = byPath.get(rec.path);
+          // 指纹（大小+mtime）对上才算同一文件副本，防同大小异文件藏正本
+          if (found !== undefined && rec.size === found.size &&
+            typeof rec.mtime === 'number' && rec.mtime * 1000 === found.mtime) {
+            return found;
+          }
         }
       }
-      return false;
+      return null;
     } catch (e) {
-      return false;
+      return null;
     }
   }
 

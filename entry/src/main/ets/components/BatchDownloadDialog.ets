@@ -38,6 +38,16 @@ export struct BatchDownloadDialog {
   }
 
   private toggleAll(value: boolean): void {
+    // r976：全选框的 select 状态由已选数推导，取消单行时程序把它
+    // 同步成未勾选也会触发 onChange(false)，不能当成用户点了取消全选。
+    // 只有状态与当前已选情况对得上（全选时取消、未全选时全选）才执行。
+    const count: number = this.selectedCount();
+    if (!value && count < this.items.length) {
+      return;
+    }
+    if (value && count === this.items.length) {
+      return;
+    }
     const next: boolean[] = [];
     for (let i: number = 0; i < this.items.length; i++) {
       next.push(value);
@@ -70,7 +80,7 @@ export struct BatchDownloadDialog {
         .fontSize(13)
         .fontColor(Theme.muted())
       Row({ space: 8 }) {
-        Checkbox({ name: 'select_all', group: 'batch_download' })
+        Checkbox({ name: 'select_all' })
           .select(this.selectedCount() === this.items.length && this.items.length > 0)
           .onChange((value: boolean) => {
             this.toggleAll(value);
@@ -86,7 +96,7 @@ export struct BatchDownloadDialog {
         ForEach(this.items, (item: ExternalDownloadItem, index: number) => {
           ListItem() {
             Row({ space: 8 }) {
-              Checkbox({ name: `item_${index}`, group: 'batch_download' })
+              Checkbox({ name: `item_${index}` })
                 .select(index < this.selected.length ? this.selected[index] : false)
                 .onChange((value: boolean) => {
                   this.toggle(index, value);
@@ -129,7 +139,7 @@ export struct BatchDownloadDialog {
           .layoutWeight(1)
           .height(44)
           .borderRadius(22)
-          .backgroundColor(Theme.accent())
+          .backgroundColor(Theme.primaryBlue()) /* r1002 主钮图五蓝 */
           .fontColor('#FFFFFF')
           .onClick(() => {
             this.confirm();

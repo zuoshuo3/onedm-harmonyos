@@ -142,11 +142,11 @@ import { TempDirs } from './TempDirs';
 import { SettingsStore, DEFAULT_USER_AGENT } from './SettingsStore';
 import { SpeedLimiter } from './SpeedLimiter';
 import webview from '@ohos.web.webview';
-import { HttpClient, isWebViewUnavailableError, makeWebViewUnavailableError, ERR_WEBVIEW_UNAVAILABLE, ERR_WEBVIEW_DETACHED } from '../utils/HttpClient';
+import { HttpClient, isWebViewUnavailableError, makeWebViewUnavailableError, ERR_WEBVIEW_UNAVAILABLE, ERR_WEBVIEW_DETACHED, ERR_NATIVE_CANCELLED } from '../utils/HttpClient';
 import { WebViewFetcher } from './WebViewFetcher';
 import { WebViewDownloader } from './WebViewDownloader';
 // r536：NavWebFetcher 的 import 已随导航取流级摘除一并去掉（本体保留未删）。
-import { CdpFetcher } from './CdpFetcher';
+import { CapturedPlaylist, CdpFetcher } from './CdpFetcher';
 import { CdpPassiveSniffer, PassiveSegmentInfo, DiagTakeoverVerdict, SniffWaitSnapshot } from './CdpPassiveSniffer';
 import { BrowserGateHosts } from './BrowserGateHosts';
 import { SniffHost } from './SniffHost';
@@ -159,6 +159,10 @@ import { logInfo, logWarn, redactUrlForLog } from '../utils/Logger';
 class HlsSegment {
   /** 分片地址（绝对） */
   uri: string = '';
+  /** r969 中转前的直连地址（relay 失败回退用，空=与 uri 相同） */
+  directUri: string = '';
+  /** r971 直连优先时中转兜底地址（空=无中转） */
+  relayUri: string = '';
   /** 分片时长（秒） */
   duration: number = 0;
   /** 加密密钥地址（绝对），空表示不加密 */
@@ -591,7 +595,7 @@ interface HlsWriteTruth {
 
 const MAX_RETRY = 3;
 /** 并发上限（还要跟设置里的 maxThreads 取小一点，避免和分段下载抢带宽抢太狠） */
-const MAX_CONCURRENCY_HL: number = 6;
+const MAX_CONCURRENCY_HL: number = 8; // r974 单任务 8 路
 /** r533：uTLS 直拉级并发路数（用户拍板 4 路；r532 串行版真机 92.3 片/分、零失败后提速） */
 const UTLS_CONCURRENCY: number = 4;
 /** r562：接管期批长（滑动窗口）——旧口径批长=并发数（默认 4），批屏障
@@ -814,6 +818,7 @@ export class HlsDownloader {
 
   cancel(taskId: string): void {
     this.cancelFlags.add(taskId);
+    HttpClient.destroyByTask(taskId);
     // r456：与 pause 同口径，立刻掐断在途 Aria2 分片——删任务/取消时别让
     // worker 还把整批下完（写进已 unlink 的 fd 纯耗流量，见引擎 deleteTask 注）。
     this.cancelAria2Run(taskId);
@@ -828,6 +833,8 @@ export class HlsDownloader {
    * 被摘除、本批立即结算，worker 随即走暂停对账退出——不等用户点继续） */
   pause(taskId: string): void {
     this.pauseFlags.add(taskId);
+    // r1011：原生竞速/兜底请求一并秒断，不等它下完（真机曾拖 31 秒）
+    HttpClient.destroyByTask(taskId);
     this.cancelAria2Run(taskId);
   }
 
@@ -905,7 +912,16 @@ export class HlsDownloader {
   /** r456：这个错误是不是 Aria2 被取消（native 原因串带 ARIA2_CANCELLED 标记）。
    * 取消不是失败：分片层不许拿它走兜底/重试链（否则暂停会被重试越拖越久）。 */
   private static isAria2Cancelled(e: Object | string): boolean {
-    return HlsDownloader.errorText(e).indexOf('ARIA2_CANCELLED') >= 0;
+    const text: string = HlsDownloader.errorText(e);
+    return text.indexOf('ARIA2_CANCELLED') >= 0 ||
+      text.indexOf(ERR_NATIVE_CANCELLED) >= 0;
+  }
+
+  /** r1011：已暂停/取消则抛取消错误，兜底链不新起请求 */
+  private throwIfStopped(taskId: string): void {
+    if (this.pauseFlags.has(taskId) || this.cancelFlags.has(taskId)) {
+      throw new Error(`${ERR_NATIVE_CANCELLED}: 任务已暂停/取消，不新起原生请求`);
+    }
   }
 
   getSegmentProgress(taskId: string): SegmentProgress | undefined {
@@ -1433,6 +1449,8 @@ export class HlsDownloader {
     this.deleteWriteTruth(task);
   }
 
+  /** r971 全局预算：正在跑 HLS 批次的任务集，多任务时每任务收敛防烫 */
+  private static hlsActiveTasks: Set<string> = new Set<string>();
   private static concurrency(): number {
     let threads = 4;
     try {
@@ -1440,10 +1458,18 @@ export class HlsDownloader {
     } catch (e) {
       threads = 4;
     }
-    // 直接跟设置里的线程数走（原来乘 2，默认 4 线程会跑到 8 并发）：
-    // 分片本身很小，8 并发对速度提升有限，但网络+解码缓冲会明显增加功耗与发热。
-    const want: number = Math.max(2, Math.min(MAX_CONCURRENCY_HL, threads));
-    return want;
+    // r974：单任务并发 8（设置更高仍封顶 8）；多任务全局预算收敛：
+    // 2 任务各 6、3-4 任务各 4、5+ 各 3，总在途 ≤16 防烫
+    let want: number = Math.max(8, Math.min(MAX_CONCURRENCY_HL, threads));
+    const active: number = HlsDownloader.hlsActiveTasks.size;
+    if (active >= 5) {
+      want = Math.min(want, 3);
+    } else if (active >= 3) {
+      want = Math.min(want, 4);
+    } else if (active === 2) {
+      want = Math.min(want, 6);
+    }
+    return Math.max(2, want);
   }
 
   /**
@@ -1462,7 +1488,73 @@ export class HlsDownloader {
     } catch (e) {
       // 取不到就用任务自带的 Cookie
     }
-    return HttpClient.buildDownloadHeaders(task.referer, cookies, task.additionalHeaders, url);
+    const headers: Record<string, string> =
+      HttpClient.buildDownloadHeaders(task.referer, cookies, task.additionalHeaders, url);
+    HlsDownloader.addRelayAuth(headers, url);
+    return headers;
+  }
+
+  /** r966：中转地址带令牌鉴权（只加给自家解析服务器，不外泄第三方） */
+  private static addRelayAuth(headers: Record<string, string>, url: string): void {
+    const settings: SettingsStore = SettingsStore.getInstance();
+    const base: string = settings.parseServerBase();
+    const token: string = settings.wxsphServerToken.trim();
+    if (base.length > 0 && token.length > 0 &&
+      url.startsWith(`${base}/relay?`)) {
+      headers['Authorization'] = `Bearer ${token}`;
+    }
+  }
+
+  private static relayLoggedHosts: Set<string> = new Set<string>();
+  /** r969：relay 失败过的分片域名，本进程内不再走中转（熔断） */
+  private static relayDisabledHosts: Set<string> = new Set<string>();
+
+  /** r969：嗅探/解析 HLS 分片统一走解析服务器中转（原 r966 仅 v.redd.it）；
+   * 清单仍直连（相对分片靠清单 base 解析），只改分片地址。带令牌+
+   * 中转开关开才走；relay 失败由 fetchSegmentAfterAria2 切回 directUri
+   * 并熔断该域名，后续分片直连，不拖慢已证直连快的域名。 */
+  private static relaySegmentUri(uri: string): string {
+    // r972：全部下载不走中转，HLS 分片一律直连（慢片竞速走原生直连）。
+    return uri;
+    if (!uri.startsWith('https://')) {
+      return uri;
+    }
+    const host: string = hostnameOf(uri);
+    if (host.length === 0 || HlsDownloader.relayDisabledHosts.has(host)) {
+      return uri;
+    }
+    const settings: SettingsStore = SettingsStore.getInstance();
+    const base: string = settings.parseServerBase();
+    if (!settings.relayDownload || base.length === 0 ||
+      settings.wxsphServerToken.trim().length === 0 ||
+      uri.startsWith(`${base}/relay?`)) {
+      return uri;
+    }
+    if (!HlsDownloader.relayLoggedHosts.has(host)) {
+      HlsDownloader.relayLoggedHosts.add(host);
+      logInfo(`[r971] hls direct-first relay-fallback host=${host}`);
+    }
+    return `${base}/relay?u=${encodeURIComponent(uri)}`;
+  }
+
+  private static isRelayUri(uri: string): boolean {
+    const base: string = SettingsStore.getInstance().parseServerBase();
+    return base.length > 0 && uri.startsWith(`${base}/relay?`);
+  }
+
+  /** r969：把分片切回直连；disable=true 时熔断该域名后续中转 */
+  private static dropRelay(seg: HlsSegment, disable: boolean,
+    reason: string): void {
+    if (!HlsDownloader.isRelayUri(seg.uri) || seg.directUri.length === 0) {
+      return;
+    }
+    const host: string = hostnameOf(seg.directUri);
+    seg.uri = seg.directUri;
+    if (disable && host.length > 0) {
+      HlsDownloader.relayDisabledHosts.add(host);
+    }
+    logInfo(`[r969] hls segment relay fallback direct host=${host} ` +
+      `seg=${seg.index} reason=${reason}`);
   }
 
   /** 合并两份 Cookie（同名以后者为准）。与 Grabber.mergeCookies 同逻辑，就地写一份以免成环。 */
@@ -1524,6 +1616,7 @@ export class HlsDownloader {
     }
     const headers: Record<string, string> =
       HttpClient.buildDownloadHeaders(task.referer, cookies, task.additionalHeaders, url);
+    HlsDownloader.addRelayAuth(headers, url);
     headers['User-Agent'] = HttpClient.webUserAgent.length > 0
       ? HttpClient.webUserAgent : DEFAULT_USER_AGENT;
     let cookieCount: number = 0;
@@ -1540,9 +1633,10 @@ export class HlsDownloader {
    * 浏览器上下文链之前的一级）。附加了多少条 Cookie、成没成都打日志
    * （失败原因自带 HTTP 状态），供真机判断假设成败。 */
   private async fetchPlaylistViaSessionNative(playlistUrl: string, task: DownloadTaskInfo): Promise<string> {
+    this.throwIfStopped(task.id);
     const session: SessionHeaderSet = this.sessionHeadersFor(task, playlistUrl);
     logInfo(`清单改走原生+会话头（已附加会话头：Cookie ${session.cookieCount} 条）: ${redactUrlForLog(playlistUrl)}`);
-    const text: string = await HttpClient.fetchText(playlistUrl, session.headers);
+    const text: string = await HttpClient.fetchText(playlistUrl, session.headers, task.id);
     logInfo(`清单原生+会话头拉取成功: 正文 ${text.length} 字节`);
     return text;
   }
@@ -1616,6 +1710,7 @@ export class HlsDownloader {
     }
     if (Date.now() >= until) {
       this.aria2TlsCooldownUntil.delete(host);
+      this.aria2TlsFailStreak.delete(host);
       logInfo(`Aria2 TLS 熔断到期：主机 ${host} 恢复试探 Aria2 级`);
       return false;
     }
@@ -1634,11 +1729,15 @@ export class HlsDownloader {
     }
     this.pruneAria2TlsRecords(Date.now());
     const wasCooling: boolean = this.aria2TlsCooling(url);
-    this.aria2TlsCooldownUntil.set(host,
-      Date.now() + HlsDownloader.ARIA2_TLS_COOLDOWN_MS);
+    // r971：指数退避 1→2→4→8→10 分钟封顶，不再一律 10 分钟
+    const streak: number = (this.aria2TlsFailStreak.get(host) ?? 0) + 1;
+    this.aria2TlsFailStreak.set(host, streak);
+    const cooldownMs: number = Math.min(HlsDownloader.ARIA2_TLS_COOLDOWN_MS,
+      60000 * Math.pow(2, streak - 1));
+    this.aria2TlsCooldownUntil.set(host, Date.now() + cooldownMs);
     if (!wasCooling) {
       logWarn(`Aria2 TLS 熔断：主机 ${host} 握手失败（${errorText.substring(0, 120)}），` +
-        `${Math.round(HlsDownloader.ARIA2_TLS_COOLDOWN_MS / 60000)} 分钟内清单/分片跳过 Aria2 级直接回落`);
+        `${Math.round(cooldownMs / 60000)} 分钟内清单/分片跳过 Aria2 级直接回落（退避档 ${streak}）`);
     }
     // r618：跨主机升级全局熔断（见 aria2TlsFailHosts 注）
     const nowMs: number = Date.now();
@@ -1665,12 +1764,13 @@ export class HlsDownloader {
 
   /** r813：精确区间拉取——缩短 206 子区间逐段续拉拼齐 */
   private static async fetchRangeExact(url: string, from: number, to: number,
-    headers: Record<string, string>): Promise<ArrayBuffer> {
+    headers: Record<string, string>, taskId: string = ''): Promise<ArrayBuffer> {
     const total: number = to - from + 1;
     const body: Uint8Array = new Uint8Array(total);
     let offset: number = from;
     while (offset <= to) {
-      const buf: ArrayBuffer = await HttpClient.fetchRange(url, offset, to, headers);
+      const buf: ArrayBuffer = await HttpClient.fetchRange(url, offset, to, headers,
+        undefined, undefined, -1, { taskId: taskId });
       if (buf.byteLength <= 0 || buf.byteLength > to - offset + 1) {
         throw new Error(`Range 长度不符（区间 ${offset}-${to}，实际 ${buf.byteLength}）`);
       }
@@ -1684,9 +1784,10 @@ export class HlsDownloader {
    * 长度），跳过 Aria2 整文件试探。请求头按任务隔离（headersFor）。 */
   private async fetchSegmentNativeRange(task: DownloadTaskInfo, seg: HlsSegment,
     spec: ByteRangeSpec, onBytes?: (task: DownloadTaskInfo) => void): Promise<ArrayBuffer> {
+    this.throwIfStopped(task.id);
     const headers: Record<string, string> = this.headersFor(task, seg.uri);
     const buf: ArrayBuffer = await HlsDownloader.fetchRangeExact(
-      seg.uri, spec.start, spec.start + spec.length - 1, headers);
+      seg.uri, spec.start, spec.start + spec.length - 1, headers, task.id);
     if (buf.byteLength !== spec.length) {
       throw new Error(`分片 BYTERANGE 长度不对: 要 ${spec.length}，得 ${buf.byteLength}`);
     }
@@ -1701,6 +1802,7 @@ export class HlsDownloader {
 
   private async fetchSegmentViaSessionNative(task: DownloadTaskInfo, seg: HlsSegment,
     onBytes?: (task: DownloadTaskInfo) => void): Promise<ArrayBuffer> {
+    this.throwIfStopped(task.id);
     const session: SessionHeaderSet = this.sessionHeadersFor(task, seg.uri);
     let lastReceived: number = 0;
     let counted: number = 0;
@@ -1713,7 +1815,7 @@ export class HlsDownloader {
         if (isNaN(len) || isNaN(off) || len <= 0 || off < 0) {
           throw new Error(`分片 BYTERANGE 非法: ${seg.byteRange}`);
         }
-        buf = await HlsDownloader.fetchRangeExact(seg.uri, off, off + len - 1, session.headers);
+        buf = await HlsDownloader.fetchRangeExact(seg.uri, off, off + len - 1, session.headers, task.id);
         counted += buf.byteLength;
         task.downloadedSize += buf.byteLength;
         if (onBytes) {
@@ -1731,7 +1833,7 @@ export class HlsDownloader {
                 onBytes(task);
               }
             }
-          });
+          }, undefined, task.id);
         if (buf.byteLength > lastReceived) {
           counted += buf.byteLength - lastReceived;
           task.downloadedSize += buf.byteLength - lastReceived;
@@ -1777,6 +1879,10 @@ export class HlsDownloader {
    * 旁听级被 browserOnly 门静默挡住）。只在内存里记，与 browserOnlyTasks
    * 同寿命；任务下轮重跑时会重新拉清单、重新记账，不依赖落库。 */
   private browserContextPlaylistTasks: Set<string> = new Set<string>();
+  /** r968：播放器捕获清单的真实地址（任务id→清单URL）——捕获正文的相对
+   * 分片/变体须按捕获地址解析，不能按任务原清单地址。parsePlaylist 取到
+   * 正文后消费一次即清。 */
+  private capturedPlaylistBase: Map<string, string> = new Map<string, string>();
   /** r523：打标证据门未过、已记过一次「未打标」日志的任务 id（防逐片刷屏）。 */
   private browserOnlyMarkDeniedLogged: Set<string> = new Set<string>();
   /** r555：打标被「普通路线已出活」否决、已记过一次日志的任务 id
@@ -1846,6 +1952,8 @@ export class HlsDownloader {
   private static readonly ARIA2_TLS_COOLDOWN_MS: number = 600000;
   /** r605：主机 → Aria2 TLS 熔断截止时刻（进程内，见上） */
   private aria2TlsCooldownUntil: Map<string, number> = new Map<string, number>();
+  /** r971 TLS 熔断指数退避档位（主机→连续失败次数，成功/到期清零） */
+  private aria2TlsFailStreak: Map<string, number> = new Map<string, number>();
   /** r618：VPN/代理 fake-ip 抖动时握手失败跨主机普遍发生，逐主机熔断
    * 要每个新主机各烧一轮。5 分钟内 ≥3 个不同主机握手失败→全局 Aria2
    * TLS 熔断 5 分钟（全主机跳 Aria2 级走回落），到期自动恢复试探。 */
@@ -2042,7 +2150,7 @@ export class HlsDownloader {
     const applyCorrection = async (segs: number, bytes: number): Promise<void> => {
       task.hlsDoneSegments = segs;
       task.hlsBytesDone = bytes;
-      await store.updateHlsProgress(task.id, segs, bytes);
+      await store.updateHlsProgress(task.id, segs, bytes, task.hlsTotalSegments, task.hlsPlaylistKey, task.totalSize);
       this.persistWriteTruth(task, segs, bytes, playlistKey);
     };
     // 一级：写盘真相旁路文件
@@ -2241,6 +2349,7 @@ export class HlsDownloader {
     // 是有界单轮、落片仍走暂存不写文件，见泵注）。
     let refillRoundAlive: boolean = true;
     const exitRound = (): void => {
+      HlsDownloader.hlsActiveTasks.delete(task.id); // r971 全局预算归还
       refillRoundAlive = false;
       this.setParkedWait(task, false);
       this.parkedCallbacks.delete(task.id);
@@ -2687,7 +2796,7 @@ export class HlsDownloader {
             }
           }
           hooks.onProgress(task, done, segments.length);
-          await store.updateHlsProgress(task.id, done, written);
+          await store.updateHlsProgress(task.id, done, written, task.hlsTotalSegments, task.hlsPlaylistKey, task.totalSize);
           // r550：写盘真相与落盘计数同点落盘（顺序守卫保证 done/written
           // 此刻就是严格前缀真相）；续传校验靠它对账，见
           // validateResumeTruth
@@ -4103,6 +4212,7 @@ export class HlsDownloader {
   }
 
   private async fetchPlaylistText(playlistUrl: string, task: DownloadTaskInfo): Promise<string> {
+    this.throwIfStopped(task.id);
     // r534：已打标任务的清单（主清单/变体/刷新都经本漏斗）先试 uTLS
     // 直拉，成功即用；失败（fetchPlaylistViaUtls 内部已打回落行）立即
     // 落回下面现行链一字不改。未打标任务不进这一级，链路与从前一致。
@@ -4159,7 +4269,7 @@ export class HlsDownloader {
     let lastError: Error = new Error('清单正文为空');
     if (!hostGateSkip) {
       try {
-        const nativeText: string = await HttpClient.fetchText(playlistUrl, headers);
+        const nativeText: string = await HttpClient.fetchText(playlistUrl, headers, task.id);
         if (nativeText.trim().length > 0) {
           // r555：同 Aria2 级——普通路线出活证伪待重验标
           BrowserGateHosts.dropPendingByUrl(playlistUrl);
@@ -4183,8 +4293,19 @@ export class HlsDownloader {
         lastError = new Error('清单正文为空（原生+会话头返回空正文）');
         logWarn('清单原生+会话头返回空正文，改走浏览器上下文');
       } catch (e) {
+        if (HlsDownloader.isAria2Cancelled(e as Error)) { throw e as Error; }
         lastError = HttpClient.normalizeError(e as Object);
         logWarn(`清单原生+会话头失败: ${lastError.message}`);
+      }
+    }
+    // r968：未打标任务清单前置全 403（Dailymotion cdndirector 实证：
+    // Aria2/原生/原生+会话头全 403，疑 TLS 指纹门）时，进浏览器链前
+    // 先试一级 uTLS Chrome 指纹直拉——成了就不依赖宿主页面播放。
+    if (!hostGateSkip && HlsDownloader.is403(lastError) &&
+      !this.browserOnlyTasks.has(task.id) && !this.restoredMarkTasks.has(task.id)) {
+      const utlsText: string = await this.fetchPlaylistViaUtls(playlistUrl, task);
+      if (utlsText.trim().length > 0) {
+        return utlsText;
       }
     }
     if (!hostGateSkip && !HlsDownloader.is403(lastError)) {
@@ -4399,6 +4520,26 @@ export class HlsDownloader {
           logWarn(`清单（宿主）：fetch 失败，宿主链各级均未取到正文: ${(e as Error).message}`);
         }
       }
+      // r968：宿主 CDP/fetch 两级都 403 时（Dailymotion：清单 sec/dmV1st
+      // 与页面 cookie 不配对，页面上下文合成请求也 403），最后一级改
+      // 载入视频页让播放器自己拉清单、CDP 旁观捕获其响应正文——播放器
+      // 的请求自带配对签名。来源页须是视频页（规则 refererTemplate 已
+      // 改视频页地址）；捕获 30 秒封顶，失败照旧返回 ''。
+      if (pageUrl.length > 0 && !CdpFetcher.isCapturingPlaylist()) {
+        try {
+          logInfo(`清单（宿主）：改走播放器捕获级，载入来源页等播放器拉清单: ${pageUrl.substring(0, 100)}`);
+          const cap: CapturedPlaylist | null =
+            await CdpFetcher.capturePlaylistViaHost(pageUrl, 30000);
+          if (cap !== null && cap.text.trim().length > 0) {
+            this.capturedPlaylistBase.set(task.id, cap.url);
+            logInfo(`清单（宿主）：播放器捕获取到正文（${cap.text.length} 字符）: ${cap.url.substring(0, 100)}`);
+            return cap.text;
+          }
+          logWarn('清单（宿主）：播放器捕获未取到清单正文');
+        } catch (e) {
+          logWarn(`清单（宿主）：播放器捕获失败: ${(e as Error).message}`);
+        }
+      }
       // r536：宿主导航取正文级（SniffHost.fetchTextViaNav）已随浏览器页链
       // 的导航取流一并摘除——与 NavWebFetcher 逐项同款的手法、同样的
       // 导航 403 与 30 秒超时问题，且排在 CDP/fetch 之后从未轮到它成功
@@ -4418,6 +4559,12 @@ export class HlsDownloader {
   private async parsePlaylist(playlistUrl: string, task: DownloadTaskInfo,
     depth: number = 0, visited: string[] = []): Promise<HlsPlaylist> {
     const text: string = await this.fetchPlaylistText(playlistUrl, task);
+    // r968：正文来自播放器捕获时按捕获清单的真实地址解析相对地址
+    const capBase: string = this.capturedPlaylistBase.get(task.id) ?? '';
+    if (capBase.length > 0) {
+      this.capturedPlaylistBase.delete(task.id);
+      return await this.parsePlaylistContent(text, capBase, task, depth, visited);
+    }
     return await this.parsePlaylistContent(text, playlistUrl, task, depth, visited);
   }
 
@@ -4821,7 +4968,11 @@ export class HlsDownloader {
           throw new Error(unsupportedKeyError);
         }
         const seg: HlsSegment = new HlsSegment();
-        seg.uri = resolveUrl(baseUrl, line);
+        seg.directUri = resolveUrl(baseUrl, line);
+        // r971：直连优先（实测直连快于中转），中转只作慢片竞速/失败兜底
+        seg.uri = seg.directUri;
+        const relay: string = HlsDownloader.relaySegmentUri(seg.directUri);
+        seg.relayUri = relay !== seg.directUri ? relay : '';
         seg.duration = duration;
         seg.keyUri = keyUri;
         seg.keyIv = keyIv;
@@ -4887,11 +5038,14 @@ export class HlsDownloader {
           if (isNaN(len) || isNaN(off) || len <= 0 || off < 0) {
             throw new Error(`初始化分片 BYTERANGE 非法: ${byteRange}`);
           }
-          return await HlsDownloader.fetchRangeExact(uri, off, off + len - 1, headers);
+          return await HlsDownloader.fetchRangeExact(uri, off, off + len - 1, headers, task.id);
         }
-        return await HttpClient.fetchArrayBuffer(uri, headers);
+        return await HttpClient.fetchArrayBuffer(uri, headers, false, task.id);
       } catch (e) {
         lastError = HttpClient.normalizeError(e as Object);
+        if (HlsDownloader.isAria2Cancelled(lastError)) {
+          throw lastError;
+        }
         logWarn(`初始化分片拉取失败（第 ${attempt + 1} 次）: ${lastError.message}`);
       }
     }
@@ -5390,7 +5544,12 @@ export class HlsDownloader {
    * counted 里，败者由调用方扣回。 */
   private async fetchTailHedgeNative(task: DownloadTaskInfo, seg: HlsSegment,
     counted: TailHedgeCounted): Promise<ArrayBuffer> {
-    const headers: Record<string, string> = this.headersFor(task, seg.uri);
+    this.throwIfStopped(task.id);
+    // r971：直连慢片竞速走中转兜底，无中转时走原地址原生
+    const hedgeUri: string = seg.relayUri.length > 0 &&
+      !HlsDownloader.relayDisabledHosts.has(hostnameOf(seg.directUri)) ?
+      seg.relayUri : seg.uri;
+    const headers: Record<string, string> = this.headersFor(task, hedgeUri);
     let buf: ArrayBuffer;
     if (seg.byteRange.length > 0) {
       const parts: string[] = seg.byteRange.split('@');
@@ -5399,14 +5558,14 @@ export class HlsDownloader {
       if (isNaN(len) || isNaN(off) || len <= 0 || off < 0) {
         throw new Error(`分片 BYTERANGE 非法: ${seg.byteRange}`);
       }
-      buf = await HlsDownloader.fetchRangeExact(seg.uri, off, off + len - 1, headers);
+      buf = await HlsDownloader.fetchRangeExact(hedgeUri, off, off + len - 1, headers, task.id);
       if (!counted.settled) {
         counted.bytes += buf.byteLength;
         task.downloadedSize += buf.byteLength;
       }
     } else {
       let lastReceived: number = 0;
-      buf = await HttpClient.fetchArrayBufferWithProgress(seg.uri, headers,
+      buf = await HttpClient.fetchArrayBufferWithProgress(hedgeUri, headers,
         (received: number): void => {
           const delta: number = received - lastReceived;
           lastReceived = received;
@@ -5414,7 +5573,7 @@ export class HlsDownloader {
             counted.bytes += delta;
             task.downloadedSize += delta;
           }
-        });
+        }, undefined, task.id);
       if (buf.byteLength > lastReceived && !counted.settled) {
         counted.bytes += buf.byteLength - lastReceived;
         task.downloadedSize += buf.byteLength - lastReceived;
@@ -5459,7 +5618,7 @@ export class HlsDownloader {
     }
     state.hedged.add(seg.index);
     state.active++;
-    logInfo(`尾部竞速：分片 ${seg.index} 原请求已 ${Date.now() - t0}ms 未完成，另起原生备用路竞速（在途竞速 ${state.active}/${TAIL_HEDGE_MAX}）`);
+    logInfo(`[r970] 慢片竞速：分片 ${seg.index} 原请求已 ${Date.now() - t0}ms 未完成，另起原生备用路竞速（在途竞速 ${state.active}/${TAIL_HEDGE_MAX}）`);
     const counted: TailHedgeCounted = { bytes: 0, settled: false };
     const settleCounted = (deduct: boolean): void => {
       if (counted.settled) {
@@ -5480,11 +5639,24 @@ export class HlsDownloader {
         settleCounted(true);
         throw e instanceof Error ? e : new Error(`${e}`);
       });
+    // r1011：暂停/取消立即结算，不等竞速下完；迟到结果丢弃、增量扣回
+    let stopTimer: number = -1;
+    const stopP: Promise<HedgeResult> = new Promise<HedgeResult>(
+      (_resolve: (v: HedgeResult) => void, reject: (e: Error) => void): void => {
+        stopTimer = setInterval((): void => {
+          if (this.pauseFlags.has(task.id) || this.cancelFlags.has(task.id)) {
+            clearInterval(stopTimer);
+            reject(new Error(`${ERR_NATIVE_CANCELLED}: 竞速被暂停/取消打断`));
+          }
+        }, 100);
+      });
     try {
-      const winner: HedgeResult = await Promise.any([primaryP, hedgeP]);
+      const winner: HedgeResult = await Promise.race(
+        [Promise.any([primaryP, hedgeP]), stopP]);
+      clearInterval(stopTimer);
       if (winner.isHedge) {
         settleCounted(false);
-        logInfo(`尾部竞速：分片 ${seg.index} 备用路先完成（${Date.now() - t0}ms），原请求结果将丢弃`);
+        logInfo(`[r970] 慢片竞速：分片 ${seg.index} 原生备用路先完成（${Date.now() - t0}ms），原请求结果将丢弃`);
         this.noteSegBodySource(task, seg.index, '尾部竞速原生');
       } else {
         hedgeP.then((_r: HedgeResult): void => {
@@ -5495,7 +5667,12 @@ export class HlsDownloader {
       }
       return winner.buf;
     } catch (e) {
+      clearInterval(stopTimer);
       settleCounted(true);
+      if (this.pauseFlags.has(task.id) || this.cancelFlags.has(task.id) ||
+        HlsDownloader.isAria2Cancelled(e as Error)) {
+        throw new Error(`${ERR_NATIVE_CANCELLED}: 竞速被暂停/取消打断`);
+      }
       return (await primaryP).buf;
     }
   }
@@ -5532,10 +5709,13 @@ export class HlsDownloader {
     remainingSegs: number = 0): Promise<void> {
     // r585：尾部竞速资格——剩余未完成 ≤ 并发数且非慢速模式（慢速是限速
     // 保护，不另起重复请求）。接管/浏览器链分支在下方先行返回、不经竞速。
+    // r970：慢片竞速扩到所有含中转分片的普通批次（原仅尾部批次）——
+    // 中转片慢/卡超 3 秒另起直连竞速，不等整批屏障
+    // r971：慢片竞速扩到所有普通批次（直连慢超 3 秒竞速中转，封顶 2 路）
     const tailState: TailHedgeState | null =
-      (remainingSegs > 0 && remainingSegs <= HlsDownloader.concurrency() &&
-        !this.slowTasks.has(task.id))
+      !this.slowTasks.has(task.id)
         ? { active: 0, hedged: new Set<number>() } : null;
+    HlsDownloader.hlsActiveTasks.add(task.id);
     // r473：本函数内一切字节进度（批量进度/成功补齐/兜底分片）都意味着
     // 本任务已在出数据——先把会话等待封口（兜底路径不经桥的等待回调，
     // 靠这里补清），再透传原回调。聚合口径在 start 的 sessionWaitCb。
@@ -5862,6 +6042,10 @@ export class HlsDownloader {
             (): Promise<ArrayBuffer> => this.fetchSegmentViaSessionNative(task, seg, onBytes));
           this.noteDisplaySegment(task, seg.index);
         } catch (e) {
+          if (HlsDownloader.isAria2Cancelled(e as Error)) {
+            settledErrs[idx] = HttpClient.normalizeError(e as Object);
+            return;
+          }
           // r618：连接层失败（VPN 抖动/timeout/partial）多为瞬时，不摘
           // 会话标记免下一批重探针 churn；403 等非连接类才摘。
           if (!HttpClient.isConnectionError(e as Error)) {
@@ -5925,6 +6109,7 @@ export class HlsDownloader {
     // r589：BYTERANGE 片不进 Aria2 批量，单独原生精确 Range 与批量并发跑
     // （混合批不拖慢普通片）；熔断已触发的任务同理（本就默认原生，此为保险）。
     const nativeRangeIdx: number[] = [];
+    const relayIdx: number[] = []; // r970 中转片逐片拉取+慢片竞速，不进 Aria2 整批屏障
     const nativePos: Map<number, number> = new Map<number, number>();
     const preErrs: Map<number, Error> = new Map<number, Error>();
     // r605：同主机 Aria2 TLS 熔断期内整批不进 Aria2（预置错误走既有
@@ -5949,6 +6134,10 @@ export class HlsDownloader {
         preErrs.set(idx, new Error('Aria2 TLS 熔断中，跳过 Aria2 级直接回落'));
         continue;
       }
+      if (HlsDownloader.isRelayUri(seg.uri)) {
+        relayIdx.push(idx);
+        continue;
+      }
       nativePos.set(idx, items.length);
       itemBatchIdx.push(idx);
       items.push({
@@ -5971,6 +6160,10 @@ export class HlsDownloader {
           settledBufs[idx] = await this.fetchSegmentNativeRange(task, seg, spec, onBytes);
           this.noteDisplaySegment(task, seg.index);
         } catch (e) {
+          if (HlsDownloader.isAria2Cancelled(e as Error)) {
+            settledErrs[idx] = HttpClient.normalizeError(e as Object);
+            return;
+          }
           try {
             settledBufs[idx] = await this.fetchSegmentAfterAria2(task, seg,
               this.headersFor(task, seg.uri), HttpClient.normalizeError(e as Object), onBytes);
@@ -5978,6 +6171,19 @@ export class HlsDownloader {
           } catch (e2) {
             settledErrs[idx] = HttpClient.normalizeError(e2 as Object);
           }
+        }
+      });
+    const relayPromise: Promise<void> = this.runCappedPool(
+      relayIdx.length, HlsDownloader.concurrency(),
+      async (pos: number): Promise<void> => {
+        const idx: number = relayIdx[pos];
+        const seg: HlsSegment = batch[idx];
+        try {
+          settledBufs[idx] = await this.withTailHedge(task, seg, tailState,
+            (): Promise<ArrayBuffer> => this.fetchSegment(task, seg, onBytes));
+          this.noteDisplaySegment(task, seg.index);
+        } catch (e) {
+          settledErrs[idx] = HttpClient.normalizeError(e as Object);
         }
       });
     const batchStartMs: number = Date.now();
@@ -6033,7 +6239,7 @@ export class HlsDownloader {
       // r591：BYTERANGE 片已由 nativeRangePromise 原生精确 Range 拉取，
       // 不得再进 Aria2 结果归置/兜底链——真机 bipbop 整批 BYTERANGE 时
       // 每片被重复拉一遍（原生+会话头），还把任务误标 sessionNative。
-      if (nativeRangeIdx.includes(idx)) {
+      if (nativeRangeIdx.includes(idx) || relayIdx.includes(idx)) {
         continue;
       }
       const seg: HlsSegment = batch[idx];
@@ -6144,6 +6350,7 @@ export class HlsDownloader {
       }
     });
     await nativeRangePromise;
+    await relayPromise;
     const okCount: number = settledBufs.filter((b: ArrayBuffer | null): boolean => b !== null).length;
     logInfo(`${items.length > 0 ? 'Aria2 批量' : '原生Range(BYTERANGE)'}分片结算: ${okCount}/${batch.length} 片已就绪（本批用时 ${Date.now() - batchStartMs}ms）`);
     // r543：兜底链（fetchSegmentAfterAria2 尾巴）落进浏览器级的不可用类
@@ -6203,11 +6410,13 @@ export class HlsDownloader {
     try {
       return await this.fetchKeyViaAria2(keyUri, headers, task);
     } catch (e) {
+      if (HlsDownloader.isAria2Cancelled(e as Error)) { throw e as Error; }
       logWarn(`密钥 Aria2 拉取失败，改试原生: ${(e as Error).message}`);
     }
     try {
-      return await HttpClient.fetchArrayBuffer(keyUri, headers);
+      return await HttpClient.fetchArrayBuffer(keyUri, headers, false, task.id);
     } catch (e) {
+      if (HlsDownloader.isAria2Cancelled(e as Error)) { throw e as Error; }
       if (HlsDownloader.is403(e as Error) && WebViewFetcher.hasWebController()) {
         // r515：先等 WebView 重新挂载（回前台续传竞态）。
         await WebViewFetcher.waitUntilReady(HlsDownloader.WEBVIEW_REMOUNT_WAIT_MS);
@@ -7042,6 +7251,8 @@ export class HlsDownloader {
     clone.keyMethod = seg.keyMethod;
     clone.index = seg.index;
     clone.byteRange = seg.byteRange;
+    clone.directUri = seg.directUri;
+    clone.relayUri = seg.relayUri;
     return clone;
   }
 
@@ -7715,7 +7926,7 @@ export class HlsDownloader {
         if (isNaN(len) || isNaN(off) || len <= 0 || off < 0) {
           throw new Error(`分片 BYTERANGE 非法: ${seg.byteRange}`);
         }
-        buf = await HlsDownloader.fetchRangeExact(seg.uri, off, off + len - 1, headers);
+        buf = await HlsDownloader.fetchRangeExact(seg.uri, off, off + len - 1, headers, task.id);
         if (!deferAccounting) {
           counted += buf.byteLength;
           task.downloadedSize += buf.byteLength;
@@ -7735,7 +7946,7 @@ export class HlsDownloader {
                 onBytes(task);
               }
             }
-          });
+          }, undefined, task.id);
         if (!deferAccounting && buf.byteLength > lastReceived) {
           counted += buf.byteLength - lastReceived;
           task.downloadedSize += buf.byteLength - lastReceived;
@@ -8158,6 +8369,14 @@ export class HlsDownloader {
   /** 拉取一个分片的二进制内容，带 3 次重试 */
   private async fetchSegment(task: DownloadTaskInfo, seg: HlsSegment,
     onBytes?: (task: DownloadTaskInfo) => void): Promise<ArrayBuffer> {
+    this.throwIfStopped(task.id);
+    // r969：浏览器门/浏览器链任务不走中转（需页面上下文+Cookie）；
+    // 已熔断域名同样切回直连
+    if (HlsDownloader.isRelayUri(seg.uri) &&
+      (this.hostGateTasks.has(task.id) || this.browserOnlyTasks.has(task.id) ||
+        HlsDownloader.relayDisabledHosts.has(hostnameOf(seg.directUri)))) {
+      HlsDownloader.dropRelay(seg, false, 'browser-or-disabled');
+    }
     // r539：host 标记任务（未经任务级标记）同样直走浏览器链——该 host
     // 已被实证只认浏览器门，Aria2 批量/原生兜底只是白撞一轮 403。
     //（已打标任务在上面先行返回，两条不冲突。）
@@ -8184,6 +8403,7 @@ export class HlsDownloader {
       try {
         return await this.fetchSegmentViaUtls(task, seg, onBytes);
       } catch (e) {
+        if (HlsDownloader.isAria2Cancelled(e as Error)) { throw e as Error; }
         this.utlsPreferredTasks.delete(task.id);
         logWarn(`分片 ${seg.index} uTLS 直拉失败（${HttpClient.normalizeError(e as Object).message}），摘除 uTLS 通道标记、改走原有链路`);
       }
@@ -8194,6 +8414,7 @@ export class HlsDownloader {
       try {
         return await this.fetchSegmentViaSessionNative(task, seg, onBytes);
       } catch (e) {
+        if (HlsDownloader.isAria2Cancelled(e as Error)) { throw e as Error; }
         if (!HttpClient.isConnectionError(e as Error)) {
           this.sessionNativeTasks.delete(task.id);
         }
@@ -8213,6 +8434,7 @@ export class HlsDownloader {
       try {
         return await this.fetchSegmentNativeRange(task, seg, rangeSpec, onBytes);
       } catch (e) {
+        if (HlsDownloader.isAria2Cancelled(e as Error)) { throw e as Error; }
         lastError = HttpClient.normalizeError(e as Object);
         logWarn(`分片 ${seg.index} BYTERANGE 原生 Range 失败（${lastError.message}），改试兜底链`);
         return await this.fetchSegmentAfterAria2(task, seg, headers, lastError, onBytes);
@@ -8254,6 +8476,28 @@ export class HlsDownloader {
   private async fetchSegmentAfterAria2(task: DownloadTaskInfo, seg: HlsSegment,
     headers: Record<string, string>, aria2Error: Error | null,
     onBytes?: (task: DownloadTaskInfo) => void): Promise<ArrayBuffer> {
+    this.throwIfStopped(task.id);
+    // r969：Aria2 经中转拉片失败（上游 403/需 Cookie/中转不可用等）——
+    // 切回直连走既有兜底链，并熔断该域名后续中转，避免逐片陪等
+    if (HlsDownloader.isRelayUri(seg.uri)) {
+      HlsDownloader.dropRelay(seg, true, 'aria2-relay-failed');
+      headers = this.headersFor(task, seg.uri);
+    } else if (seg.relayUri.length > 0 &&
+      !this.browserOnlyTasks.has(task.id) && !this.hostGateTasks.has(task.id) &&
+      !HlsDownloader.relayDisabledHosts.has(hostnameOf(seg.directUri))) {
+      // r971：直连失败先试中转兜底一次，失败熔断该域名中转再走既有链
+      try {
+        const counted: TailHedgeCounted = { bytes: 0, settled: false };
+        const buf: ArrayBuffer = await this.fetchTailHedgeNative(task, seg, counted);
+        logInfo(`[r971] hls segment relay fallback ok seg=${seg.index}`);
+        if (onBytes) { onBytes(task); }
+        return buf;
+      } catch (e) {
+        if (HlsDownloader.isAria2Cancelled(e as Error)) { throw e as Error; }
+        HlsDownloader.relayDisabledHosts.add(hostnameOf(seg.directUri));
+        logWarn(`[r971] hls segment relay fallback failed seg=${seg.index}: ${(e as Error).message}`);
+      }
+    }
     let lastError: Error | null = aria2Error;
     // 这条任务之前走过 WebView 兜底：默认后续分片直接走 WebView，不再浪费时间原生重试。
     // r229：先试 WebView“下载”（不走 CORS，.ts 能过），再试 WebView fetch（CORS 会拦 .ts）。
@@ -8323,7 +8567,7 @@ export class HlsDownloader {
           if (isNaN(len) || isNaN(off) || len <= 0 || off < 0) {
             throw new Error(`分片 BYTERANGE 非法: ${seg.byteRange}`);
           }
-          buf = await HlsDownloader.fetchRangeExact(seg.uri, off, off + len - 1, headers);
+          buf = await HlsDownloader.fetchRangeExact(seg.uri, off, off + len - 1, headers, task.id);
           task.downloadedSize += buf.byteLength;
           if (onBytes) {
             onBytes(task);
@@ -8339,7 +8583,7 @@ export class HlsDownloader {
                   onBytes(task);
                 }
               }
-            });
+            }, undefined, task.id);
           if (buf.byteLength > lastReceived) {
             task.downloadedSize += buf.byteLength - lastReceived;
             if (onBytes) {
@@ -8354,6 +8598,9 @@ export class HlsDownloader {
         // 这次失败前已收到的字节已经算进已下载里，扣掉再重试，否则重试会重复计、进度超过 100%
         task.downloadedSize = Math.max(0, task.downloadedSize - lastReceived);
         lastError = e as Error;
+        if (HlsDownloader.isAria2Cancelled(lastError)) {
+          throw lastError;
+        }
         if (HlsDownloader.is403(lastError)) {
           // 403 有两种成因：CDN 按指纹拦原生（走 WebView 能过），或者请求太密被限速/风控（等一会儿才行）。
           // 页面还活着 → 立刻改走 WebView；页面已经关了（WebView 兜底不可用）→ 只能退避重试。

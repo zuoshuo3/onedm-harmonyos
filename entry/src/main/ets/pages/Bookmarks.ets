@@ -118,7 +118,7 @@ export struct Bookmarks {
     pencil.fontColor([Color.White]);
     pencil.fontSize(22);
     const del: DeleteIconOptions = {
-      backgroundColor: '#FF0000',
+      backgroundColor: Theme.dangerText(),
       iconColor: Color.White,
       onAction: () => {
         this.deleteBookmark(b);
@@ -164,7 +164,7 @@ export struct Bookmarks {
           promptAction.showToast({
             message: failed > 0 ? `书签删除成功 ${done} 条，失败 ${failed} 条` : '书签已清空'
           });
-        })/* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundEffect(Theme.glassEffect())
+        })/* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.dangerText()).backgroundEffect(Theme.glassEffect())
       }.padding({ left: 16, right: 16, top: 56, bottom: 12 }).width('100%')
 
       // r309：搜索框（与历史页同款，输入即实时过滤）
@@ -212,7 +212,7 @@ export struct Bookmarks {
         Button('删除').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).onClick(async () => {
               await BookmarkStore.getInstance().removeBookmarklet(item.name);
               await this.reload();
-            })/* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundEffect(Theme.glassEffect())}.padding({ left: 16, right: 16, bottom: 8 })
+            })/* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.dangerText()).backgroundEffect(Theme.glassEffect())}.padding({ left: 16, right: 16, bottom: 8 })
         })
       }
 
@@ -229,15 +229,15 @@ export struct Bookmarks {
           })
         Column({ space: 12 }) {
           Text('编辑书签').fontSize(18).fontWeight(FontWeight.Bold).fontColor(Theme.text()).width('100%').textAlign(TextAlign.Start)
-          TextInput({ placeholder: '标题', text: this.editTitle }).backgroundColor(Theme.inputBg())
+          TextInput({ placeholder: '标题', text: this.editTitle }).backgroundColor(Theme.inputBg()).border({ width: 1, color: Theme.controlBorder() }) /* r1002 输入框描边 */
             .onChange((v: string) => {
               this.editTitle = v;
             })
-          TextInput({ placeholder: '地址', text: this.editUrl }).backgroundColor(Theme.inputBg())
+          TextInput({ placeholder: '地址', text: this.editUrl }).backgroundColor(Theme.inputBg()).border({ width: 1, color: Theme.controlBorder() }) /* r1002 输入框描边 */
             .onChange((v: string) => {
               this.editUrl = v;
             })
-          TextInput({ placeholder: '文件夹（空 = 默认）', text: this.editFolder }).backgroundColor(Theme.inputBg())
+          TextInput({ placeholder: '文件夹（空 = 默认）', text: this.editFolder }).backgroundColor(Theme.inputBg()).border({ width: 1, color: Theme.controlBorder() }) /* r1002 输入框描边 */
             .onChange((v: string) => {
               this.editFolder = v;
             })

@@ -123,6 +123,8 @@ export class ServerParseFallback {
     }
     const cf: ParseServerEndpoint =
       mk('cf', SettingsStore.DEFAULT_PARSE_SERVER_URL);
+    const gcore: ParseServerEndpoint =
+      mk('gcore', 'https://wxsph-zuoshuo3.gcorecdn.com');
     const wisp: ParseServerEndpoint =
       mk('wisp', 'https://onedm-parse.wispbyte.app');
     const helio: ParseServerEndpoint =
@@ -133,7 +135,7 @@ export class ServerParseFallback {
     if (platformKey === 'bilibili') {
       return [wisp, helio, altare];
     }
-    return [cf, wisp, helio, altare];
+    return [cf, gcore, wisp, helio, altare];
   }
 
   /** r947：解析服务器是否已配置（清空地址即停用，竞速层据此决定
@@ -267,7 +269,9 @@ export class ServerParseFallback {
   /** r958 下载中转地址：设置开启且大小已知 ≤200MB 时把直链改走
    * 服务器 /relay（带令牌头由调用方合并）；否则返回空串走直连。
    * 大文件/直播/大小未知不走中转，避免吃服务器流量。 */
-  static relayUrlFor(url: string, sizeBytes: number): string {
+  static relayUrlFor(url: string, sizeBytes: number, referer: string = ''): string {
+    // r972：用户定全部下载不走中转（解析竞速保留），一律直连。
+    return '';
     const settings: SettingsStore = SettingsStore.getInstance();
     if (!settings.relayDownload || !url.startsWith('https://') ||
       sizeBytes <= 0 || sizeBytes > 200 * 1024 * 1024) {
@@ -277,7 +281,9 @@ export class ServerParseFallback {
     if (base.length === 0 || settings.wxsphServerToken.trim().length === 0) {
       return '';
     }
-    return `${base}/relay?u=${encodeURIComponent(url)}`;
+    const ref: string = referer.startsWith('https://') ?
+      `&r=${encodeURIComponent(referer)}` : '';
+    return `${base}/relay?u=${encodeURIComponent(url)}${ref}`;
   }
 
   static relayHeaders(existingJson: string): string {

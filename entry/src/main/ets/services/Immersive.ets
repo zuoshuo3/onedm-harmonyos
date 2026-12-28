@@ -26,7 +26,7 @@ export class Immersive {
   static statusBarHeightVp: number = 0;
   /** 导航栏/手势条高度（vp）：沉浸式开时各页面根部要留出的底部空白；普通布局或量不到时为 0 */
   static navBarHeightVp: number = 0;
-  /** 底部两个候选类型各自量到的高度（vp），供关于页诊断显示；不支持的类型量出来是 0 */
+  /** 底部两个候选类型各自量到的高度（vp），不支持的类型量出来是 0 */
   static navSystemVp: number = 0;
   static navIndicatorVp: number = 0;
   /** 底部实际采用的来源：'导航指示' | '三键栏' | '兜底28' | '无' */

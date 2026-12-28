@@ -68,6 +68,10 @@ export interface SniffSiteParser {
   embeddedVar: string;
   titlePath: string;
   titleRegex: string;
+  // r965：候选签名绑解析方 IP（如 Dailymotion 主清单）时本地优先
+  preferLocal: boolean;
+  // r967：分享短链先跟跳到真实地址再匹配（如 Reddit /r/x/s/xxx）
+  resolveFirst: boolean;
   candidates: SniffSiteCandidateRule[];
 }
 
@@ -464,7 +468,12 @@ export class SniffRuleManager {
             } else {
               sawCandidate = true;
               logInfo(`嗅探规则远程候选 v${remote.version}（源 ${result.source}，${result.costMs}ms）`);
-              if (remote.version <= this.rules.version) {
+              // r966：同版本但内容不同也采用——旧版校验器不认识的新字段
+              // （如 preferLocal）会在缓存重序列化时被丢掉，同版本永不
+              // 刷新则新字段永远到不了新版 App；校验已全量通过，采用安全
+              if (remote.version < this.rules.version ||
+                (remote.version === this.rules.version &&
+                  JSON.stringify(remote) === JSON.stringify(this.rules))) {
                 logInfo(`嗅探规则候选 v${remote.version} 不高于当前 v${this.rules.version}，忽略（源 ${result.source}）`);
               } else if (!this.writeCacheSync(JSON.stringify(remote))) {
                 // 先落沙箱再热切换：写失败不切换内存
@@ -967,7 +976,9 @@ export class SniffRuleManager {
         fetchUrlTemplate: fetchUrlTemplate, fetchHeaders: fetchHeaders,
         refererTemplate: refererTemplate, extractType: extractType,
         embeddedVar: embeddedVar, titlePath: titlePath,
-        titleRegex: titleRegex, candidates: candidates
+        titleRegex: titleRegex,
+        preferLocal: rec['preferLocal'] === true,
+        resolveFirst: rec['resolveFirst'] === true, candidates: candidates
       });
     }
     return out;

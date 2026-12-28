@@ -21,7 +21,7 @@ export class NavStore {
   }
 
   /** 打开一个目标页；param 是给目标页的参数对象（如 { taskId }），不需要可省略 */
-  private static settingsPages: string[] = ['About', 'Logs', 'Aria2Settings', 'DriveBrowser', 'ManualFilters',
+  private static settingsPages: string[] = ['Licenses', 'Logs', 'Aria2Settings', 'DriveBrowser', 'ManualFilters',
     'Passwords', 'SchedulerPage', 'SiteSettingsList', 'UrlAppMapping',
     'SettingsDownload', 'SettingsBrowser', 'SettingsEngine', 'SettingsLanguage', 'SettingsAppearance']; // r863 五子页统一压栈
 

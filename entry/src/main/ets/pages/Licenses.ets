@@ -3,7 +3,7 @@
  * 本应用内置的开源组件声明：aria2（下载引擎，GPL-2.0-or-later）与
  * FFmpeg 7.1.1（媒体转封装，LGPL 裁剪静态构建）。公开发布/分发前需有此页
  * 满足许可的署名与源码提供义务；自用无影响。
- * 挂载方式与 About/Logs 同款：HdsNavigation 目标页，标题栏由宿主提供、
+ * 挂载方式与 Logs 同款：HdsNavigation 目标页，标题栏由宿主提供、
  * 返回走导航栈原生返回（侧滑），本页不带返回按钮。
  */
 import { Theme } from '../services/Theme';
@@ -18,7 +18,7 @@ export struct Licenses {
     Column() {
       Scroll(PageScrollers.licenses) {
         Column() {
-          // 栏高占位（topInsetVp + 56，同 About：宿主标题栏渐变模糊、内容从 y=0 铺起）
+          // 栏高占位（topInsetVp + 56，宿主标题栏渐变模糊、内容从 y=0 铺起）
           Column().width('100%').height(this.topInsetVp + 56)
           Text('本应用使用了以下开源组件，特此声明并致谢。').fontSize(14).fontColor(Theme.text())
 

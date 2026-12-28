@@ -26,8 +26,9 @@ import { GlassDialog } from '../components/GlassDialog';
 import { FileLister, ListedFile, FileKind, FileKindCounts } from '../utils/FileLister';
 import { DownloadEngine } from '../services/DownloadEngine';
 import { MediaHelper, SavePickerItem } from '../services/MediaHelper';
+import { PublicDownloadDir } from '../services/PublicDownloadDir';
 import { SettingsStore } from '../services/SettingsStore';
-import { formatSize, maskUrlPassword } from '../utils/UrlUtils';
+import { formatSize, maskUrlPassword, sanitizeFileName } from '../utils/UrlUtils';
 import { logInfo, logWarn } from '../utils/Logger';
 import { UiActivity } from '../utils/UiActivity';
 import { calcMenuWidth } from '../utils/MenuWidth';
@@ -1102,7 +1103,12 @@ export struct FileListView {
         return t.url;
       }
     }
-    const sameName = tasks.filter((t) => t.fileName === file.name);
+    const sameName = tasks.filter((t) => (t.fileName === file.name ||
+      sanitizeFileName(t.fileName) === file.name) &&
+      ((t.totalSize > 0 && t.totalSize === file.size) ||
+        (t.downloadedSize > 0 && t.downloadedSize === file.size) ||
+        (t.totalSize <= 0 && t.downloadedSize <= 0 &&
+          t.fileName === file.name)));
     return sameName.length === 1 ? sameName[0].url : '';
   }
 
@@ -1143,9 +1149,79 @@ export struct FileListView {
     return undefined;
   }
 
+  /** r1013：沙箱下载白名单——只认 filesDir/downloads、downloads_alt
+   * 及其子目录，或保底时 filesDir 直属文件；拒绝 .. 段，防快照污染/
+   * 符号链接把内部数据带进删除。 */
+  private isSandboxDownloadPath(path: string): boolean {
+    if (path.split('/').includes('..')) {
+      return false;
+    }
+    try {
+      const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+      const filesDir: string = ctx.filesDir;
+      if (path.startsWith(`${filesDir}/downloads/`) ||
+        path.startsWith(`${filesDir}/downloads_alt/`)) {
+        return true;
+      }
+      const parent: string = path.substring(0, path.lastIndexOf('/'));
+      return parent === filesDir;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  /** r1013：双根同相对路径+同大小的另一份（去重展示只露一份，
+   * 删展示份后另一份会冒回来），相册映射与删除都带上。 */
+  private counterpartPathsForDelete(path: string): string[] {
+    const out: string[] = [];
+    try {
+      const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+      const pub: string = PublicDownloadDir.resolveDir();
+      const roots: string[] = [];
+      if (pub.length > 0) {
+        roots.push(pub);
+      }
+      roots.push(`${ctx.filesDir}/downloads`);
+      roots.push(`${ctx.filesDir}/downloads_alt`);
+      let rel: string = '';
+      for (const root of roots) {
+        if (path.startsWith(`${root}/`)) {
+          rel = path.substring(root.length + 1);
+          break;
+        }
+      }
+      if (rel.length === 0 || rel.split('/').includes('..')) {
+        return out;
+      }
+      const size: number = fs.statSync(path).size;
+      for (const root of roots) {
+        const cand: string = `${root}/${rel}`;
+        if (cand === path) {
+          continue;
+        }
+        try {
+          const st = fs.statSync(cand);
+          if (st.isFile() && st.size === size) {
+            out.push(cand);
+          }
+        } catch (e) {
+          // 另一根没有同份，正常
+        }
+      }
+    } catch (e) {
+      // 探测失败只删展示份
+    }
+    return out;
+  }
+
   /** r946：任务全部已知路径（展示路径+filePath+产物记录），相册映射任一键命中即删 */
   private knownPathsForDelete(path: string): string[] {
     const out: string[] = [path];
+    for (const cp of this.counterpartPathsForDelete(path)) {
+      if (!out.includes(cp)) {
+        out.push(cp);
+      }
+    }
     const task = this.taskForDeletePath(path);
     if (task) {
       if (task.filePath.length > 0 && !out.includes(task.filePath)) {
@@ -1510,7 +1586,7 @@ export struct FileListView {
       // 文件、走现有多选删除确认入口 openDeleteSelectedConfirm → deleteSelected
       // 全流程（任务文件引擎删 + 相册同步、散文件回收站/删除 + 相册同步，确认弹窗
       // 即 r333 的取消/删除双按钮款）；长按菜单只在非多选时弹出，不会冲掉进行中的多选。
-      Button('删除').width('100%').height(42).fontSize(16).fontColor(Color.Red)
+      Button('删除').width('100%').height(42).fontSize(16).fontColor(Theme.dangerText())
         .backgroundColor(Color.Transparent).borderRadius(0).border({ width: { bottom: 0.5 }, color: 'rgba(128,128,128,0.18)' }).onClick(() => {
           this.menuController?.close();
           // r751：单文件删除走独立待删快照，不覆盖多选集
@@ -1572,7 +1648,7 @@ export struct FileListView {
         Text('文件信息').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text())
         Text('文件名').fontSize(14).fontColor(Theme.muted())
         TextInput({ text: this.configFileName }).height(44).borderRadius(12).padding({ left: 12, right: 12 })
-          .backgroundColor(Theme.inputBg()).fontColor(Theme.text())
+          .backgroundColor(Theme.inputBg()).border({ width: 1, color: Theme.controlBorder() }) /* r1002 输入框描边 */.fontColor(Theme.text())
           .onChange((v: string) => {
             this.configFileName = v;
           })
@@ -1599,7 +1675,7 @@ export struct FileListView {
       }.alignItems(HorizontalAlign.Start).width('100%')
         .padding(12).backgroundColor(Theme.rowBg()).borderRadius(16)
       Button('立即下载').width('100%').height(48).borderRadius(24).fontSize(16)
-        .backgroundColor('#007AFF').fontColor(Color.White)
+        .backgroundColor(Theme.primaryBlue()).fontColor(Color.White) /* r1002 主钮图五蓝 */
         .onClick(() => {
           this.confirmDownloadConfig();
         })
@@ -1722,7 +1798,7 @@ export struct FileListView {
             this.confirmController?.close();
           })
         Button('删除').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).layoutWeight(1).height(48).borderRadius(24).fontSize(15)
-          /* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.dialogBtnBg()) /* r821 弹窗按钮白底 */.fontColor(Color.Red)
+          /* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.dialogBtnBg()) /* r821 弹窗按钮白底 */.fontColor(Theme.dangerText())
           .onClick(() => {
             const paths: string[] = this.pendingDeletePaths.slice();
             const batch: boolean = this.pendingDeleteBatch;
@@ -1869,7 +1945,8 @@ export struct FileListView {
           logWarn(`文件页删除任务失败 path=${p}: ${(e as Error).message || ''}`);
         }
       } else {
-        // 散文件移系统回收站（可恢复）；失败计失败保留，不降级永久删除。
+        // 散文件：公共目录移系统回收站（可恢复），沙箱直接 unlink
+        // （r1013）；失败计失败保留，不降级永久删除。
         // 目标已不存在（临时文件已被清理/外部删除，列表是旧快照）按
         // 已删除处理并靠下方 refresh 刷新列表，不报错不计失败。
         let exists: boolean = true;
@@ -1884,7 +1961,24 @@ export struct FileListView {
           logInfo(`文件页删除目标已不存在，按已删除处理 path=${p}`);
         } else {
           try {
-            await fileManagerService.deleteToTrash(MediaHelper.toDocumentUri(p));
+            // r1013：沙箱下载文件是 App 自己的，系统回收站不认沙箱
+            // 路径（Parameter error），用户已确认删除直接 unlink；
+            // 公共目录散文件继续走回收站可恢复。双根同份一并删，
+            // 防删展示份后另一份冒回来。白名单外/非普通文件不删。
+            const targets: string[] = [p].concat(this.counterpartPathsForDelete(p));
+            for (const target of targets) {
+              if (!fs.statSync(target).isFile()) {
+                throw new Error(`not a regular file: ${target}`);
+              }
+              if (this.isSandboxDownloadPath(target)) {
+                fs.unlinkSync(target);
+                logInfo(`[r1013] 文件页沙箱散文件直接删除 path=${target}`);
+              } else if (target.startsWith('/data/storage/')) {
+                throw new Error(`sandbox path outside download whitelist: ${target}`);
+              } else {
+                await fileManagerService.deleteToTrash(MediaHelper.toDocumentUri(target));
+              }
+            }
             deleted++;
           deletedPaths.push(p);
           } catch (e) {
@@ -2104,7 +2198,7 @@ export struct FileListView {
       this.swipeCircleButton('#007AFF', $r('sys.symbol.info_circle_fill'), () => {
         this.openDetailsDialog(file);
       })
-      this.swipeCircleButton('#FF0000', $r('sys.symbol.trash_fill'), () => {
+      this.swipeCircleButton(Theme.dangerText(), $r('sys.symbol.trash_fill'), () => {
         this.openDeleteSelectedConfirm([file.path]);
       })
     }.height('100%').alignItems(VerticalAlign.Center).padding({ left: 16, right: 8 })

@@ -34,7 +34,7 @@ export struct CapturedLinks {
         })/* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundEffect(Theme.glassEffect())
         Button('清空').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40).borderRadius(20).onClick(() => {
           this.clearAll();
-        })/* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundEffect(Theme.glassEffect())}.padding({ left: 16, right: 16, top: 56, bottom: 12 })
+        })/* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.dangerText()).backgroundEffect(Theme.glassEffect())}.padding({ left: 16, right: 16, top: 56, bottom: 12 })
 
       if (this.links.length === 0) {
         Text('还没有捕获到视频链接。去浏览器打开一个视频页面，播放后嗅探到的地址会出现在这里。')
@@ -69,7 +69,7 @@ export struct CapturedLinks {
                   })/* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.text()).backgroundEffect(Theme.glassEffect())
         Button('删除').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).onClick(() => {
                     this.removeOne(link.url);
-                  })/* r819 内容区假挂载删，统一玻璃回落 */
+                  })/* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.dangerText()) /* r1002 删除红字 */
                 }.padding({ top: 4 })
               }
               .padding(12)

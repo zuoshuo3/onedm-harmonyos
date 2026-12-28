@@ -128,7 +128,7 @@ export struct SiteSettingsList {
                     AppStorage.setOrCreate('siteSettingsChangedTick', Date.now());
                     await this.reload();
                   })
-                  .systemMaterial(Theme.material())
+                  .backgroundColor(Theme.glass()).fontColor(Theme.dangerText()) /* r1002 删除红字 */
               }.width('100%').padding({ top: 4 })
             }
             .width('100%')
@@ -500,7 +500,7 @@ struct SiteSettingsEditDialog {
             .fontSize(15)
             .fontColor(Theme.text())
             .margin({ top: 8 })
-          TextInput({ text: this.userAgent, placeholder: '留空跟随全局' }).backgroundColor(Theme.inputBg())
+          TextInput({ text: this.userAgent, placeholder: '留空跟随全局' }).backgroundColor(Theme.inputBg()).border({ width: 1, color: Theme.controlBorder() }) /* r1002 输入框描边 */
             .width('100%')
             .height(40)
             .fontSize(14)

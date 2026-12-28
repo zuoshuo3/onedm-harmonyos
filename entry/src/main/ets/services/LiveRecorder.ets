@@ -69,6 +69,7 @@ export class LiveRecorder {
   /** 请求停止录制（保留已录成品，按完成收尾）。 */
   static requestStop(taskId: string): void {
     LiveRecorder.stopFlags.add(taskId);
+    HttpClient.destroyByTask(taskId);
     logInfo(`直播录制停止请求 task=${taskId.substring(0, 8)}`);
   }
 
@@ -442,12 +443,12 @@ export class LiveRecorder {
       let playlistUrl: string = task.url;
       let text: string = task.playlistText;
       if (!text.includes('#EXTM3U')) {
-        text = await HttpClient.fetchText(task.url, LiveRecorder.headers(task));
+        text = await HttpClient.fetchText(task.url, LiveRecorder.headers(task), task.id);
       }
       const variant: string = LiveRecorder.masterVariantUrl(text, task.url);
       if (variant.length > 0) {
         playlistUrl = variant;
-        text = await HttpClient.fetchText(variant, LiveRecorder.headers(task));
+        text = await HttpClient.fetchText(variant, LiveRecorder.headers(task), task.id);
       }
       if (!LiveRecorder.isSupportedLivePlaylist(text)) {
         logInfo(`直播判定: 非直播清单（有ENDLIST/加密/复杂清单），走点播引擎 ${task.fileName}`);
@@ -456,6 +457,7 @@ export class LiveRecorder {
       logInfo(`直播判定: HLS 直播录制 ${task.fileName} 清单=${playlistUrl.substring(0, 80)}`);
       return playlistUrl;
     } catch (e) {
+      if (HttpClient.isNativeCancelled(e as Error)) { throw e as Error; }
       logWarn(`直播判定探测失败，走点播引擎: ${(e as Error).message}`);
       return '';
     }
@@ -497,7 +499,7 @@ export class LiveRecorder {
         let parsed: LivePlaylist | null = null;
         try {
           const text: string = await HttpClient.fetchText(playlistUrl,
-            LiveRecorder.headers(task));
+            LiveRecorder.headers(task), task.id);
           if (totalSegments > 0 && !LiveRecorder.isSupportedLivePlaylist(text) &&
             !text.includes('#EXT-X-ENDLIST')) {
             endReason = '清单格式变化（加密/复杂清单），保留已录';
@@ -533,7 +535,7 @@ export class LiveRecorder {
           }
           try {
             const resp: RawHttpResponse = await HttpClient.fetchRaw(seg.uri, 'GET',
-              LiveRecorder.headers(task));
+              LiveRecorder.headers(task), '', -1, task.id);
             if (LiveRecorder.stopFlags.has(task.id) || task.isCanceled) {
               break; // r783：拉片途中收到停录，丢弃该片不写盘
             }
@@ -705,6 +707,7 @@ export class LiveRecorder {
             { connect: 15000, read: 86400000 }, // r934 readTimeout整段上限，直播24h
             {
               resumeFrom: 0,
+              taskId: task.id,
               liveStream: true,
               appendFrom: task.downloadedSize,
               stripFlvHeader: task.downloadedSize > 13

@@ -96,6 +96,117 @@ export class ShareParseSession {
    * 其余平台（YouTube 等）直接本地分流，行为不变。视频号不在本
    * 会话分流内，其竞速在 WeixinChannelsShare.resolve。
    */
+  /** r964：多路竞速取首个有候选结果，全空返回 null */
+  private static async firstCandidate(
+    lanes: Promise<ShareParseResult | null>[]):
+    Promise<ShareParseResult | null> {
+    return await new Promise<ShareParseResult | null>(
+      (resolve: (v: ShareParseResult | null) => void) => {
+        let settled: boolean = false;
+        let done: number = 0;
+        for (const lane of lanes) {
+          lane.then((r: ShareParseResult | null) => {
+            if (settled) {
+              return;
+            }
+            if (r !== null && r.candidates.length > 0) {
+              settled = true;
+              resolve(r);
+              return;
+            }
+            done++;
+            if (done >= lanes.length) {
+              settled = true;
+              resolve(null);
+            }
+          }).catch(() => {
+            if (settled) {
+              return;
+            }
+            done++;
+            if (done >= lanes.length) {
+              settled = true;
+              resolve(null);
+            }
+          });
+        }
+        if (lanes.length === 0) {
+          resolve(null);
+        }
+      });
+  }
+
+  /** r965：本地优先竞速——本地有候选直接用；服务器先到扣住最多
+   * 2.5 秒等本地，本地失败/超时才放行服务器结果 */
+  private static async localPreferredCandidate(
+    serverLanes: Promise<ShareParseResult | null>[],
+    localLane: Promise<ShareParseResult | null>):
+    Promise<ShareParseResult | null> {
+    return await new Promise<ShareParseResult | null>(
+      (resolve: (v: ShareParseResult | null) => void) => {
+        let settled: boolean = false;
+        let held: ShareParseResult | null = null;
+        let localDone: boolean = false;
+        let serverDone: number = 0;
+        const finish = (r: ShareParseResult | null): void => {
+          if (!settled) {
+            settled = true;
+            resolve(r);
+          }
+        };
+        const timer: number = setTimeout(() => {
+          // 只放行已扣住的服务器结果；本地还没回来且无服务器
+          // 结果时继续等本地，不误杀
+          if (held !== null) {
+            finish(held);
+          }
+        }, 2500);
+        localLane.then((r: ShareParseResult | null) => {
+          localDone = true;
+          clearTimeout(timer);
+          if (r !== null && r.candidates.length > 0) {
+            logInfo('[r965] site-rule local preferred win');
+            finish(r);
+          } else {
+            finish(held);
+          }
+        }).catch(() => {
+          localDone = true;
+          clearTimeout(timer);
+          finish(held);
+        });
+        for (const lane of serverLanes) {
+          lane.then((r: ShareParseResult | null) => {
+            if (r !== null && r.candidates.length > 0 && held === null) {
+              held = r;
+              if (localDone) {
+                clearTimeout(timer);
+                finish(held);
+              }
+            } else {
+              serverDone++;
+              if (serverDone >= serverLanes.length && held === null &&
+                localDone) {
+                clearTimeout(timer);
+                finish(null);
+              }
+            }
+          }).catch(() => {
+            serverDone++;
+            if (serverDone >= serverLanes.length && held === null &&
+              localDone) {
+              clearTimeout(timer);
+              finish(null);
+            }
+          });
+        }
+        if (serverLanes.length === 0) {
+          // 无服务器只等本地（timer 到期 held 为空不误杀：本地
+          // 完成时会 clearTimeout 并 finish）
+        }
+      });
+  }
+
   async parse(text: string): Promise<ShareParseResult> {
     let url: string = ShareParser.extractShareUrl(text);
     const platform: string = url.length > 0 ? ShareParser.detectPlatform(url) : '';
@@ -115,12 +226,39 @@ export class ShareParseSession {
       // 无规则命中时当场刷新云端规则（10 分钟节流）再试，云端刚适配
       // 的新站不用更新软件、不用等 6 小时检查。规则失败落原通用流程。
       if (url.length > 0) {
-        let ruled: ShareParseResult | null =
-          await GenericSiteParser.tryParse(url);
-        if (ruled === null && !GenericSiteParser.hasRule(url)) {
+        // r964：专用规则站服务器四台与本地规则并行竞速（同平台口径）；
+        // 无专用规则时先刷新云端规则再判，云端刚适配的新站当场生效
+        let ruleName: string = GenericSiteParser.specificRuleName(url);
+        if (ruleName.length === 0) {
           await SniffRuleManager.getInstance().refreshForParse();
-          ruled = await GenericSiteParser.tryParse(url);
+          ruleName = GenericSiteParser.specificRuleName(url);
         }
+        if (ruleName.length > 0) {
+          const endpoints: ParseServerEndpoint[] =
+            ServerParseFallback.endpointsFor('generic');
+          const lanes: Promise<ShareParseResult | null>[] = [];
+          for (const ep of endpoints) {
+            lanes.push(ServerParseFallback.tryResolve(url, 'generic', ep));
+          }
+          const localLane: Promise<ShareParseResult | null> =
+            GenericSiteParser.tryParse(url);
+          // r965：签名绑解析方 IP 的规则站（Dailymotion 主清单 sec
+          // 绑服务器 IP，手机下载 403）本地候选优先，服务器先到
+          // 扣住等本地短窗口；其余规则站照旧先到先赢
+          const ruled: ShareParseResult | null =
+            GenericSiteParser.specificRulePreferLocal(url) ?
+              await ShareParseSession.localPreferredCandidate(lanes, localLane) :
+              await ShareParseSession.firstCandidate([...lanes, localLane]);
+          if (ruled !== null) {
+            logInfo(`[r964] site-rule race win name=${ruleName} ` +
+              `candidates=${ruled.candidates.length}`);
+            return ruled;
+          }
+          throw new Error(`${ruleName}解析失败：没有可下载的媒体` +
+            '（可能需登录、私有视频或受 DRM 保护）');
+        }
+        const ruled: ShareParseResult | null =
+          await GenericSiteParser.tryParse(url);
         if (ruled !== null) {
           return ruled;
         }

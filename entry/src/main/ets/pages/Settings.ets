@@ -145,6 +145,8 @@ export struct Settings {
   private themePending: boolean = false;
   private adblockSavePending: boolean = false;
   private effectGeneration: number = 0;
+  /** r1005：设置保存串行链（快速来回拨开关不丢最后一档） */
+  private saveChain: Promise<void> = Promise.resolve();
   /** r751：下载目录大小进下载子菜单才统计（不在首次渲染同步扫盘） */
   private downloadDirSizeLoaded: boolean = false;
   /** r751：保存失败提示节流（间隔内只记日志） */
@@ -433,7 +435,7 @@ export struct Settings {
    * 本来就会弹页：onTouch 把 subMenu 置空后，系统照样 router.back()。只有 onBackPress
    * 返回 true 才能把这次返回消费掉、阻止弹页。二级菜单里回主菜单，主菜单里放行默认返回。 */
   /** 子菜单变化统一转场：进子页自右滑入、回主菜单自左滑入。
-   * 与压栈子页（Aria2/定时/Drive/密码/站点/映射/日志/关于等走
+   * 与压栈子页（Aria2/定时/Drive/密码/站点/映射/日志/开源许可等走
    * HdsNavigation 系统转场，真机视频逐帧测得约 320ms）统一时长：
    * 此前页内子菜单（更多下载/语言/外观/搜索引擎/更多浏览器）260ms
    * 明显快一档，用户反馈速度不统一。先统一 320ms 后用户仍觉不一致：
@@ -565,14 +567,14 @@ export struct Settings {
             })
           }.padding({ left: 16, right: 16, top: 8, bottom: 8 })
           .backgroundColor(Theme.surface()).borderRadius(12)
-          // ---- 其他：日志 + 关于（版本更新按钮已删；r232：关于页之前没入口，versionCode 看不到，补上） ----
+          // ---- 其他：日志 + 开源许可（关于按钮已删，改直达开源许可页） ----
           this.groupTitle('其他')
           Row({ space: 8 }) {
             Button('日志').border({ width: 1, color: Theme.controlBorder() }).height(40).borderRadius(20).padding({ left: 18, right: 18 }).fontSize(13).onClick(() => {
               NavStore.push('Logs');
             })/* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.text())
-            Button('关于').border({ width: 1, color: Theme.controlBorder() }).height(40).borderRadius(20).padding({ left: 18, right: 18 }).fontSize(13).onClick(() => {
-              NavStore.push('About');
+            Button('开源许可').border({ width: 1, color: Theme.controlBorder() }).height(40).borderRadius(20).padding({ left: 18, right: 18 }).fontSize(13).onClick(() => {
+              NavStore.push('Licenses');
             })/* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.text())
             Button('交流群').border({ width: 1, color: Theme.controlBorder() }).height(40).borderRadius(20).padding({ left: 18, right: 18 }).fontSize(13).onClick(async () => {
               // r870：复制群号（不跳 QQ，避免假按钮/无 scheme 保障）
@@ -653,9 +655,6 @@ export struct Settings {
             this.backgroundKeepAlive = v;
           })
           Text('保存与整理').fontSize(15).fontWeight(FontWeight.Bold).fontColor(Theme.text()).padding({ top: 12, bottom: 4 }) // r873
-          Text('下载位置').fontSize(15).fontColor(Theme.text())
-          Text('系统“下载”目录（文件管理器“下载”里直接可见）').fontSize(15).fontColor(Theme.text())
-          Text('下载文件保存在系统 Download/OneDM（文件管理只显示一份），视频和图片同时登记到系统相册').fontSize(12).fontColor(Theme.muted())
           // r491：下载后按类型分类（只作用于新完成的文件，历史文件不搬动）
           this.toggleRow('下载后按类型分类（移入 视频/图片/音频/文档/压缩包/其他 子文件夹）', this.categorizeByType, (v: boolean) => {
             this.categorizeByType = v;
@@ -689,7 +688,7 @@ export struct Settings {
           })
           if (this.globalLimitOn) {
             Text('全局限速（KB/s）').fontSize(15).fontColor(Theme.text())
-            TextInput({ text: this.globalLimitText, placeholder: '1024' }).backgroundColor(Theme.inputBg()).height(44).borderRadius(22).padding({ left: 16, right: 16 })
+            TextInput({ text: this.globalLimitText, placeholder: '1024' }).backgroundColor(Theme.inputBg()).border({ width: 1, color: Theme.controlBorder() }) /* r1002 输入框描边 */.height(44).borderRadius(22).padding({ left: 16, right: 16 })
               .type(InputType.Number)
               .onChange((value: string) => {
                 this.globalLimitText = value;
@@ -706,7 +705,7 @@ export struct Settings {
           .width('100%').textAlign(TextAlign.Center).padding({ top: 20, bottom: 8 })
         Column() {
           Text('附加嗅探文件类型（逗号分隔，如 mp3,flac,zip）').fontSize(15).fontColor(Theme.text())
-          TextInput({ text: this.sniffExtraTypes, placeholder: 'mp3,flac,zip' }).backgroundColor(Theme.inputBg()).height(44).borderRadius(22).padding({ left: 16, right: 16 })
+          TextInput({ text: this.sniffExtraTypes, placeholder: 'mp3,flac,zip' }).backgroundColor(Theme.inputBg()).border({ width: 1, color: Theme.controlBorder() }) /* r1002 输入框描边 */.height(44).borderRadius(22).padding({ left: 16, right: 16 })
             .onChange((value: string) => {
               this.sniffExtraTypes = value;
             })
@@ -788,7 +787,7 @@ export struct Settings {
             this.networkSwitchReconnect = v;
           })
           Text('自动重试次数（0=不重试，-1=无限）').fontSize(15).fontColor(Theme.text())
-          TextInput({ text: this.retryCountText, placeholder: '3' }).backgroundColor(Theme.inputBg()).height(44).borderRadius(22).padding({ left: 16, right: 16 })
+          TextInput({ text: this.retryCountText, placeholder: '3' }).backgroundColor(Theme.inputBg()).border({ width: 1, color: Theme.controlBorder() }) /* r1002 输入框描边 */.height(44).borderRadius(22).padding({ left: 16, right: 16 })
             .onChange((value: string) => {
               this.retryCountText = value;
             })
@@ -799,7 +798,7 @@ export struct Settings {
             })
             .onBlur(() => { this.retryCount = this.normalizeInteger(this.retryCountText, -1, 100, 3); this.retryCountText = this.retryCount.toString(); this.autoSave(); })
           Text('重试间隔（秒）').fontSize(15).fontColor(Theme.text())
-          TextInput({ text: this.retryIntervalText, placeholder: '5' }).backgroundColor(Theme.inputBg()).height(44).borderRadius(22).padding({ left: 16, right: 16 })
+          TextInput({ text: this.retryIntervalText, placeholder: '5' }).backgroundColor(Theme.inputBg()).border({ width: 1, color: Theme.controlBorder() }) /* r1002 输入框描边 */.height(44).borderRadius(22).padding({ left: 16, right: 16 })
             .onChange((value: string) => {
               this.retryIntervalText = value;
             })
@@ -810,7 +809,7 @@ export struct Settings {
             })
             .onBlur(() => { this.retryIntervalSec = this.normalizeInteger(this.retryIntervalText, 0, 3600, 5); this.retryIntervalText = this.retryIntervalSec.toString(); this.autoSave(); })
           Text('下载超时（秒）').fontSize(15).fontColor(Theme.text())
-          TextInput({ text: this.timeoutText, placeholder: '30' }).backgroundColor(Theme.inputBg()).height(44).borderRadius(22).padding({ left: 16, right: 16 })
+          TextInput({ text: this.timeoutText, placeholder: '30' }).backgroundColor(Theme.inputBg()).border({ width: 1, color: Theme.controlBorder() }) /* r1002 输入框描边 */.height(44).borderRadius(22).padding({ left: 16, right: 16 })
             .onChange((value: string) => {
               this.timeoutText = value;
             })
@@ -821,7 +820,7 @@ export struct Settings {
             })
             .onBlur(() => { this.downloadTimeoutSec = this.normalizeInteger(this.timeoutText, 1, 3600, 30); this.timeoutText = this.downloadTimeoutSec.toString(); this.autoSave(); })
           Text('N 天后自动删除旧下载记录（0 = 不删）').fontSize(15).fontColor(Theme.text())
-          TextInput({ text: this.deleteDaysText, placeholder: '0' }).backgroundColor(Theme.inputBg()).height(44).borderRadius(22).padding({ left: 16, right: 16 })
+          TextInput({ text: this.deleteDaysText, placeholder: '0' }).backgroundColor(Theme.inputBg()).border({ width: 1, color: Theme.controlBorder() }) /* r1002 输入框描边 */.height(44).borderRadius(22).padding({ left: 16, right: 16 })
             .onChange((value: string) => {
               this.deleteDaysText = value;
             })
@@ -839,6 +838,7 @@ export struct Settings {
         }
         // r872 数据管理（危险区垫底，清空任务数据唯一入口由主页下沉至此）
         Text('数据管理').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text())
+          .width('100%').textAlign(TextAlign.Center).padding({ top: 20, bottom: 8 })
         Column() {
           this.groupNavRow('清空任务数据', '', () => {
             this.confirmClearTasks();
@@ -889,7 +889,7 @@ export struct Settings {
             this.searchSuggestions = v;
           })
           Text('主页地址').fontSize(15).fontColor(Theme.text())
-          TextInput({ text: this.homepageUrl }).backgroundColor(Theme.inputBg()).height(44).borderRadius(22).padding({ left: 16, right: 16 })
+          TextInput({ text: this.homepageUrl }).backgroundColor(Theme.inputBg()).border({ width: 1, color: Theme.controlBorder() }) /* r1002 输入框描边 */.height(44).borderRadius(22).padding({ left: 16, right: 16 })
             .onChange((value: string) => {
               this.homepageUrl = value;
             })
@@ -997,7 +997,7 @@ export struct Settings {
           })
           Text('自定义隐藏规则（CSS 选择器，如 .ad-banner、#popup）').fontSize(15).fontColor(Theme.text())
           Row({ space: 8 }) {
-            TextInput({ placeholder: 'CSS 选择器，如 .ad-banner', text: this.customCosmeticInput }).backgroundColor(Theme.inputBg()).height(44).borderRadius(22).padding({ left: 16, right: 16 })
+            TextInput({ placeholder: 'CSS 选择器，如 .ad-banner', text: this.customCosmeticInput }).backgroundColor(Theme.inputBg()).border({ width: 1, color: Theme.controlBorder() }) /* r1002 输入框描边 */.height(44).borderRadius(22).padding({ left: 16, right: 16 })
               .layoutWeight(1)
               .height(40)
               .onChange((value: string) => {
@@ -1017,12 +1017,12 @@ export struct Settings {
               Button('删除').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40).borderRadius(20).onClick(() => {
                 this.customCosmeticRules = this.customCosmeticRules.filter((x) => x !== rule);
                 this.autoSave();
-              })/* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.text())}.padding({ top: 4 })
+              })/* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.dangerText())}.padding({ top: 4 })
           })
           Text(`本次启动已拦截 ${this.blockedCount} 个广告请求`).fontSize(13).fontColor(Theme.muted())
           Text('白名单（这些站不拦截）').fontSize(15).fontColor(Theme.text())
           Row({ space: 8 }) {
-            TextInput({ placeholder: '域名，如 example.com', text: this.whitelistDomain }).backgroundColor(Theme.inputBg()).height(44).borderRadius(22).padding({ left: 16, right: 16 })
+            TextInput({ placeholder: '域名，如 example.com', text: this.whitelistDomain }).backgroundColor(Theme.inputBg()).border({ width: 1, color: Theme.controlBorder() }) /* r1002 输入框描边 */.height(44).borderRadius(22).padding({ left: 16, right: 16 })
               .layoutWeight(1)
               .height(40)
               .onChange((value: string) => {
@@ -1042,11 +1042,11 @@ export struct Settings {
               Button('删除').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40).borderRadius(20).onClick(() => {
                 this.whitelist = this.whitelist.filter((x) => x !== domain);
                 this.autoSave();
-              })/* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.text())}.padding({ top: 4 })
+              })/* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.dangerText())}.padding({ top: 4 })
           })
           Text('自定义拦截域名').fontSize(15).fontColor(Theme.text())
           Row({ space: 8 }) {
-            TextInput({ placeholder: '域名，如 ads.example.com', text: this.customBlockDomain }).backgroundColor(Theme.inputBg()).height(44).borderRadius(22).padding({ left: 16, right: 16 })
+            TextInput({ placeholder: '域名，如 ads.example.com', text: this.customBlockDomain }).backgroundColor(Theme.inputBg()).border({ width: 1, color: Theme.controlBorder() }) /* r1002 输入框描边 */.height(44).borderRadius(22).padding({ left: 16, right: 16 })
               .layoutWeight(1)
               .height(40)
               .onChange((value: string) => {
@@ -1066,7 +1066,7 @@ export struct Settings {
               Button('删除').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40).borderRadius(20).onClick(() => {
                 this.customBlocked = this.customBlocked.filter((x) => x !== domain);
                 this.autoSave();
-              }).systemMaterial(Theme.material())
+              }).backgroundColor(Theme.glass()).fontColor(Theme.dangerText()) /* r1002 删除红字 */
             }.padding({ top: 4 })
           })
         }.padding(12).backgroundColor(Theme.surface()).borderRadius(8).alignItems(HorizontalAlign.Start)
@@ -1076,7 +1076,7 @@ export struct Settings {
         Column() {
           Text('规则源订阅（过滤规则列表地址，如 EasyList/AdGuard 的域名规则）').fontSize(15).fontColor(Theme.text())
           Row({ space: 8 }) {
-            TextInput({ placeholder: '规则列表地址', text: this.filterSourceUrl }).backgroundColor(Theme.inputBg()).height(44).borderRadius(22).padding({ left: 16, right: 16 })
+            TextInput({ placeholder: '规则列表地址', text: this.filterSourceUrl }).backgroundColor(Theme.inputBg()).border({ width: 1, color: Theme.controlBorder() }) /* r1002 输入框描边 */.height(44).borderRadius(22).padding({ left: 16, right: 16 })
               .layoutWeight(1)
               .height(40)
               .onChange((value: string) => {
@@ -1114,7 +1114,7 @@ export struct Settings {
               Button('删除').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40).borderRadius(20).onClick(async () => {
                 await FilterSourceStore.getInstance().removeSource(src.url);
                 this.filterSources = FilterSourceStore.getInstance().getSources();
-              })/* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.text())}.padding({ top: 4 })
+              })/* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.dangerText())}.padding({ top: 4 })
           })
           Row({ space: 8 }) {
             Button('更新全部规则源').border({ width: 1, color: Theme.controlBorder() }).height(40).borderRadius(20).padding({ left: 18, right: 18 }).fontSize(13).onClick(async () => {
@@ -1127,7 +1127,7 @@ export struct Settings {
             })/* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.text())}.margin({ top: 8 })
           Text('Hosts 拦截（自己维护的拦截域名）').fontSize(15).fontColor(Theme.text())
           Row({ space: 8 }) {
-            TextInput({ placeholder: '域名，如 ads.example.com', text: this.hostsDomain }).backgroundColor(Theme.inputBg()).height(44).borderRadius(22).padding({ left: 16, right: 16 })
+            TextInput({ placeholder: '域名，如 ads.example.com', text: this.hostsDomain }).backgroundColor(Theme.inputBg()).border({ width: 1, color: Theme.controlBorder() }) /* r1002 输入框描边 */.height(44).borderRadius(22).padding({ left: 16, right: 16 })
               .layoutWeight(1)
               .onChange((value: string) => {
                 this.hostsDomain = value;
@@ -1147,7 +1147,7 @@ export struct Settings {
               Button('删除').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).height(40).borderRadius(20).fontSize(13).onClick(async () => {
                 await FilterSourceStore.getInstance().removeHostsDomain(domain);
                 this.hostsDomains = FilterSourceStore.getInstance().getHostsDomains();
-              }).systemMaterial(Theme.material())
+              }).backgroundColor(Theme.glass()).fontColor(Theme.dangerText()) /* r1002 删除红字 */
             }.padding({ top: 4 })
           })
         }.padding(12).backgroundColor(Theme.surface()).borderRadius(8).alignItems(HorizontalAlign.Start)
@@ -1484,7 +1484,7 @@ export struct Settings {
             this.confirmController?.close();
           })
         Button('删除').border({ width: 1, color: Theme.controlBorder() }).layoutWeight(1).height(48).borderRadius(24).fontSize(15)
-          /* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.dialogBtnBg()) /* r821 弹窗按钮白底 */.fontColor(Color.Red)
+          /* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.dialogBtnBg()) /* r821 弹窗按钮白底 */.fontColor(Theme.dangerText())
           .onClick(async () => {
             this.confirmController?.close();
             const engine: DownloadEngine = DownloadEngine.getInstance();
@@ -1552,7 +1552,7 @@ export struct Settings {
             this.confirmController?.close();
           })
         Button('清空').border({ width: 1, color: Theme.controlBorder() }).layoutWeight(1).height(48).borderRadius(24).fontSize(15)
-          /* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.dialogBtnBg()) /* r821 弹窗按钮白底 */.fontColor(Color.Red)
+          /* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.dialogBtnBg()) /* r821 弹窗按钮白底 */.fontColor(Theme.dangerText())
           .onClick(async () => {
             this.confirmController?.close();
             await HistoryStore.getInstance().clear();
@@ -2128,6 +2128,13 @@ export struct Settings {
   }
 
   private async saveSettings(quiet: boolean = false): Promise<void> {
+    const run: Promise<void> = this.saveChain.then(
+      (): Promise<void> => this.saveSettingsInner(quiet));
+    this.saveChain = run.then((): void => {}, (): void => {});
+    return run;
+  }
+
+  private async saveSettingsInner(quiet: boolean = false): Promise<void> {
     if (!this.baselineReady) {
       return;
     }
@@ -2145,9 +2152,14 @@ export struct Settings {
       this.isChanged(values, 'materialStrength')) {
       this.themePending = true;
     }
+    const parallelChanged: boolean = this.isChanged(values, 'maxParallelTasks');
     this.applyChanged(values);
     const s: SettingsStore = SettingsStore.getInstance();
     await s.save();
+    if (parallelChanged) {
+      // r1010：任务数调高后立即唤醒排队任务补位，调低不抢占在跑任务
+      DownloadEngine.getInstance().wakeQueueScheduling();
+    }
     this.baseline = values;
     // 自定义拦截域名独立持久化，失败不被界面副作用挡住、成功才清待办
     if (this.adblockSavePending) {

@@ -46,6 +46,8 @@ export const ERR_WEBVIEW_DETACHED: string = 'WEBVIEW_DETACHED';
 /** r717：流式下载被用户暂停/取消时抛出的错误前缀（区分于网络错误，上层据此走暂停/取消对账） */
 export const ERR_STREAM_PAUSED: string = 'STREAM_PAUSED';
 export const ERR_STREAM_CANCELED: string = 'STREAM_CANCELED';
+/** r1011：原生请求被暂停/取消/删除 destroy 时的错误前缀（不是网络失败，不走兜底重试） */
+export const ERR_NATIVE_CANCELLED: string = 'NATIVE_CANCELLED';
 
 /**
  * r717：流式下载的停止决策（每块数据到达时问一次调用方，毫秒级响应暂停/取消）。
@@ -69,6 +71,8 @@ export const ERR_STREAM_RANGE_INVALID: string = 'STREAM_RANGE_INVALID';
  * stripFlvHeader 直播段落盘（FLV 魔数校验、续段剥头）。 */
 export interface StreamToFileOptions {
   resumeFrom: number;
+  /** r1011：登记到原生请求表，暂停/取消/删除时 destroy 秒断 */
+  taskId?: string;
   ifRange?: string;
   expectedTotal?: number;
   liveStream?: boolean;
@@ -80,6 +84,7 @@ export interface StreamToFileOptions {
 
 /** r882：fetchRange 在途请求登记钩子（暂停/取消/切网时上层 destroy 秒断）。 */
 export interface FetchRangeHooks {
+  taskId?: string;
   onRequestReady?: (request: http.HttpRequest) => void;
   onRequestDone?: (request: http.HttpRequest) => void;
 }
@@ -149,6 +154,61 @@ export class HttpClient {
    * 全局超 96MB 且本流队列超 4MB 时断流续传背压（不误杀小队列流）。 */
   private static globalQueuedBytes: number = 0;
   private static activeStreams: number = 0;
+  /** r1011：原生在途请求登记表（taskId → 请求集）。暂停只掐 aria2 时，
+   * 竞速/兜底的原生请求无取消入口、只能等下完（真机拖 31 秒）；登记后
+   * destroyByTask 当场 destroy，迟到结果按 ERR_NATIVE_CANCELLED 丢弃。 */
+  private static inflightByTask: Map<string, Set<http.HttpRequest>> =
+    new Map<string, Set<http.HttpRequest>>();
+  private static cancelledRequests: Set<http.HttpRequest> = new Set<http.HttpRequest>();
+
+  static trackRequest(taskId: string, request: http.HttpRequest): void {
+    if (taskId.length === 0) { return; }
+    let set: Set<http.HttpRequest> | undefined = HttpClient.inflightByTask.get(taskId);
+    if (!set) {
+      set = new Set<http.HttpRequest>();
+      HttpClient.inflightByTask.set(taskId, set);
+    }
+    set.add(request);
+  }
+
+  static untrackRequest(taskId: string, request: http.HttpRequest): void {
+    if (taskId.length === 0) { return; }
+    const set: Set<http.HttpRequest> | undefined = HttpClient.inflightByTask.get(taskId);
+    if (set) {
+      set.delete(request);
+      if (set.size === 0) { HttpClient.inflightByTask.delete(taskId); }
+    }
+  }
+
+  /** r1011：destroy 该任务全部原生在途请求，返回条数。先摘表再 destroy，
+   * 回调重入不会把已取消请求重新登记。 */
+  static destroyByTask(taskId: string): number {
+    const set: Set<http.HttpRequest> | undefined = HttpClient.inflightByTask.get(taskId);
+    if (!set || set.size === 0) { return 0; }
+    const reqs: http.HttpRequest[] = Array.from(set);
+    HttpClient.inflightByTask.delete(taskId);
+    for (const req of reqs) {
+      HttpClient.cancelledRequests.add(req);
+      try { req.off('dataReceive'); } catch (e) { /* 忽略 */ }
+      try { req.off('dataEnd'); } catch (e) { /* 忽略 */ }
+      try { req.off('dataReceiveProgress'); } catch (e) { /* 忽略 */ }
+      try { req.off('headersReceive'); } catch (e) { /* 忽略 */ }
+      try { req.destroy(); } catch (e) { /* 已断开忽略 */ }
+    }
+    logInfo(`[r1011] 原生请求秒断: 任务 ${taskId} 在途 ${reqs.length} 条已 destroy`);
+    return reqs.length;
+  }
+
+  static isNativeCancelled(e: Object | string): boolean {
+    const msg: string = e instanceof Error ? e.message : `${e}`;
+    return msg.indexOf(ERR_NATIVE_CANCELLED) >= 0;
+  }
+
+  private static throwIfCancelled(request: http.HttpRequest): void {
+    if (HttpClient.cancelledRequests.has(request)) {
+      throw new Error(`${ERR_NATIVE_CANCELLED}: 原生请求已被暂停/取消打断`);
+    }
+  }
 
   /** r580：抓取候选探测熔断（host → 连续失败数/熔断到期/已汇总日志数） */
   private static probeFailStreak: Map<string, number> = new Map<string, number>();
@@ -526,8 +586,10 @@ export class HttpClient {
   }
 
   /** GET 拉取文本（如 m3u8 清单、HTML），非 200/206 抛错 */
-  static async fetchText(url: string, extraHeaders?: Record<string, string>): Promise<string> {
+  static async fetchText(url: string, extraHeaders?: Record<string, string>,
+    taskId: string = ''): Promise<string> {
     const request: http.HttpRequest = http.createHttp();
+    HttpClient.trackRequest(taskId, request);
     const t: Timeouts = HttpClient.timeouts();
     try {
       const response: http.HttpResponse = await request.request(url, {
@@ -540,10 +602,14 @@ export class HttpClient {
       if (response.responseCode !== 200 && response.responseCode !== 206) {
         throw new Error(`HTTP ${response.responseCode}`);
       }
+      HttpClient.throwIfCancelled(request);
       return response.result as string;
     } catch (e) {
+      HttpClient.throwIfCancelled(request);
       throw HttpClient.normalizeError(e as Object);
     } finally {
+      HttpClient.untrackRequest(taskId, request);
+      HttpClient.cancelledRequests.delete(request);
       request.destroy();
     }
   }
@@ -556,13 +622,15 @@ export class HttpClient {
    * maxRedirects >= 0 时透传（GM_xmlhttpRequest 的重定向控制）。
    */
   static async fetchRaw(url: string, method: string, extraHeaders?: Record<string, string>,
-    bodyText: string = '', maxRedirects: number = -1): Promise<RawHttpResponse> {
+    bodyText: string = '', maxRedirects: number = -1,
+    taskId: string = ''): Promise<RawHttpResponse> {
     const upper: string = method.toUpperCase();
     if (upper !== 'GET' && upper !== 'POST' && upper !== 'PUT' && upper !== 'DELETE' &&
       upper !== 'HEAD' && upper !== 'OPTIONS') {
       throw new Error(`不支持的 HTTP 方法: ${upper}`);
     }
     const request: http.HttpRequest = http.createHttp();
+    HttpClient.trackRequest(taskId, request);
     const t: Timeouts = HttpClient.timeouts();
     try {
       let reqMethod: http.RequestMethod = http.RequestMethod.GET;
@@ -594,10 +662,14 @@ export class HttpClient {
       const headers: Record<string, string> = (response.header ?? {}) as Record<string, string>;
       const body: ArrayBuffer = (response.result instanceof ArrayBuffer)
         ? response.result as ArrayBuffer : new ArrayBuffer(0);
+      HttpClient.throwIfCancelled(request);
       return { code: response.responseCode, headers: headers, body: body };
     } catch (e) {
+      HttpClient.throwIfCancelled(request);
       throw HttpClient.normalizeError(e as Object);
     } finally {
+      HttpClient.untrackRequest(taskId, request);
+      HttpClient.cancelledRequests.delete(request);
       request.destroy();
     }
   }
@@ -714,8 +786,9 @@ export class HttpClient {
 
   /** GET 拉取二进制（如 TS 分片、密钥），非 200/206 抛错 */
   static async fetchArrayBuffer(url: string, extraHeaders?: Record<string, string>,
-    forceIPv4: boolean = false): Promise<ArrayBuffer> {
+    forceIPv4: boolean = false, taskId: string = ''): Promise<ArrayBuffer> {
     const request: http.HttpRequest = http.createHttp();
+    HttpClient.trackRequest(taskId, request);
     const t: Timeouts = HttpClient.timeouts();
     try {
       const reqOptions: http.HttpRequestOptions = {
@@ -733,18 +806,24 @@ export class HttpClient {
       if (response.responseCode !== 200 && response.responseCode !== 206) {
         throw new Error(`HTTP ${response.responseCode}`);
       }
+      HttpClient.throwIfCancelled(request);
       return response.result as ArrayBuffer;
     } catch (e) {
+      HttpClient.throwIfCancelled(request);
       throw HttpClient.normalizeError(e as Object);
     } finally {
+      HttpClient.untrackRequest(taskId, request);
+      HttpClient.cancelledRequests.delete(request);
       request.destroy();
     }
   }
 
   /** GET 拉取二进制并按块报进度（分片下载时网速实时更新用） */
   static async fetchArrayBufferWithProgress(url: string, extraHeaders?: Record<string, string>,
-    onProgress?: (received: number, total: number) => void, override?: Timeouts): Promise<ArrayBuffer> {
+    onProgress?: (received: number, total: number) => void, override?: Timeouts,
+    taskId: string = ''): Promise<ArrayBuffer> {
     const request: http.HttpRequest = http.createHttp();
+    HttpClient.trackRequest(taskId, request);
     const t: Timeouts = override ?? HttpClient.timeouts();
     const progressHandler = (info: http.DataReceiveProgressInfo): void => {
       if (onProgress) {
@@ -763,10 +842,14 @@ export class HttpClient {
       if (response.responseCode !== 200 && response.responseCode !== 206) {
         throw new Error(`HTTP ${response.responseCode}`);
       }
+      HttpClient.throwIfCancelled(request);
       return response.result as ArrayBuffer;
     } catch (e) {
+      HttpClient.throwIfCancelled(request);
       throw HttpClient.normalizeError(e as Object);
     } finally {
+      HttpClient.untrackRequest(taskId, request);
+      HttpClient.cancelledRequests.delete(request);
       request.off('dataReceiveProgress', progressHandler);
       request.destroy();
     }
@@ -806,6 +889,7 @@ export class HttpClient {
     options?: StreamToFileOptions): Promise<StreamResult> {
     HttpClient.activeStreams++;
     const request: http.HttpRequest = http.createHttp();
+    HttpClient.trackRequest(options?.taskId ?? '', request);
     const t: Timeouts = override ?? HttpClient.timeouts();
     const resumeFrom: number = options?.resumeFrom ?? 0;
     const liveStream: boolean = options?.liveStream === true;
@@ -1585,6 +1669,8 @@ export class HttpClient {
       if (fd >= 0) {
         try { fs.closeSync(fd); } catch (e) { /* 忽略 */ }
       }
+      HttpClient.untrackRequest(options?.taskId ?? '', request);
+      HttpClient.cancelledRequests.delete(request);
       if (options?.onRequestDone) {
         options.onRequestDone(request);
       }
@@ -1609,6 +1695,7 @@ export class HttpClient {
       throw new Error(`${ERR_SHORT_READ}: 分段区间非法 ${from}-${to}`);
     }
     const request: http.HttpRequest = http.createHttp();
+    HttpClient.trackRequest(hooks?.taskId ?? '', request);
     if (hooks && hooks.onRequestReady) { hooks.onRequestReady(request); }
     const t: Timeouts = HttpClient.timeouts();
     const chunks: Array<ArrayBuffer> = [];
@@ -1803,8 +1890,10 @@ export class HttpClient {
         body.set(new Uint8Array(chunk), offset);
         offset += chunk.byteLength;
       }
+      HttpClient.throwIfCancelled(request);
       return body.buffer as ArrayBuffer;
     } catch (e) {
+      HttpClient.throwIfCancelled(request);
       if (terminalError.length > 0) {
         throw new Error(terminalError);
       }
@@ -1814,6 +1903,8 @@ export class HttpClient {
       try { request.off('dataReceive', dataHandler); } catch (e) { /* 忽略 */ }
       try { request.off('dataReceiveProgress', progressHandler); } catch (e) { /* 忽略 */ }
       try { request.destroy(); } catch (e) { /* 忽略 */ }
+      HttpClient.untrackRequest(hooks?.taskId ?? '', request);
+      HttpClient.cancelledRequests.delete(request);
       if (hooks && hooks.onRequestDone) { hooks.onRequestDone(request); }
     }
   }

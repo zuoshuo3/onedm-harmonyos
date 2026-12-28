@@ -24,6 +24,7 @@ import { BusinessError } from '@ohos.base';
 import { PublicDownloadDir } from './PublicDownloadDir';
 import { logInfo, logWarn } from '../utils/Logger';
 import { readFullyExact, writeTextFully } from '../utils/FsIo';
+import { sanitizeFileName } from '../utils/UrlUtils';
 
 /**
  * exportToPublicDir 的返回：path 为导出后的原始路径（'' 表示未导出），
@@ -734,9 +735,10 @@ export class MediaHelper {
         }
         if (mtime !== stat.mtime) {
           const map: Map<string, string> = MediaHelper.loadGalleryMap();
-          const adopted: boolean = value.endsWith('|adopted');
+          const suffix: string = value.endsWith('|adopted') ? '|adopted' :
+            (value.endsWith('|explicit') ? '|explicit' : '');
           map.set(sourcePath,
-            MediaHelper.galleryMapValue(sourcePath, uri) + (adopted ? '|adopted' : ''));
+            MediaHelper.galleryMapValue(sourcePath, uri) + suffix);
           MediaHelper.saveGalleryMap();
         }
       }
@@ -767,12 +769,25 @@ export class MediaHelper {
       logInfo(`相册登记跳过（已核实副本有效，不重复建副本）: ${fileName}`);
       return true;
     }
-    if (MediaHelper.isInPublicDownloadDir(filePath)) {
-      logInfo(`相册登记跳过（成品只一份：正本已在公共 Download，` +
-        `系统媒体扫描索引同一份，不复制进相册）: ${fileName}`);
-      return true;
-    }
+    // r1003 真机证伪旧假设：公共 Download/OneDM 不会被系统媒体扫描进相册，
+    // 开相册可见必须主动 createAsset 登记；登记后由引擎把公共正本收回沙箱，
+    // 用户侧只看见相册一份（文件管理不重复）。
     return false;
+  }
+
+
+  /** r1003：映射指向的相册资产被用户删掉时摘映射，允许重新登记自愈 */
+  private static async pruneMissingGalleryAsset(context: common.UIAbilityContext,
+    filePath: string, fileName: string): Promise<void> {
+    const uri: string = MediaHelper.validGalleryUri(filePath);
+    if (uri.length === 0) { return; }
+    let size: number = 0;
+    try { size = fs.statSync(filePath).size; } catch (e) { return; }
+    if (size <= 0) { return; }
+    const q: GalleryAssetQuery = await MediaHelper.queryGalleryAssets(context, size, fileName);
+    if (q.ok && !q.uris.includes(uri)) {
+      MediaHelper.pruneGalleryMapEntry(filePath, '相册资产已被删除');
+    }
   }
 
   /**
@@ -809,9 +824,11 @@ export class MediaHelper {
   private static async registerVideoInGalleryOnce(context: common.UIAbilityContext,
     filePath: string, fileName: string): Promise<string> {
     MediaHelper.stashGalleryContext(context);
-    if (!fileName.toLowerCase().endsWith('.mp4')) {
+    const lowerName: string = fileName.toLowerCase();
+    if (!lowerName.endsWith('.mp4') && !lowerName.endsWith('.mov')) {
       return '';
     }
+    const videoExt: string = lowerName.endsWith('.mov') ? 'mov' : 'mp4';
     let exists: boolean = false;
     try {
       exists = fs.accessSync(filePath);
@@ -822,8 +839,8 @@ export class MediaHelper {
     if (!exists) {
       return '';
     }
+    await MediaHelper.pruneMissingGalleryAsset(context, filePath, fileName);
     if (MediaHelper.shouldSkipGalleryCopy(filePath, fileName)) {
-      // 已有有效副本回其 URI；公共 Download 正本回 ''（无副本、只一份）
       return MediaHelper.validGalleryUri(filePath);
     }
     // 后台不申请权限（鸿蒙禁止后台拉起授权弹窗）：未授权排队等回前台补登
@@ -842,7 +859,7 @@ export class MediaHelper {
       if (title.trim().length === 0) {
         title = '视频';
       }
-      assetUri = await helper.createAsset(photoAccessHelper.PhotoType.VIDEO, 'mp4',
+      assetUri = await helper.createAsset(photoAccessHelper.PhotoType.VIDEO, videoExt,
         { title: title });
       const written: number = await MediaHelper.writeFileToUri(filePath, assetUri, context.filesDir);
       if (written < 0) {
@@ -893,7 +910,7 @@ export class MediaHelper {
   private static async registerImageInGalleryOnce(context: common.UIAbilityContext,
     filePath: string, fileName: string): Promise<boolean> {
     MediaHelper.stashGalleryContext(context);
-    const IMAGE_EXTS: Array<string> = ['jpg', 'jpeg', 'png', 'webp', 'gif', 'avif', 'bmp'];
+    const IMAGE_EXTS: Array<string> = ['jpg', 'jpeg', 'png', 'webp', 'gif', 'avif', 'bmp', 'heic', 'heif'];
     const dot: number = fileName.lastIndexOf('.');
     if (dot <= 0) {
       return false;
@@ -912,6 +929,7 @@ export class MediaHelper {
     if (!exists) {
       return false;
     }
+    await MediaHelper.pruneMissingGalleryAsset(context, filePath, fileName);
     if (MediaHelper.shouldSkipGalleryCopy(filePath, fileName)) {
       return true;
     }
@@ -984,6 +1002,7 @@ export class MediaHelper {
       return '';
     }
     if (MediaHelper.validGalleryUri(filePath).length > 0) {
+      MediaHelper.markGalleryExplicit(filePath);
       logInfo(`[r894] savebutton already in gallery: ${fileName}`);
       return 'exists';
     }
@@ -1008,7 +1027,7 @@ export class MediaHelper {
         await MediaHelper.deleteGalleryAssetQuiet(context, assetUri);
         return '';
       }
-      MediaHelper.recordGalleryCopy(context, filePath, assetUri);
+      MediaHelper.recordGalleryCopy(context, filePath, assetUri, true);
       logInfo(`[r894] savebutton saved to gallery: ${fileName}（${written} 字节）`);
       return assetUri;
     } catch (e) {
@@ -1177,12 +1196,6 @@ export class MediaHelper {
       }
       if (!exists) {
         MediaHelper.removePendingGallery(item.path);
-        continue;
-      }
-      if (MediaHelper.isInPublicDownloadDir(item.path)) {
-        // 成品只一份：正本已在公共 Download，不再补登复制，出队
-        MediaHelper.removePendingGallery(item.path);
-        logInfo(`回前台补登跳过（正本已在公共 Download，只一份）: ${item.name}`);
         continue;
       }
       try {
@@ -1519,14 +1532,15 @@ export class MediaHelper {
 
   /** 登记成功后记一笔映射（带源文件指纹） */
   private static recordGalleryCopy(context: common.UIAbilityContext, sourcePath: string,
-    assetUri: string): void {
+    assetUri: string, explicit: boolean = false): void {
     try {
       MediaHelper.stashGalleryContext(context);
       const map: Map<string, string> = MediaHelper.loadGalleryMap();
       if (MediaHelper.galleryMap === null) {
         return;
       }
-      map.set(sourcePath, MediaHelper.galleryMapValue(sourcePath, assetUri));
+      map.set(sourcePath, MediaHelper.galleryMapValue(sourcePath, assetUri) +
+        (explicit ? '|explicit' : ''));
       MediaHelper.saveGalleryMap();
     } catch (e) {
       logWarn(`相册副本映射记录失败: ${(e as Error).message}`);
@@ -1553,6 +1567,48 @@ export class MediaHelper {
   /** 某源路径是否已登记过相册（只读映射） */
   static hasGalleryCopy(sourcePath: string): boolean {
     return MediaHelper.loadGalleryMap().has(sourcePath);
+  }
+
+  /** r1005：全部已登记相册的源路径（关开关删存量资产时枚举，含无任务映射） */
+  static galleryCopyPaths(): string[] {
+    const paths: string[] = [];
+    MediaHelper.loadGalleryMap().forEach((value: string, key: string): void => {
+      if (MediaHelper.galleryUriOf(value).length > 0) {
+        paths.push(key);
+      }
+    });
+    return paths;
+  }
+
+  /** r1005：等全部在途自动登记落定（关开关删资产前调用，防登记逃逸删除名单） */
+  static async waitForGalleryRegistrations(): Promise<void> {
+    for (let round: number = 0; round < 20; round++) {
+      const inflight: Array<Promise<string | boolean>> =
+        Array.from(MediaHelper.galleryInflight.values());
+      if (inflight.length === 0) {
+        return;
+      }
+      for (const task of inflight) {
+        try {
+          await task;
+        } catch (e) {
+          // 登记失败不阻塞隐藏删除
+        }
+      }
+    }
+    logWarn('等待相册登记落定超时，继续隐藏删除');
+  }
+
+  /** r1005：把已有映射标为用户手动保存（关开关隐藏时不删手动资产） */
+  private static markGalleryExplicit(sourcePath: string): void {
+    const map: Map<string, string> = MediaHelper.loadGalleryMap();
+    const value: string = map.get(sourcePath) ?? '';
+    if (value.length === 0 || value.endsWith('|explicit') ||
+      value.endsWith('|adopted')) {
+      return;
+    }
+    map.set(sourcePath, `${value}|explicit`);
+    MediaHelper.saveGalleryMap();
   }
 
   /**
@@ -1665,10 +1721,10 @@ export class MediaHelper {
         logWarn(`相册副本映射冲突，保留两条不覆盖: ${oldPath} -> ${newPath}`);
         return;
       }
-      const adopted: boolean = value.endsWith('|adopted');
+      const suffix: string = value.endsWith('|adopted') ? '|adopted' :
+        (value.endsWith('|explicit') ? '|explicit' : '');
       map.delete(oldPath);
-      map.set(newPath,
-        MediaHelper.galleryMapValue(newPath, uri) + (adopted ? '|adopted' : ''));
+      map.set(newPath, MediaHelper.galleryMapValue(newPath, uri) + suffix);
       MediaHelper.saveGalleryMap();
       logInfo(`相册副本映射已切换: ${oldPath} -> ${newPath}`);
     } catch (e) {
@@ -1730,7 +1786,8 @@ export class MediaHelper {
    * 开关口径由调用方查 getGallerySyncDeleteEnabled 后决定是否调用。
    */
   static async deleteGalleryCopies(paths: string[],
-    context?: common.UIAbilityContext): Promise<GalleryDeleteResult> {
+    context?: common.UIAbilityContext,
+    forHide: boolean = false): Promise<GalleryDeleteResult> {
     if (!paths || paths.length === 0) {
       return { failedPaths: [], removedCount: 0 };
     }
@@ -1771,7 +1828,7 @@ export class MediaHelper {
       for (const p of paths) {
         MediaHelper.removePendingGallery(p);
       }
-      return await MediaHelper.deleteGalleryCopiesInner(paths, context);
+      return await MediaHelper.deleteGalleryCopiesInner(paths, context, forHide);
     } finally {
       for (const p of paths) {
         const count: number = (MediaHelper.galleryDeletingPaths.get(p) ?? 1) - 1;
@@ -1785,7 +1842,8 @@ export class MediaHelper {
   }
 
   private static async deleteGalleryCopiesInner(paths: string[],
-    context?: common.UIAbilityContext): Promise<GalleryDeleteResult> {
+    context?: common.UIAbilityContext,
+    forHide: boolean = false): Promise<GalleryDeleteResult> {
     try {
       if (!paths || paths.length === 0) {
         return { failedPaths: [], removedCount: 0 };
@@ -1805,6 +1863,9 @@ export class MediaHelper {
       }
       const hitPaths: string[] = [];
       const hitUris: string[] = [];
+      // r1005 隐藏模式安全拦截：源正本不在/大小不符时相册资产可能是唯一副本，
+      // 绝不删，计入 failedPaths 保留映射待处理
+      const blockedPaths: string[] = [];
       for (const p of paths) {
         const value: string = map.get(p) ?? '';
         if (!MediaHelper.canHaveGalleryCopy(p)) {
@@ -1815,10 +1876,22 @@ export class MediaHelper {
           }
           continue;
         }
+        if (forHide && value.endsWith('|explicit')) {
+          logInfo(`相册隐藏跳过手动保存资产: ${p}`);
+          blockedPaths.push(p);
+          continue;
+        }
         if (value.endsWith('|adopted')) {
-          // 认领资产不是本应用建的副本：只摘映射，不连删
-          map.delete(p);
-          MediaHelper.saveGalleryMap();
+          // 认领资产不是本应用建的副本（同名同大小匹配认领，内容未必
+          // 逐字节一致）：删任务时只摘映射；r1005 隐藏模式也不删资产
+          // 防删用户原图，保留映射计入未删（这类资产关后仍可见，日志明说）
+          if (forHide) {
+            logWarn(`相册隐藏跳过认领资产（非本应用登记，保留防删原图）: ${p}`);
+            blockedPaths.push(p);
+          } else {
+            map.delete(p);
+            MediaHelper.saveGalleryMap();
+          }
           continue;
         }
         const uri: string = MediaHelper.galleryUriOf(value);
@@ -1826,7 +1899,24 @@ export class MediaHelper {
           // r830：指纹大小与现文件不符 = 路径已被新文件占用，映射属于
           // 旧文件，摘掉不连删（防删错资产、防无谓系统确认弹窗）
           const parts: string[] = value.split('|');
-          if (parts.length >= 3 && parts[1].length > 0) {
+          if (forHide) {
+            let sourceOk: boolean = false;
+            try {
+              const stat: fs.Stat = fs.statSync(p);
+              sourceOk = stat.isFile() && stat.size > 0 &&
+                parts.length >= 3 && parts[1].length > 0 &&
+                parts[2].length > 0 &&
+                Number(parts[1]) === stat.size &&
+                Number(parts[2]) === stat.mtime;
+            } catch (e) {
+              sourceOk = false;
+            }
+            if (!sourceOk) {
+              logWarn(`相册隐藏跳过（源正本不在或大小不符，保留资产防丢唯一副本）: ${p}`);
+              blockedPaths.push(p);
+              continue;
+            }
+          } else if (parts.length >= 3 && parts[1].length > 0) {
             try {
               const stat: fs.Stat = fs.statSync(p);
               if (stat.isFile() && Number(parts[1]) !== stat.size) {
@@ -1842,7 +1932,7 @@ export class MediaHelper {
         }
       }
       if (hitUris.length === 0) {
-        return { failedPaths: [], removedCount: 0 };
+        return { failedPaths: blockedPaths, removedCount: 0 };
       }
       try {
         const atm: abilityAccessCtrl.AtManager = abilityAccessCtrl.createAtManager();
@@ -1850,15 +1940,40 @@ export class MediaHelper {
           ['ohos.permission.WRITE_IMAGEVIDEO']);
         if (res.authResults.length === 0 || res.authResults[0] !== 0) {
           logWarn('删除相册副本失败: 相册写入权限未授权');
-          return { failedPaths: hitPaths.slice(), removedCount: 0 };
+          return { failedPaths: blockedPaths.concat(hitPaths), removedCount: 0 };
         }
       } catch (e) {
         logWarn(`删除相册副本失败: 申请权限出错 ${(e as Error).message}`);
-        return { failedPaths: hitPaths.slice(), removedCount: 0 };
+        return { failedPaths: blockedPaths.concat(hitPaths), removedCount: 0 };
       }
       const removedUris: Set<string> = new Set<string>();
       const failedPaths: string[] = [];
       let failed: number = 0;
+      if (forHide) {
+        // 权限申请耗时后删前复检正本，防核验后正本被外部删掉
+        for (let i: number = hitPaths.length - 1; i >= 0; i--) {
+          const value: string = map.get(hitPaths[i]) ?? '';
+          const parts: string[] = value.split('|');
+          let ok: boolean = false;
+          try {
+            const stat: fs.Stat = fs.statSync(hitPaths[i]);
+            ok = stat.isFile() && stat.size > 0 && parts.length >= 3 &&
+              Number(parts[1]) === stat.size &&
+              Number(parts[2]) === stat.mtime;
+          } catch (e) {
+            ok = false;
+          }
+          if (!ok) {
+            logWarn(`相册隐藏删前复检未过，保留资产: ${hitPaths[i]}`);
+            blockedPaths.push(hitPaths[i]);
+            hitPaths.splice(i, 1);
+            hitUris.splice(i, 1);
+          }
+        }
+        if (hitUris.length === 0) {
+          return { failedPaths: blockedPaths, removedCount: 0 };
+        }
+      }
       for (let start: number = 0; start < hitUris.length; start += 300) {
         const chunkUris: string[] = hitUris.slice(start, start + 300);
         const chunkPaths: string[] = hitPaths.slice(start, start + 300);
@@ -1870,14 +1985,17 @@ export class MediaHelper {
         } catch (e) {
           const err: BusinessError = e as BusinessError;
           const msg: string = (err.message ?? '').toLowerCase();
-          if (err.code === 14000002 || msg.indexOf('cancel') >= 0) {
-            // 资产已不存在或用户取消系统确认：整批不逐项重试，保留映射
-            logWarn(`批量删除相册副本失败（不逐项重试）: code=${err.code} ${err.message}`);
-            for (const p of chunkPaths) {
+          if (msg.indexOf('cancel') >= 0) {
+            // 用户取消系统确认：本批与后续批次全部停，保留映射
+            logWarn(`批量删除相册副本已取消: code=${err.code} ${err.message}`);
+            for (let j: number = start; j < hitPaths.length; j++) {
               failed++;
-              failedPaths.push(p);
+              failedPaths.push(hitPaths[j]);
             }
-            continue;
+            break;
+          }
+          if (err.code !== 14000002) {
+            logWarn(`批量删除相册副本失败，逐项重试: code=${err.code} ${err.message}`);
           }
           for (let i: number = 0; i < chunkUris.length; i++) {
             try {
@@ -1886,7 +2004,24 @@ export class MediaHelper {
               removedUris.add(chunkUris[i]);
             } catch (e2) {
               if ((e2 as BusinessError).code === 14000002) {
-                removedUris.add(chunkUris[i]);
+                // 可能是资产已不存在，也可能是取消：查相册确认不在才算删掉
+                let gone: boolean = false;
+                try {
+                  const stat: fs.Stat = fs.statSync(chunkPaths[i]);
+                  const name: string = chunkPaths[i].substring(
+                    chunkPaths[i].lastIndexOf('/') + 1);
+                  const q: GalleryAssetQuery =
+                    await MediaHelper.queryGalleryAssets(ctx, stat.size, name);
+                  gone = q.ok && !q.uris.includes(chunkUris[i]);
+                } catch (e3) {
+                  gone = false;
+                }
+                if (gone) {
+                  removedUris.add(chunkUris[i]);
+                } else {
+                  failed++;
+                  failedPaths.push(chunkPaths[i]);
+                }
               } else {
                 failed++;
                 failedPaths.push(chunkPaths[i]);
@@ -1911,7 +2046,7 @@ export class MediaHelper {
       if (failed > 0) {
         logWarn(`删除相册副本失败: ${failed} 个未删掉`);
       }
-      return { failedPaths: failedPaths, removedCount: removedUris.size };
+      return { failedPaths: blockedPaths.concat(failedPaths), removedCount: removedUris.size };
     } catch (e) {
       logWarn(`删除相册副本失败: ${(e as Error).message}`);
       return { failedPaths: paths.slice(), removedCount: 0 };
@@ -2232,7 +2367,8 @@ export class MediaHelper {
    * 夹、还是盘上有两个文件夹，云端无法实证——所以两处都查，只认大小 > 0
    * 的文件（0 字节残片不算）。
    */
-  static async findPublicCopy(context: common.UIAbilityContext, fileName: string): Promise<string> {
+  static async findPublicCopy(context: common.UIAbilityContext, fileName: string,
+    expectedSize: number = 0): Promise<string> {
     let pubDir: string = PublicDownloadDir.resolveDir();
     if (pubDir.length === 0) {
       // 新启动后缓存是空的（r170 起不再持久化）：DOWNLOAD 模式静默取一次
@@ -2242,25 +2378,39 @@ export class MediaHelper {
     if (pubDir.length === 0) {
       return '';
     }
-    const candidates: Array<string> = [`${pubDir}/${fileName}`];
+    // r1009：落盘名可能是清洗版（| 变 _ 等），原名与清洗版都查
+    const nameVariants: string[] = [fileName];
+    const sanitizedName: string = sanitizeFileName(fileName);
+    if (sanitizedName !== fileName) {
+      nameVariants.push(sanitizedName);
+    }
+    const candidates: Array<string> = [];
+    for (const nv of nameVariants) {
+      candidates.push(`${pubDir}/${nv}`);
+    }
     // r193：保存选择器导出时用户常选进公共目录下的 downloads/ 子文件夹（20:17:36 的导出就落在这里），
     // 只查顶层会漏掉已在公共目录里的文件、又弹保存选择器；downloads/ 也查。
-    const downloadsCand: string = `${pubDir}/downloads/${fileName}`;
-    if (downloadsCand !== candidates[0]) {
-      candidates.push(downloadsCand);
+    for (const nv of nameVariants) {
+      const downloadsCand: string = `${pubDir}/downloads/${nv}`;
+      if (!candidates.includes(downloadsCand)) {
+        candidates.push(downloadsCand);
+      }
     }
     // 同级应用名文件夹（见上）：若与上面是同一文件夹，去重后只查一次。
     const slash: number = pubDir.lastIndexOf('/');
     if (slash > 0) {
-      const sibling: string = `${pubDir.substring(0, slash)}/OneDM/${fileName}`;
-      if (sibling !== candidates[0]) {
-        candidates.push(sibling);
+      for (const nv of nameVariants) {
+        const sibling: string = `${pubDir.substring(0, slash)}/OneDM/${nv}`;
+        if (!candidates.includes(sibling)) {
+          candidates.push(sibling);
+        }
       }
     }
     for (const cand of candidates) {
       try {
         const stat: fs.Stat = fs.statSync(cand);
-        if (stat.size > 0) {
+        if (stat.size > 0 &&
+          (expectedSize <= 0 || stat.size === expectedSize)) {
           logInfo(`公共目录已有同名文件，直接打开: ${cand}`);
           return cand;
         }
@@ -2406,6 +2556,261 @@ export class MediaHelper {
       }
     }
     return MediaHelper.toDocumentUri(path);
+  }
+
+  /** 路径是否真实可读（accessSync 抛错/不存在都算否） */
+  static pathReadable(path: string): boolean {
+    if (path.length === 0) {
+      return false;
+    }
+    try {
+      return fs.accessSync(path) && fs.statSync(path).isFile();
+    } catch (e) {
+      return false;
+    }
+  }
+
+  /** r1009：找回正缓存（渲染期 canShareTask/缩略图反复调用防重复扫目录） */
+  private static resolvedPathCache: Map<string, string> =
+    new Map<string, string>();
+
+  /**
+   * r1007/r1009：解析媒体真实路径。存量任务 filePath 可能还指公共
+   * Download，正本已被相册收回沙箱（或反之）；文件名带 | : * ? " < >
+   * 等字符时落盘名已被 sanitizeFileName 清洗（| 变 _、超长截断、空白
+   * 合并），任务记录仍是原名，故候选名依次试原名、清洗版 fileName、
+   * 清洗版 filePath 尾名，每种都试沙箱/公共目录直拼与编号副本 (n)。
+   * 变体名/编号副本与原名不同时，若调用方给了期望大小必须大小对上
+   * 才认，防同系列图片（同名前缀只差尾号）或清洗撞名误认。
+   * 找不到回 ''。
+   */
+  static resolveExistingMediaPath(filePath: string, fileName: string,
+    filesDir: string, expectedSize: number = 0): string {
+    if (MediaHelper.pathReadable(filePath)) {
+      return filePath;
+    }
+    const cacheKey: string = `${filePath}|${fileName}|${expectedSize}`;
+    const cached: string | undefined =
+      MediaHelper.resolvedPathCache.get(cacheKey);
+    if (cached !== undefined && MediaHelper.pathReadable(cached)) {
+      return cached;
+    }
+    const name: string = fileName.length > 0 ? fileName :
+      filePath.substring(filePath.lastIndexOf('/') + 1);
+    if (name.length === 0) {
+      return '';
+    }
+    const variants: string[] = [];
+    const pushVariant = (v: string): void => {
+      if (v.length > 0 && !variants.includes(v)) {
+        variants.push(v);
+      }
+    };
+    pushVariant(name);
+    pushVariant(sanitizeFileName(name));
+    const baseName: string =
+      filePath.substring(filePath.lastIndexOf('/') + 1);
+    pushVariant(baseName);
+    pushVariant(sanitizeFileName(baseName));
+    const dirs: string[] = [];
+    if (filesDir.length > 0) {
+      dirs.push(`${filesDir}/downloads`);
+    }
+    const pub: string = PublicDownloadDir.resolveDir();
+    if (pub.length > 0 && !dirs.includes(pub)) {
+      dirs.push(pub);
+    }
+    if (pub.length > 0 && !dirs.includes(`${pub}/downloads`)) {
+      dirs.push(`${pub}/downloads`);
+    }
+    for (const d of ['/storage/Users/currentUser/Download/com.example.onedm.lite',
+      '/storage/Users/currentUser/Download/OneDM']) {
+      if (!dirs.includes(d)) {
+        dirs.push(d);
+      }
+    }
+    const evidenceOk = (cand: string, candName: string): boolean => {
+      if (expectedSize <= 0) {
+        return true;
+      }
+      try {
+        return fs.statSync(cand).size === expectedSize;
+      } catch (e) {
+        return false;
+      }
+    };
+    const directHits: string[] = [];
+    for (const variant of variants) {
+      for (const dir of dirs) {
+        const direct: string = `${dir}/${variant}`;
+        if (direct !== filePath && MediaHelper.pathReadable(direct) &&
+          evidenceOk(direct, variant) && !directHits.includes(direct)) {
+          directHits.push(direct);
+        }
+      }
+    }
+    if (directHits.length === 1) {
+      logInfo(`媒体路径已找回: ${filePath} -> ${directHits[0]}`);
+      MediaHelper.resolvedPathCache.set(cacheKey, directHits[0]);
+      return directHits[0];
+    }
+    if (directHits.length > 1) {
+      // 多处同名/变体候选：大小已知且已过滤的同大小副本取优先序第一处
+      // （沙箱正本优先）；大小未知不猜，防清洗撞名认错文件
+      if (expectedSize > 0) {
+        logInfo(`媒体路径已找回(多副本取优先): ${filePath} -> ${directHits[0]}`);
+        MediaHelper.resolvedPathCache.set(cacheKey, directHits[0]);
+        return directHits[0];
+      }
+      logWarn(`媒体路径多候选不猜: ${fileName} x${directHits.length}`);
+      return '';
+    }
+    // 编号副本：name (1).ext 形态（收回沙箱重名时 uniquePathFor 改名），
+    // 清洗变体同样试；多个候选先按期望大小筛，剩唯一才认
+    const numbered: string[] = [];
+    for (const variant of variants) {
+      const dot: number = variant.lastIndexOf('.');
+      if (dot <= 0) {
+        continue;
+      }
+      const stem: string = variant.substring(0, dot);
+      const ext: string = variant.substring(dot);
+      for (const dir of dirs) {
+        try {
+          for (const entry of fs.listFileSync(dir)) {
+            if (entry.startsWith(`${stem} (`) && entry.endsWith(`)${ext}`)) {
+              const mid: string = entry.substring(stem.length + 2,
+                entry.length - ext.length - 1);
+              if (/^\d+$/.test(mid)) {
+                const cand: string = `${dir}/${entry}`;
+                if (MediaHelper.pathReadable(cand) &&
+                  evidenceOk(cand, entry) && !numbered.includes(cand)) {
+                  numbered.push(cand);
+                }
+              }
+            }
+          }
+        } catch (e) {
+          // 目录不存在/无权限，跳过
+        }
+      }
+    }
+    if (numbered.length === 1) {
+      logInfo(`媒体路径已找回(编号副本): ${filePath} -> ${numbered[0]}`);
+      MediaHelper.resolvedPathCache.set(cacheKey, numbered[0]);
+      return numbered[0];
+    }
+    if (numbered.length > 1) {
+      logWarn(`媒体编号副本多个候选不猜: ${fileName} x${numbered.length}`);
+    }
+    return '';
+  }
+
+  /**
+   * r1007：图片查看器源候选链。沙箱路径 Image 认 getUriFromPath 的
+   * file://<包名>/... 形式；公共路径文档 URI 与原始路径都试，全部失败
+   * 由查看器暂存沙箱再喂（stageImageForViewer），GIF 动画不丢。
+   */
+  static imageSrcCandidates(path: string): string[] {
+    const list: string[] = [];
+    const push = (s: string): void => {
+      if (s.length > 0 && !list.includes(s)) {
+        list.push(s);
+      }
+    };
+    if (path.startsWith('/data/storage/')) {
+      push(MediaHelper.toShareUri(path));
+      push(`file://${path}`);
+      push(path);
+    } else {
+      push(MediaHelper.toDocumentUri(path));
+      push(path);
+      push(`file://${path}`);
+    }
+    return list;
+  }
+
+  /**
+   * r1007：把图片暂存到沙箱缓存再喂 Image（公共目录路径 Image 组件
+   * 读不到是黑屏根因之一）。已在沙箱直接回原路径；复制走原始路径，
+   * 失败再走文档 URI fd 读。缓存名按路径+大小+mtime 哈希，命中复用。
+   */
+  static stageImageForViewer(context: common.UIAbilityContext,
+    path: string, fileName: string): string {
+    if (path.startsWith('/data/storage/') && MediaHelper.pathReadable(path)) {
+      return path;
+    }
+    try {
+      const dir: string = `${context.cacheDir}/image-viewer`;
+      if (!fs.accessSync(dir)) {
+        fs.mkdirSync(dir, true);
+      }
+      let size: number = 0;
+      let mtime: number = 0;
+      try {
+        const stat: fs.Stat = fs.statSync(path);
+        size = stat.size;
+        mtime = stat.mtime;
+      } catch (e) {
+        // stat 不到也继续，靠复制成败判定
+      }
+      let h: number = 2166136261;
+      const key: string = `${path}|${size}|${mtime}`;
+      for (let i = 0; i < key.length; i++) {
+        h = Math.imul(h ^ key.charCodeAt(i), 0x1000193);
+      }
+      const dot: number = fileName.lastIndexOf('.');
+      const ext: string = dot >= 0 ? fileName.substring(dot).toLowerCase() : '.jpg';
+      const dest: string = `${dir}/${(h >>> 0).toString(16)}${ext}`;
+      if (MediaHelper.pathReadable(dest) && size > 0 &&
+        fs.statSync(dest).size === size) {
+        return dest;
+      }
+      const tmpDest: string = `${dest}.tmp`;
+      try {
+        fs.copyFileSync(path, tmpDest);
+      } catch (e) {
+        // 原始路径复制不成，走文档 URI fd 分块读
+        const src: fs.File = fs.openSync(MediaHelper.toDocumentUri(path),
+          fs.OpenMode.READ_ONLY);
+        try {
+          const out: fs.File = fs.openSync(tmpDest,
+            fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+          try {
+            const buf: ArrayBuffer = new ArrayBuffer(256 * 1024);
+            let offset: number = 0;
+            for (;;) {
+              const n: number = fs.readSync(src.fd, buf, { offset: offset });
+              if (n <= 0) {
+                break;
+              }
+              const written: number = fs.writeSync(out.fd, buf,
+                { offset: offset, length: n });
+              if (written !== n) {
+                throw new Error(`图片暂存写入不完整 ${written}/${n}`);
+              }
+              offset += written;
+            }
+          } finally {
+            fs.closeSync(out);
+          }
+        } finally {
+          fs.closeSync(src);
+        }
+      }
+      const stagedSize: number = fs.statSync(tmpDest).size;
+      if (stagedSize <= 0 || (size > 0 && stagedSize !== size)) {
+        try { fs.unlinkSync(tmpDest); } catch (e2) {}
+        logWarn(`图片暂存大小校验失败: ${fileName} ${stagedSize}/${size}`);
+        return '';
+      }
+      fs.renameSync(tmpDest, dest);
+      logInfo(`图片已暂存沙箱查看: ${fileName} -> ${dest}`);
+      return dest;
+    } catch (e) {
+      logWarn(`图片暂存沙箱失败: ${fileName} ${(e as Error).message}`);
+    }
+    return '';
   }
 
   /**
@@ -2949,7 +3354,7 @@ export class MediaHelper {
   /** 是否为图片文件（内置图片查看器分流用） */
   static isImageFile(fileName: string): boolean {
     const lower: string = fileName.toLowerCase();
-    const exts: string[] = ['.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp'];
+    const exts: string[] = ['.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp', '.heic', '.heif', '.avif'];
     for (const ext of exts) {
       if (lower.endsWith(ext)) {
         return true;

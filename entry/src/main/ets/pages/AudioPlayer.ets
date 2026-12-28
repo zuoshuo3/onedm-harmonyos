@@ -246,7 +246,7 @@ export struct AudioPlayer {
         .type(ButtonType.Circle)
         .width(72)
         .height(72)
-        .backgroundColor('#007AFF')
+        .backgroundColor(Theme.primaryBlue()) /* r1002 主钮图五蓝 */
         .onClick(() => {
           AudioPlayerService.getInstance().togglePlay().catch(() => {});
         })

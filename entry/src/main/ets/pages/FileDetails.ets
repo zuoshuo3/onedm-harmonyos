@@ -63,7 +63,7 @@ export struct FileDetails {
         // 垃圾桶：删除选中文件；无选中时置灰不可点（不是假按钮：无选中时本来就无事可删）
         Button() {
           SymbolGlyph($r('sys.symbol.trash')).fontSize(18)
-            .fontColor([this.selectedPaths.length > 0 ? Color.Red : Theme.muted()])
+            .fontColor([this.selectedPaths.length > 0 ? Theme.dangerText() : Theme.muted()])
         }.border({ width: 1, color: Theme.controlBorder() }).width(40).height(40).borderRadius(20)
         /* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).backgroundEffect(Theme.glassEffect())
         .enabled(this.selectedPaths.length > 0)

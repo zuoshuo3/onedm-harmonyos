@@ -95,7 +95,7 @@ export struct ThemePreview {
         .fontSize(13).fontColor(Theme.muted()).padding({ left: 16, right: 16, top: 12, bottom: 8 })
 
       Row({ space: 8 }) {
-        TextInput({ placeholder: '主题 JSON 地址，如 https://…/theme.json', text: this.themeUrl }).backgroundColor(Theme.inputBg())
+        TextInput({ placeholder: '主题 JSON 地址，如 https://…/theme.json', text: this.themeUrl }).backgroundColor(Theme.inputBg()).border({ width: 1, color: Theme.controlBorder() }) /* r1002 输入框描边 */
           .layoutWeight(1)
           .onChange((v: string) => {
             this.themeUrl = v;
@@ -121,7 +121,7 @@ export struct ThemePreview {
         if (this.loading) {
         Text('拉取中…').fontSize(14).fontColor(Theme.muted()).padding(16)
       } else if (this.errorMsg.length > 0) {
-        Text(this.errorMsg).fontSize(14).fontColor(Color.Red).padding(16)
+        Text(this.errorMsg).fontSize(14).fontColor(Theme.dangerText()).padding(16)
       } else if (this.theme) {
         Column() {
           Text(this.theme.name).fontSize(18).fontWeight(FontWeight.Bold).fontColor(Theme.text())
@@ -137,7 +137,7 @@ export struct ThemePreview {
           Text(this.theme.url).fontSize(12).fontColor(Theme.muted()).maxLines(1)
           Button('安装这个主题').border({ width: 1, color: Theme.controlBorder() }).padding({ left: 18, right: 18 }).onClick(() => {
             this.installTheme();
-          }).margin({ top: 16 }).systemMaterial(Theme.material())
+          }).margin({ top: 16 }).backgroundColor(Theme.primaryBlue()).fontColor(Color.White) /* r1002 主钮图五蓝 */
         }.padding(16).backgroundColor(Theme.surface()).borderRadius(8).alignItems(HorizontalAlign.Start)
       } else {
         Text('粘贴一个主题 JSON 地址，点“预览”查看。原版的在线主题商店是 1DM 自己的服务器，本移植不自带商店。')

@@ -58,7 +58,7 @@
  * 四个页签内容靠 HdsTabs 默认缓存（不设 cachedMaxCount = 全部缓存不释放），
  * 状态（滚动位置、已选内容、浏览器状态）切页签不丢失，首页启动自动续传只跑一次。
  * 底部补偿不收回：浮动栏是盖在内容区之上的（barOverlap），不是占位栏——
- * 设置页 bottomPadding 132（r787 加大防底部日志/关于被栏遮，其上还叠 navBarHeightVp）、首页/文件页的 104 保持不动，
+ * 设置页 bottomPadding 132（r787 加大防底部日志/开源许可被栏遮，其上还叠 navBarHeightVp）、首页/文件页的 104 保持不动，
  * 与 r279 的几何审计一致（栏边距：左右 24、底部 max(底部避让,28)+8）。
  */
 import common from '@ohos.app.ability.common';
@@ -83,7 +83,6 @@ import { CdpPassiveSniffer } from '../services/CdpPassiveSniffer';
 import { FilesTab } from '../components/FilesTab';
 import { BrowseTab } from '../components/BrowseTab';
 import { Settings } from '../pages/Settings';
-import { About } from '../pages/About';
 import { Logs } from '../pages/Logs';
 import { Licenses } from '../pages/Licenses';
 import { Shortcuts } from '../pages/Shortcuts';
@@ -1690,28 +1689,6 @@ struct MainTabs {
         // r469：作废走统一出口（连 ↓ 交接一并清，见 disarmReturnToBrowser）
         this.disarmReturnToBrowser();
       })
-    } else if (name === 'About') {
-      HdsNavDestination() {
-        About()
-      }.titleBar({
-        avoidLayoutSafeArea: true,
-        enableComponentSafeArea: false,
-        style: {
-          systemMaterialEffect: Theme.titleBarMaterialParams(),
-          scrollEffectOpts: { enableScrollEffect: true, scrollEffectType: ScrollEffectType.IMMERSIVE_GRADIENT_BLUR },
-          blurStrategy: BlurStrategy.ENABLE
-        },
-        content: { stackBuilder: () => { this.centeredBarTitle('关于'); } }
-      })
-      .hideBackButton(true) // r888 返回钮自绘在 centeredBarTitle 内，原生钮关掉防双钮
-      // r423：与 Home（r422）同款——绑本页主滚动容器（PageScrollers），滚动时
-      // 标题栏渐变模糊联动；目标页底色同 Home 表达式（读 themeTick 即时跟色）
-      .bindToScrollable([PageScrollers.about])
-      .backgroundColor(this.themeTick >= 0 ? Theme.background() : Theme.background())
-    
-      .transition(TransitionEffect.asymmetric(
-        TransitionEffect.translate({ x: '100%' }).animation({ duration: 320, curve: Curve.EaseOut }),
-        TransitionEffect.translate({ x: '100%' }).animation({ duration: 320, curve: Curve.EaseOut }))) // r860 返回滑出与进入对等
     } else if (name === 'Licenses') {
       HdsNavDestination() {
         Licenses()
@@ -1726,9 +1703,12 @@ struct MainTabs {
         content: { stackBuilder: () => { this.centeredBarTitle('开源许可'); } }
       })
       .hideBackButton(true) // r888 返回钮自绘在 centeredBarTitle 内，原生钮关掉防双钮
-      // r465：与 About 同款——绑本页主滚动容器，标题栏渐变模糊随滚动联动
+      // 绑本页主滚动容器，标题栏渐变模糊随滚动联动
       .bindToScrollable([PageScrollers.licenses])
       .backgroundColor(this.themeTick >= 0 ? Theme.background() : Theme.background())
+      .transition(TransitionEffect.asymmetric(
+        TransitionEffect.translate({ x: '100%' }).animation({ duration: 320, curve: Curve.EaseOut }),
+        TransitionEffect.translate({ x: '100%' }).animation({ duration: 320, curve: Curve.EaseOut }))) // 设置二级页整页滑入/滑出统一 320ms
     } else if (name === 'Logs') {
       HdsNavDestination() {
         Logs()

@@ -11,7 +11,7 @@
  *   需要时用 getTaskById 单独查，DownloadEngine 在启动 HLS 任务前会按需补读。
  */
 import relationalStore from '@ohos.data.relationalStore';
-import { DownloadTaskInfo, SegmentInfo, SegmentStatus, TaskStatus } from '../models/DownloadTask';
+import { DownloadTaskInfo, SegmentInfo, SegmentStatus, TaskStatus, resumeRecordJson } from '../models/DownloadTask';
 import { logError, logInfo } from '../utils/Logger';
 
 const DB_NAME = 'onedm_lite.db';
@@ -31,7 +31,8 @@ const CREATE_TASK_TABLE: string =
   "mirror_urls TEXT DEFAULT '[]', priority INTEGER DEFAULT 0, " +
   "artifact_paths TEXT DEFAULT '[]', quality_key TEXT DEFAULT '', " +
   'quality_bandwidth INTEGER DEFAULT 0, quality_height INTEGER DEFAULT 0, ' +
-  "web_page_source_url TEXT DEFAULT '')";
+  "web_page_source_url TEXT DEFAULT '', gallery_visible INTEGER DEFAULT 1, " +
+  "completed_at INTEGER DEFAULT 0, resume_record TEXT DEFAULT '')";
 
 const CREATE_SEGMENT_TABLE: string =
   'CREATE TABLE IF NOT EXISTS segments (' +
@@ -58,7 +59,8 @@ const TASK_COLUMNS: string[] = ['id', 'url', 'file_name', 'file_path', 'total_si
   'hls_done_segments', 'hls_playlist_key', 'hls_bytes_done', 'playlist_text',
   'hls_total_segments', 'speed_limit_kb', 'scheduled_at', 'audio_url',
   'mirror_urls', 'priority', 'artifact_paths', 'quality_key',
-  'quality_bandwidth', 'quality_height', 'web_page_source_url'];
+  'quality_bandwidth', 'quality_height', 'web_page_source_url', 'gallery_visible',
+  'completed_at', 'resume_record'];
 
 const TASK_COLUMNS_LITE: string[] = ['id', 'url', 'file_name', 'file_path', 'total_size',
   'downloaded_size', 'status', 'speed', 'created_at', 'error_message',
@@ -66,7 +68,8 @@ const TASK_COLUMNS_LITE: string[] = ['id', 'url', 'file_name', 'file_path', 'tot
   'cookies', 'additional_headers', 'transcode_error', 'etag', 'last_modified',
   'hls_done_segments', 'hls_playlist_key', 'hls_bytes_done', 'hls_total_segments',
   'speed_limit_kb', 'scheduled_at', 'audio_url', 'mirror_urls', 'priority',
-  'artifact_paths', 'quality_key', 'quality_bandwidth', 'quality_height', 'web_page_source_url'];
+  'artifact_paths', 'quality_key', 'quality_bandwidth', 'quality_height', 'web_page_source_url',
+  'gallery_visible', 'completed_at', 'resume_record'];
 
 export class DownloadStore {
   private static instance: DownloadStore | null = null;
@@ -140,7 +143,8 @@ export class DownloadStore {
       'priority INTEGER DEFAULT 0', "artifact_paths TEXT DEFAULT '[]'",
       "quality_key TEXT DEFAULT ''", 'quality_bandwidth INTEGER DEFAULT 0',
       'quality_height INTEGER DEFAULT 0',
-      "web_page_source_url TEXT DEFAULT ''"];
+      "web_page_source_url TEXT DEFAULT ''", 'gallery_visible INTEGER DEFAULT 1',
+      'completed_at INTEGER DEFAULT 0', "resume_record TEXT DEFAULT ''"];
     const existingColumns: Set<string> = new Set<string>();
     const pragmaSet: relationalStore.ResultSet =
       await store.querySql('PRAGMA table_info(downloads)');
@@ -218,7 +222,10 @@ export class DownloadStore {
       quality_key: task.qualityKey,
       quality_bandwidth: task.qualityBandwidth,
       quality_height: task.qualityHeight,
-      web_page_source_url: task.webPageSourceUrl
+      web_page_source_url: task.webPageSourceUrl,
+      gallery_visible: 1,
+      completed_at: task.completedAt,
+      resume_record: resumeRecordJson(task)
     };
     // 清单正文只在确实持有它时才写，避免用空串覆盖库里已有的值
     if (includePlaylist) {
@@ -255,13 +262,20 @@ export class DownloadStore {
    * 不走 updateTask：那条会把 playlist_text 一起重写，清单几百 KB 时每个分片都重写一遍是纯浪费。
    * downloaded_size 写真实落盘字节，续传时以它为准。
    */
-  async updateHlsProgress(taskId: string, doneSegments: number, bytesDone: number): Promise<void> {
+  async updateHlsProgress(taskId: string, doneSegments: number, bytesDone: number,
+    totalUnits: number = 0, fingerprint: string = '', totalSize: number = -1): Promise<void> {
     await this.enqueueTaskWrite(taskId, async () => {
       const store: relationalStore.RdbStore = this.checkInit();
+      // r1015：统一续传记录随 HLS 分片进度同步（参数传入，热路径零新增查询）
       const values: relationalStore.ValuesBucket = {
         hls_done_segments: doneSegments,
         hls_bytes_done: bytesDone,
-        downloaded_size: bytesDone
+        downloaded_size: bytesDone,
+        resume_record: JSON.stringify({
+          v: 1, kind: 'hls', doneUnits: doneSegments, totalUnits: totalUnits,
+          bytesDone: bytesDone, totalSize: totalSize, fingerprint: fingerprint,
+          updatedAt: Date.now()
+        })
       };
       const predicates: relationalStore.RdbPredicates = new relationalStore.RdbPredicates(TABLE_TASK);
       predicates.equalTo('id', taskId);
@@ -550,6 +564,14 @@ export class DownloadStore {
     const qualityHeightCol: number = resultSet.getColumnIndex('quality_height');
     if (qualityHeightCol >= 0 && !resultSet.isColumnNull(qualityHeightCol)) {
       task.qualityHeight = resultSet.getLong(qualityHeightCol);
+    }
+    const completedAtCol: number = resultSet.getColumnIndex('completed_at');
+    if (completedAtCol >= 0 && !resultSet.isColumnNull(completedAtCol)) {
+      task.completedAt = resultSet.getLong(completedAtCol);
+    }
+    const resumeCol: number = resultSet.getColumnIndex('resume_record');
+    if (resumeCol >= 0 && !resultSet.isColumnNull(resumeCol)) {
+      task.resumeRecordJson = resultSet.getString(resumeCol);
     }
     const sourceUrlCol: number = resultSet.getColumnIndex('web_page_source_url');
     if (sourceUrlCol >= 0 && !resultSet.isColumnNull(sourceUrlCol)) {

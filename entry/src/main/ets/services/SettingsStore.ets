@@ -233,7 +233,7 @@ export class SettingsStore {
 
   /**
    * 解析服务器根地址（r929 统一口径，供 /parse-any 服务器优先解析、/rules 规则源、
-   * 关于页 /version 检查更新共用）：剥尾部斜杠与误填的 /parse、/parse-any
+   * /version 检查更新共用）：剥尾部斜杠与误填的 /parse、/parse-any
    * 端点后缀；地址清空、或非 http(s) 一律返回空串 = 服务器
    * 功能停用，调用方各自沿用本地路径。令牌本身仍读 wxsphServerToken，
    * 不进日志。
@@ -1079,7 +1079,7 @@ export class SettingsStore {
       `user-agent=${this.aria2UserAgent}`,
       `max-connection-per-server=${this.aria2MaxConnectionPerServer}`,
       `split=${this.aria2Split}`,
-      `min-split-size=${this.aria2MinSplitSizeMB}M`,
+      `min-split-size=${Math.min(1, Math.max(1, this.aria2MinSplitSizeMB))}M`, // r971 统一 1M 让小文件也多连接
       `connect-timeout=${this.aria2ConnectTimeoutSec}`,
       `timeout=${this.aria2TimeoutSec}`,
       `max-tries=${this.aria2MaxTries}`,
