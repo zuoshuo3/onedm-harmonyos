@@ -1,4 +1,4 @@
-import os, threading, re, time, asyncio, json, mimetypes
+import os, threading, re, time, asyncio, json, mimetypes, struct, binascii
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote, quote
 os.makedirs('files',exist_ok=True)
@@ -73,22 +73,94 @@ class H(BaseHTTPRequestHandler):
 threading.Thread(target=lambda: ThreadingHTTPServer(('0.0.0.0',int(os.environ.get('PORT',8080))),H).serve_forever(),daemon=True).start()
 from pyrogram import Client, filters
 app=Client('bot',api_id=int(os.environ['API_ID']),api_hash=os.environ['API_HASH'],bot_token=os.environ['BOT_TOKEN'])
+def msg_media(m):
+    kind='document' if m.document else 'video' if m.video else 'audio' if m.audio else 'photo'
+    return kind,(m.document or m.video or m.audio or m.photo)
+def reply_links(name):
+    domain=os.environ.get('RAILWAY_PUBLIC_DOMAIN','')
+    enc=quote(name)
+    return f'直连（马上点）：https://{domain}/{enc}\nGcore加速（下完点）：https://onedm-harmonyos-zuoshuo3.gcorecdn.com/{enc}' if domain else f'已收到 {name}'
+async def download_one(m,name):
+    path=await m.download(file_name=f'files/{name}')
+    real=os.path.basename(path)
+    if real!=name and os.path.isfile(path): os.replace(path,f'files/{name}')
+    if os.path.isfile(f'files/{name}'): SIZES[name]=os.path.getsize(f'files/{name}'); save_sizes()
+# --- media group (album) -> one zip link, streamed while downloading ---
+GROUPS={}
+def zip_total(entries):
+    return sum(30+len(n.encode())+sz+16 for n,sz in entries)+sum(46+len(n.encode()) for n,sz in entries)+22
+async def pack_group(msgs):
+    msgs=sorted(msgs,key=lambda x:x.id)
+    entries=[]; seen={}
+    for m in msgs:
+        kind,media=msg_media(m)
+        name=media_name(m,media,kind); size=getattr(media,'file_size',0) or 0
+        if name in seen:
+            seen[name]+=1; stem,ext=os.path.splitext(name); name=f'{stem}_{seen[name]}{ext}'
+        else: seen[name]=1
+        entries.append((m,name,size))
+    gid=re.sub(r'[^A-Za-z0-9_-]','',str(msgs[0].media_group_id))[-12:]
+    zip_name=f'album-{gid}-{len(entries)}files.zip'
+    total=zip_total([(n,sz) for _,n,sz in entries])
+    if all(sz for _,_,sz in entries): SIZES[zip_name]=total; save_sizes()
+    await msgs[0].reply_text(f'相册共 {len(entries)} 个文件，已合并成一个压缩包：\n'+reply_links(zip_name))
+    tasks={name:asyncio.create_task(download_one(m,name)) for m,name,_ in entries}
+    central=[]; offset=0
+    try:
+        with open(f'files/{zip_name}','wb') as z:
+            for m,name,size in entries:
+                nb=name.encode(); crc=0; written=0
+                z.write(struct.pack('<IHHHHHIIIHH',0x04034b50,20,0x0808,0,0,0x21,0,0,0,len(nb),0)+nb); z.flush()
+                src=f'files/{name}'; deadline=time.time()+3600
+                while written<size and time.time()<deadline:
+                    try: avail=os.path.getsize(src)
+                    except OSError: avail=0
+                    if avail>written:
+                        with open(src,'rb') as f:
+                            f.seek(written); d=f.read(min(1048576,size-written,avail-written))
+                        if d:
+                            z.write(d); crc=binascii.crc32(d,crc); written+=len(d); continue
+                    if tasks[name].done(): break
+                    await asyncio.sleep(0.2)
+                if written<size:  # download failed/short: pad zeros so zip stays valid
+                    pad=size-written; z.write(b'\0'*pad); crc=binascii.crc32(b'\0'*pad,crc)
+                    print('pack pad',name,pad,flush=True)
+                z.write(struct.pack('<IIII',0x08074b50,crc&0xffffffff,size,size)); z.flush()
+                central.append((nb,crc&0xffffffff,size,offset)); offset+=30+len(nb)+size+16
+            cd_start=offset
+            for nb,crc,size,off in central:
+                z.write(struct.pack('<IHHHHHHIIIHHHHHII',0x02014b50,20,20,0x0808,0,0,0x21,crc,size,size,len(nb),0,0,0,0,0,off)+nb)
+                offset+=46+len(nb)
+            z.write(struct.pack('<IHHHHIIH',0x06054b50,0,0,len(central),len(central),offset-cd_start,cd_start,0)); z.flush()
+        SIZES[zip_name]=os.path.getsize(f'files/{zip_name}'); save_sizes()
+        await msgs[0].reply_text(f'打包完成：{zip_name}（{len(entries)} 个文件），Gcore 链接现在可以点了')
+    except Exception as e:
+        print('pack failed',e,flush=True)
+        try: await msgs[0].reply_text('打包失败，请重新转发')
+        except Exception: pass
+async def group_wait(key):
+    try:
+        await asyncio.sleep(3)
+    except asyncio.CancelledError:
+        return
+    g=GROUPS.pop(key,None)
+    if g: asyncio.create_task(pack_group(g['msgs']))
 @app.on_message(filters.document|filters.video|filters.audio|filters.photo)
 async def h(c,m):
-    kind='document' if m.document else 'video' if m.video else 'audio' if m.audio else 'photo'
-    media=m.document or m.video or m.audio or m.photo
+    if m.media_group_id:
+        key=(m.chat.id,str(m.media_group_id))
+        g=GROUPS.setdefault(key,{'msgs':[],'timer':None})
+        if all(x.id!=m.id for x in g['msgs']): g['msgs'].append(m)
+        if g['timer']: g['timer'].cancel()
+        g['timer']=asyncio.create_task(group_wait(key))
+        return
+    kind,media=msg_media(m)
     name=media_name(m,media,kind)
     size=getattr(media,'file_size',0) or 0
     if size: SIZES[name]=size; save_sizes()
-    domain=os.environ.get('RAILWAY_PUBLIC_DOMAIN','')
-    enc=quote(name)
-    await m.reply_text(f'直连（马上点）：https://{domain}/{enc}\nGcore加速（下完点）：https://onedm-harmonyos-zuoshuo3.gcorecdn.com/{enc}' if domain else f'已收到 {name}')
+    await m.reply_text(reply_links(name))
     async def dl():
-        try:
-            path=await m.download(file_name=f'files/{name}')
-            real=os.path.basename(path)
-            if real!=name and os.path.isfile(path): os.replace(path,f'files/{name}')
-            if os.path.isfile(f'files/{name}'): SIZES[name]=os.path.getsize(f'files/{name}'); save_sizes()
+        try: await download_one(m,name)
         except Exception as e: print('download failed',e,flush=True)
     asyncio.create_task(dl())
 app.run()
