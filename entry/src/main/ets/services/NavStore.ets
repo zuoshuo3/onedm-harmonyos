@@ -30,8 +30,15 @@ export class NavStore {
     NavStore.stack.pushPath({ name: name, param: param }, NavStore.settingsPages.indexOf(name) < 0);
   }
 
-  /** 返回上一级；r860 设置二级页关系统弹出动画，改目标页自带整页滑出（与进入对等） */
+  /** 返回上一级；r860 设置二级页关系统弹出动画，改目标页自带整页滑出（与进入对等）。
+   * 栈深守卫：栈底 Home 永不弹——设置页嗅探弹窗关窗与页面滑出（320ms）重叠时
+   * 双重返回（双击返回钮/关窗后补按侧滑）曾把 Home 一并弹掉，只剩根占位白屏
+   * 且回桌面再进也不恢复（aboutToAppear 不再触发），只能杀进程。与 popToRoot
+   * 同口径，size<=1 直接返回，堵死所有双重 pop 路径。 */
   static pop(): void {
+    if (NavStore.stack.size() <= 1) {
+      return;
+    }
     const names: string[] = NavStore.stack.getAllPathName();
     const top: string = names.length > 0 ? names[names.length - 1] : '';
     NavStore.stack.pop(NavStore.settingsPages.indexOf(top) < 0);

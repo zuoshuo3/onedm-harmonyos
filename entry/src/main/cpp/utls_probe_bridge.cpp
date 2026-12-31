@@ -30,6 +30,12 @@ using FetchFreeFn = void (*)(char *);
 // r602: optional export (older libfetcher.so lacks it) — drop Go-side
 // shared connection pools on network switch.
 using ResetPoolFn = void (*)();
+// r1069: optional exports (older libfetcher.so lacks them) — keyed
+// fetch registers under a cancel key (task id); CancelFetch aborts
+// that key's in-flight requests for real (pause/cancel/delete).
+using FetchToFileKeyedFn = char *(*)(const char *, const char *, const char *,
+    const char *, const char *, const char *);
+using CancelFetchFn = int (*)(const char *);
 
 std::mutex g_mu;
 // 请求执行持共享锁、ResetPool 持独占锁：连接池重置不与后台 Fetch 并发
@@ -39,6 +45,8 @@ FetchFn g_fetch = nullptr;
 FetchToFileFn g_fetchToFile = nullptr;
 FetchFreeFn g_fetchFree = nullptr;
 ResetPoolFn g_resetPool = nullptr;
+FetchToFileKeyedFn g_fetchToFileKeyed = nullptr;
+CancelFetchFn g_cancelFetch = nullptr;
 std::string g_loadError;
 bool g_loadPermanentFailure = false;
 
@@ -63,6 +71,12 @@ bool EnsureLoaded() {
     FetchFreeFn fetchFree = reinterpret_cast<FetchFreeFn>(dlsym(handle, "FetchFree"));
     // r602: ResetPool is optional — absence only loses pool clearing.
     ResetPoolFn resetPool = reinterpret_cast<ResetPoolFn>(dlsym(handle, "ResetPool"));
+    // r1069: keyed fetch + cancel are optional — absence falls back to
+    // plain FetchToFile (watchdog still runs Go-side; only pause-time
+    // true cancellation is lost).
+    FetchToFileKeyedFn fetchToFileKeyed =
+        reinterpret_cast<FetchToFileKeyedFn>(dlsym(handle, "FetchToFileKeyed"));
+    CancelFetchFn cancelFetch = reinterpret_cast<CancelFetchFn>(dlsym(handle, "CancelFetch"));
     if (fetch == nullptr || fetchToFile == nullptr || fetchFree == nullptr) {
         g_loadError = "dlsym Fetch/FetchToFile/FetchFree failed";
         g_loadPermanentFailure = true;
@@ -74,6 +88,8 @@ bool EnsureLoaded() {
     g_fetchToFile = fetchToFile;
     g_fetchFree = fetchFree;
     g_resetPool = resetPool;
+    g_fetchToFileKeyed = fetchToFileKeyed;
+    g_cancelFetch = cancelFetch;
     g_loadError.clear();
     return true;
 }
@@ -88,6 +104,8 @@ struct FetchWork {
     // 独立操作类型区分普通请求与文件下载，不靠 destPath 是否为空猜
     bool toFile = false;
     std::string destPath;
+    // r1069: cancel key (task id); empty = unkeyed plain fetch
+    std::string cancelKey;
     std::string result;
 };
 
@@ -99,7 +117,10 @@ void Execute(napi_env /*env*/, void *data) {
     }
     pthread_rwlock_rdlock(&g_poolMu); struct PoolRdGuard { ~PoolRdGuard() { pthread_rwlock_unlock(&g_poolMu); } } poolGuard;
     char *r = nullptr;
-    if (w->toFile) {
+    if (w->toFile && !w->cancelKey.empty() && g_fetchToFileKeyed != nullptr) {
+        r = g_fetchToFileKeyed(w->url.c_str(), w->referer.c_str(), w->cookie.c_str(),
+            w->ua.c_str(), w->destPath.c_str(), w->cancelKey.c_str());
+    } else if (w->toFile) {
         r = g_fetchToFile(w->url.c_str(), w->referer.c_str(), w->cookie.c_str(), w->ua.c_str(),
             w->destPath.c_str());
     } else {
@@ -243,18 +264,46 @@ napi_value UtlsFetch(napi_env env, napi_callback_info info) {
 // r532：与 UtlsFetch 同构，多收一个 destPath（第 5 参，强制非空字符串，
 // 缺失/类型错误/为空直接抛类型错误，绝不退化成普通 Fetch 把大文件载入内存）。
 napi_value UtlsFetchToFile(napi_env env, napi_callback_info info) {
-    napi_value args[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
+    napi_value args[6] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
     auto *w = new FetchWork();
     w->toFile = true;
     size_t argc = 0;
-    if (!ReadCommonArgs(env, info, 5, w, args, &argc) || argc < 5 ||
+    if (!ReadCommonArgs(env, info, 6, w, args, &argc) || argc < 5 ||
         !GetArgString(env, args[4], &w->destPath) || w->destPath.empty()) {
         delete w;
         napi_throw_type_error(env, nullptr,
             "utlsFetchToFile: destPath must be a non-empty string");
         return nullptr;
     }
+    // r1069: optional 6th arg cancelKey (task id) — when present and a
+    // string, the fetch registers for CancelFetch; anything else keeps
+    // the plain unkeyed path.
+    if (argc >= 6) {
+        std::string key;
+        if (GetArgString(env, args[5], &key)) {
+            w->cancelKey = key;
+        }
+    }
     return StartFetchWork(env, w, "UtlsFetchToFile");
+}
+
+// r1069: cancel in-flight keyed fetches (pause/cancel/delete). Must
+// NOT take the pool rwlock — it has to interrupt requests holding the
+// read lock, not queue behind them. Returns how many were signalled
+// (0 when the bridge/libfetcher lacks the export).
+napi_value UtlsCancelFetch(napi_env env, napi_callback_info info) {
+    napi_value args[1] = {nullptr};
+    size_t argc = 1;
+    std::string key;
+    int signalled = 0;
+    if (napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) == napi_ok &&
+        argc >= 1 && GetArgString(env, args[0], &key) && !key.empty() &&
+        EnsureLoaded() && g_cancelFetch != nullptr) {
+        signalled = g_cancelFetch(key.c_str());
+    }
+    napi_value res = nullptr;
+    napi_create_int32(env, signalled, &res);
+    return res;
 }
 
 // r602: pool reset under the exclusive pool lock (waits for in-flight
@@ -276,6 +325,7 @@ napi_value Init(napi_env env, napi_value exports) {
         {"utlsFetch", nullptr, UtlsFetch, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"utlsFetchToFile", nullptr, UtlsFetchToFile, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"utlsResetPool", nullptr, UtlsResetPool, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"utlsCancelFetch", nullptr, UtlsCancelFetch, nullptr, nullptr, nullptr, napi_default, nullptr},
     };
     napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);
     return exports;

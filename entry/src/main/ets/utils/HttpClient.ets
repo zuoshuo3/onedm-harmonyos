@@ -18,6 +18,8 @@
 import http from '@ohos.net.http';
 import fs from '@ohos.file.fs';
 import { SettingsStore } from '../services/SettingsStore';
+import { CloudConfig, CloudDownloadPolicy } from '../services/CloudConfig';
+import { SniffRuleManager, DownloadHeaderRule, DownloadHeaderVariant } from '../services/SniffRuleManager';
 import { SiteSettingsStore, SiteSettings } from '../services/SiteSettingsStore';
 import { logInfo, logWarn } from './Logger';
 import { originOf, hostOf, registrableDomain, maskUrlPassword, isMediaContentType,
@@ -71,6 +73,15 @@ export const ERR_STREAM_RANGE_INVALID: string = 'STREAM_RANGE_INVALID';
  * stripFlvHeader 直播段落盘（FLV 魔数校验、续段剥头）。 */
 export interface StreamToFileOptions {
   resumeFrom: number;
+  /** r1033：有界 Range 终点（含，yt-dlp 小分片口径）；缺省/-1 为开放
+   * Range（bytes=resumeFrom-）。设了则首下（resumeFrom=0）也带 Range，
+   * 且只接受终点不超此值的 206，200（忽略 Range）判区间不合法。 */
+  rangeEnd?: number;
+  /** r1033：空闲超时（毫秒）——连续无数据到达超过此时长断流抛
+   * 2300028 供上层续传。readTimeout 是整段请求上限（r934 实证），
+   * 长文件慢速下载会被它整段掐断；改长 readTimeout + 空闲看门狗后，
+   * 有进度不掐、真卡死才掐（yt-dlp socket timeout 同口径）。 */
+  idleTimeoutMs?: number;
   /** r1011：登记到原生请求表，暂停/取消/删除时 destroy 秒断 */
   taskId?: string;
   ifRange?: string;
@@ -85,6 +96,10 @@ export interface StreamToFileOptions {
 /** r882：fetchRange 在途请求登记钩子（暂停/取消/切网时上层 destroy 秒断）。 */
 export interface FetchRangeHooks {
   taskId?: string;
+  /** 分段空闲超时（毫秒）：连续无数据到达超过此时长断流抛 2300028
+   * 交上层重试本子块；有数据到达就刷新计时，慢但在下不断。
+   * 缺省/0=旧口径（readTimeout 整块上限，探测类小请求用）。 */
+  idleTimeoutMs?: number;
   onRequestReady?: (request: http.HttpRequest) => void;
   onRequestDone?: (request: http.HttpRequest) => void;
 }
@@ -140,6 +155,15 @@ export interface RawHttpResponse {
   code: number;
   headers: Record<string, string>;
   body: ArrayBuffer;
+}
+
+/** 封顶探活响应：正文最多收 maxBytes，收满即断流（truncated=true），
+ *  服务器无视 Range 回 200 整包也不会把文件拉进内存。 */
+export interface CappedProbeResult {
+  code: number;
+  headers: Record<string, string>;
+  body: ArrayBuffer;
+  truncated: boolean;
 }
 
 export class HttpClient {
@@ -300,6 +324,12 @@ export class HttpClient {
     return { connect: 15000, read: sec * 1000 };
   }
 
+  /** 分段下载空闲阈值：设置里的下载超时改作「连续无数据」判定
+   * （默认 30 秒），不再是整块拉完的时限。下载分段路统一取此值。 */
+  static segmentIdleTimeoutMs(): number {
+    return HttpClient.timeouts().read;
+  }
+
   /** 是不是 HTTP 403：CDN 按指纹拦原生 / 签名过期都长这样（供下载引擎、HLS 共用）。 */
   static is403(e: Error): boolean {
     return (e.message ?? '').indexOf('HTTP 403') >= 0;
@@ -395,6 +425,322 @@ export class HttpClient {
     }
   }
 
+  private static applyDownloadHeaderRule(headersIn: Record<string, string>,
+    targetUrl: string, targetHost: string,
+    stripIdentifying: boolean): Record<string, string> {
+    let rule: DownloadHeaderRule | null = null;
+    try {
+      const mgr: SniffRuleManager = SniffRuleManager.getInstance();
+      rule = mgr.matchDownloadHeaderRule(targetUrl);
+    } catch (e) {
+      rule = null;
+    }
+    if (!rule) { // 逐host兜底：云端缺该host规则也兜底
+      // 内置兜底（与云端 v12 小红书规则同内容）
+      const isXhs: boolean = targetHost === 'xhscdn.com' ||
+        targetHost.endsWith('.xhscdn.com') || targetHost === 'rednotecdn.com' ||
+        targetHost.endsWith('.rednotecdn.com') ||
+        targetHost === 'ci.xiaohongshu.com';
+      if (isXhs) {
+        rule = {
+          name: '小红书图床内置兜底',
+          hostPatterns: ['xhscdn.com', 'rednotecdn.com', 'ci.xiaohongshu.com'],
+          stripHeaders: ['origin', 'accept', 'sec-fetch-*'],
+          headers: { 'Sec-Fetch-Mode': 'no-cors' },
+          imageHeaders: {
+            'Sec-Fetch-Dest': 'image',
+            'Accept': 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8'
+          },
+          videoHeaders: { 'Sec-Fetch-Dest': 'video' },
+          videoHostContains: ['sns-video'],
+          videoUrlRegex: '\\.mp4(\\?|$)',
+          defaultReferer: 'https://www.xiaohongshu.com/',
+          sameSiteHosts: ['ci.xiaohongshu.com'],
+          secFetchSite: 'cross-site',
+          sameSiteValue: 'same-site',
+          variants: []
+        };
+      }
+      if (!rule && (targetHost === 'twimg.com' ||
+        targetHost.endsWith('.twimg.com'))) {
+        rule = {
+          name: '推特媒体内置兜底', hostPatterns: ['twimg.com'],
+          stripHeaders: ['referer', 'origin'], headers: {},
+          imageHeaders: {}, videoHeaders: {}, videoHostContains: [],
+          videoUrlRegex: '', defaultReferer: '', sameSiteHosts: [],
+          secFetchSite: '', sameSiteValue: '', variants: []
+        };
+      }
+      if (!rule && (targetHost === 'googlevideo.com' ||
+        targetHost.endsWith('.googlevideo.com'))) {
+        rule = HttpClient.googleVideoFallbackRule();
+      }
+      // 百度 PCS 防盗链反浏览器指纹：桌面/移动 Chrome UA + Sec-Fetch/
+      // Sec-CH 整套浏览器头必 403（真机 r1056 实证），非浏览器 UA 才
+      // 放行（官方 SDK 要求 UA 含 pan.baidu.com）。换 pan.baidu.com
+      // UA、剥 Origin/Sec-Fetch/Sec-CH、Referer=pan 首页；候选已带
+      // 探活通过的非浏览器 UA（pan/netdisk/aria2）时不覆盖（apply
+      // 里守卫）；Cookie 由候选透传三件套（见 BaiduShare），不动。
+      if (!rule && (targetHost === 'pcs.baidu.com' ||
+        targetHost.endsWith('.pcs.baidu.com') ||
+        targetHost === 'baidupcs.com' ||
+        targetHost.endsWith('.baidupcs.com'))) {
+        rule = {
+          name: '百度PCS直链内置兜底',
+          hostPatterns: ['pcs.baidu.com', 'baidupcs.com'],
+          stripHeaders: ['origin', 'sec-fetch-*', 'sec-ch-*'],
+          headers: {
+            'User-Agent': 'pan.baidu.com'
+          },
+          imageHeaders: {}, videoHeaders: {},
+          videoHostContains: [], videoUrlRegex: '',
+          defaultReferer: 'https://pan.baidu.com/',
+          sameSiteHosts: [], secFetchSite: '', sameSiteValue: '',
+          variants: []
+        };
+      }
+      // 阿里云盘 CDN 签名链 x-oss-additional-headers=referer，认
+      // Referer www.aliyundrive.com（候选带 alipan.com 必 403，r1063
+      // 实证）；headers 里 Referer 强制覆盖候选原 Referer，
+      // defaultReferer 只补缺不能纠错。桌面 UA，
+      // 剥 Origin/Sec-Fetch/Sec-CH 浏览器组合头防 403（存量任务重试同吃）。
+      if (!rule && (targetHost === 'aliyundrive.net' ||
+        targetHost.endsWith('.aliyundrive.net') ||
+        targetHost === 'alipan.com' || targetHost.endsWith('.alipan.com') ||
+        targetHost === 'aliyundrive.com' ||
+        targetHost.endsWith('.aliyundrive.com'))) {
+        rule = {
+          name: '阿里云盘直链内置兜底',
+          hostPatterns: ['aliyundrive.net', 'alipan.com', 'aliyundrive.com'],
+          stripHeaders: ['origin', 'sec-fetch-*', 'sec-ch-*'],
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) ' +
+              'AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+            'Referer': 'https://www.aliyundrive.com/'
+          },
+          imageHeaders: {}, videoHeaders: {},
+          videoHostContains: [], videoUrlRegex: '',
+          defaultReferer: 'https://www.aliyundrive.com/',
+          sameSiteHosts: [], secFetchSite: '', sameSiteValue: '',
+          variants: []
+        };
+      }
+    }
+    if (!rule) {
+      return headersIn;
+    }
+    let isVideo: boolean = false;
+    for (const frag of rule.videoHostContains) {
+      if (frag.length > 0 && targetHost.indexOf(frag.toLowerCase()) >= 0) {
+        isVideo = true;
+      }
+    }
+    if (!isVideo && rule.videoUrlRegex.length > 0) {
+      try {
+        isVideo = new RegExp(rule.videoUrlRegex, 'i').test(targetUrl);
+      } catch (e) {
+        isVideo = false;
+      }
+    }
+    const variant: DownloadHeaderVariant | null =
+      HttpClient.matchDownloadHeaderVariant(rule, targetUrl, headersIn);
+    const allStrip: string[] = rule.stripHeaders.concat(
+      variant ? variant.stripHeaders : []);
+    let kept: Record<string, string> = {};
+    let origReferer: string = '';
+    for (const key of Object.keys(headersIn)) {
+      const lower: string = key.toLowerCase();
+      if (lower === 'referer') {
+        origReferer = headersIn[key];
+        continue;
+      }
+      let stripped: boolean = false;
+      for (const pat of allStrip) {
+        const p: string = pat.toLowerCase();
+        if (p.endsWith('*') ? lower.startsWith(p.substring(0, p.length - 1))
+          : lower === p) {
+          stripped = true;
+        }
+      }
+      if (!stripped) {
+        kept[key] = headersIn[key];
+      }
+    }
+    // 已有头大小写归一：同名只留首个，避免规则键与已有键双发
+    const deduped: Record<string, string> = {};
+    for (const exist of Object.keys(kept)) {
+      let dup: boolean = false;
+      for (const dk of Object.keys(deduped)) {
+        if (dk.toLowerCase() === exist.toLowerCase()) {
+          dup = true;
+        }
+      }
+      if (!dup) {
+        deduped[exist] = kept[exist];
+      }
+    }
+    kept = deduped;
+    let ruleReferer: string = '';
+    const apply = (src: Record<string, string>): void => {
+      for (const k of Object.keys(src)) {
+        const lower: string = k.toLowerCase();
+        if (stripIdentifying && (lower === 'referer' || lower === 'origin' ||
+          lower === 'dnt')) {
+          continue;
+        }
+        if (lower === 'referer') {
+          ruleReferer = src[k];
+          continue;
+        }
+        if (lower === 'user-agent' &&
+          (targetHost === 'pcs.baidu.com' ||
+            targetHost.endsWith('.pcs.baidu.com') ||
+            targetHost === 'baidupcs.com' ||
+            targetHost.endsWith('.baidupcs.com'))) {
+          // 候选已带探活通过的非浏览器 UA 时保留，不被规则第一档覆盖；
+          // 存量任务的浏览器 UA 则换成规则 UA。
+          let existingUa: string = '';
+          for (const ek of Object.keys(kept)) {
+            if (ek.toLowerCase() === 'user-agent') {
+              existingUa = kept[ek];
+            }
+          }
+          if (existingUa === 'pan.baidu.com' ||
+            existingUa.startsWith('netdisk;') ||
+            existingUa.startsWith('aria2/')) {
+            continue;
+          }
+        }
+        kept[k] = src[k];
+      }
+    };
+    apply(rule.headers);
+    apply(isVideo ? rule.videoHeaders : rule.imageHeaders);
+    if (variant) {
+      let hasUa: boolean = false;
+      for (const k of Object.keys(headersIn)) {
+        if (k.toLowerCase() === 'user-agent' && headersIn[k].length > 0) {
+          hasUa = true;
+        }
+      }
+      for (const k of Object.keys(variant.headers)) {
+        if (variant.uaOnlyIfMissing && hasUa &&
+          k.toLowerCase() === 'user-agent') {
+          continue;
+        }
+        const single: Record<string, string> = {};
+        single[k] = variant.headers[k];
+        apply(single);
+      }
+      if (variant.forceReferer.length > 0) {
+        ruleReferer = variant.forceReferer;
+      }
+      if (variant.forceOrigin.length > 0 && !stripIdentifying) {
+        kept['Origin'] = variant.forceOrigin;
+      }
+    }
+    if (rule.secFetchSite.length > 0) {
+      let sameSite: boolean = false;
+      for (const h of rule.sameSiteHosts) {
+        if (h.trim().toLowerCase() === targetHost) {
+          sameSite = true;
+        }
+      }
+      kept['Sec-Fetch-Site'] = sameSite && rule.sameSiteValue.length > 0
+        ? rule.sameSiteValue : rule.secFetchSite;
+    }
+    if (!stripIdentifying) {
+      const stripReferer: boolean = allStrip.some(
+        (x: string) => x.trim().toLowerCase() === 'referer');
+      const finalReferer: string = ruleReferer.length > 0 ? ruleReferer :
+        (stripReferer ? '' : (origReferer.length > 0 ? origReferer :
+          rule.defaultReferer));
+      if (finalReferer.length > 0) {
+        kept['Referer'] = finalReferer;
+      }
+    }
+    return kept;
+  }
+
+  private static matchDownloadHeaderVariant(rule: DownloadHeaderRule,
+    targetUrl: string,
+    headersIn: Record<string, string>): DownloadHeaderVariant | null {
+    let existingUa: string = '';
+    for (const k of Object.keys(headersIn)) {
+      if (k.toLowerCase() === 'user-agent') {
+        existingUa = headersIn[k];
+      }
+    }
+    for (const variant of rule.variants) {
+      if (variant.matchExistingUaContains.length > 0) {
+        if (existingUa.indexOf(variant.matchExistingUaContains) >= 0) {
+          return variant;
+        }
+        continue;
+      }
+      if (variant.matchQueryParam.length === 0) {
+        return variant;
+      }
+      const re: RegExp = new RegExp(
+        '[?&]' + variant.matchQueryParam + '=([A-Za-z0-9_]+)');
+      const m: RegExpExecArray | null = re.exec(targetUrl);
+      const value: string = m && m[1] ? m[1] : '';
+      for (const v of variant.matchValues) {
+        if (v === '*' || v === value) {
+          return variant;
+        }
+      }
+    }
+    return null;
+  }
+
+  /** 内置兜底（与云端 v13 YouTube 规则同内容，旧规则包时用） */
+  private static googleVideoFallbackRule(): DownloadHeaderRule {
+    const nativeStrip: string[] = ['referer', 'origin', 'sec-fetch-*'];
+    const mk = (values: string[], ua: string, strip: string[],
+      forceReferer: string, forceOrigin: string,
+      uaContains: string = ''): DownloadHeaderVariant => {
+      const headers: Record<string, string> = {};
+      if (ua.length > 0) {
+        headers['User-Agent'] = ua;
+      }
+      return {
+        matchQueryParam: 'c', matchValues: values,
+        matchExistingUaContains: uaContains, stripHeaders: strip,
+        headers: headers, uaOnlyIfMissing: true,
+        forceReferer: forceReferer, forceOrigin: forceOrigin
+      };
+    };
+    return {
+      name: 'YouTube直链内置兜底', hostPatterns: ['googlevideo.com'],
+      stripHeaders: [], headers: {}, imageHeaders: {}, videoHeaders: {},
+      videoHostContains: [], videoUrlRegex: '', defaultReferer: '',
+      sameSiteHosts: [], secFetchSite: '', sameSiteValue: '',
+      variants: [
+        mk([], '', nativeStrip, '', '', 'Cobalt/4.13031'),
+        mk(['MWEB'],
+          'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36',
+          [], 'https://m.youtube.com/', 'https://m.youtube.com'),
+        mk(['ANDROID_VR'],
+          'com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12; en_US; Quest 3) gzip',
+          nativeStrip, '', ''),
+        mk(['IOS'],
+          'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_1 like Mac OS X)',
+          nativeStrip, '', ''),
+        mk(['ANDROID'],
+          'com.google.android.youtube/21.26.364 (Linux; U; Android 11) gzip',
+          nativeStrip, '', ''),
+        mk(['WEB_EMBEDDED'],
+          'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.5 Safari/605.1.15,gzip(gfe)',
+          [], 'https://www.youtube.com/', 'https://www.youtube.com'),
+        mk(['WEB', 'TVHTML5', ''],
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+          [], 'https://www.youtube.com/', 'https://www.youtube.com'),
+        mk(['*'], '', nativeStrip, '', '')
+      ]
+    };
+  }
+
   static buildDownloadHeaders(referer: string, cookies: string, additionalHeadersJson: string,
     targetUrl: string = '', sourcePageUrl: string = ''): Record<string, string> {
     let headers: Record<string, string> = {};
@@ -412,10 +758,8 @@ export class HttpClient {
     } catch (e) {
       // 忽略，按默认发
     }
-    // r751：twimg.com 媒体 CDN 带 Referer/Origin 反而 403（X 图片直链口径），不发
     const targetHost: string = targetUrl.length > 0 ? hostOf(targetUrl).toLowerCase() : '';
-    const isTwimg: boolean = targetHost === 'twimg.com' || targetHost.endsWith('.twimg.com');
-    if (referer.length > 0 && !stripIdentifying && !isTwimg) {
+    if (referer.length > 0 && !stripIdentifying) {
       headers['Referer'] = referer;
       const origin: string = originOf(referer);
       if (origin.length > 0) {
@@ -463,60 +807,12 @@ export class HttpClient {
         // 请求头 JSON 解析失败就忽略，只用 Referer/Cookie
       }
     }
-    // r753：googlevideo 直链身份对齐。直链 query 的 c= 是签发客户端
-    // （MWEB/WEB/ANDROID_VR…），下载 UA/Referer/Origin 必须与签发客户端
-    // 一致，整段 GET + 浏览器 UA + www Referer 混搭会被 403（11:07 真机
-    // MWEB itag18 实证）。候选已带对齐头时不覆盖；旧任务（候选没带头）
-    // 按 c= 现场补齐，重试即可恢复。原生客户端不发 Referer/Origin/Sec-Fetch。
-    if (targetHost === 'googlevideo.com' || targetHost.endsWith('.googlevideo.com')) {
-      const clientMatch: RegExpExecArray | null = /[?&]c=([A-Za-z0-9_]+)/.exec(targetUrl);
-      const client: string = clientMatch && clientMatch[1] ? clientMatch[1] : '';
-      const isWebClient: boolean = client === 'WEB' || client === 'MWEB' ||
-        client === 'WEB_EMBEDDED' || client === 'TVHTML5' || client === '';
-      let hasUa: boolean = false;
-      for (const key of Object.keys(headers)) {
-        if (key.toLowerCase() === 'user-agent') {
-          hasUa = true;
-        }
-      }
-      if (!hasUa) {
-        if (client === 'MWEB') {
-          headers['User-Agent'] =
-            'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36';
-        } else if (client === 'ANDROID_VR') {
-          headers['User-Agent'] =
-            'com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12; en_US; Quest 3) gzip';
-        } else if (client === 'IOS') {
-          headers['User-Agent'] =
-            'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_1 like Mac OS X)';
-        } else if (client === 'ANDROID') {
-          headers['User-Agent'] =
-            'com.google.android.youtube/21.26.364 (Linux; U; Android 11) gzip';
-        } else if (client === 'WEB_EMBEDDED') {
-          headers['User-Agent'] =
-            'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.5 Safari/605.1.15,gzip(gfe)';
-        } else if (client === 'WEB' || client === 'TVHTML5') {
-          headers['User-Agent'] =
-            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
-        }
-      }
-      if (isWebClient && !stripIdentifying) {
-        const ytOrigin: string = client === 'MWEB'
-          ? 'https://m.youtube.com' : 'https://www.youtube.com';
-        headers['Referer'] = `${ytOrigin}/`;
-        headers['Origin'] = ytOrigin;
-      } else if (!isWebClient) {
-        const stripKeys: string[] = ['referer', 'origin', 'sec-fetch-dest',
-          'sec-fetch-mode', 'sec-fetch-site'];
-        const kept: Record<string, string> = {};
-        for (const key of Object.keys(headers)) {
-          if (!stripKeys.includes(key.toLowerCase())) {
-            kept[key] = headers[key];
-          }
-        }
-        headers = kept;
-      }
-    }
+    // r1019：下载请求头云端规则（downloadHeaderRules）——图床防盗链
+    // 身份对齐改由 /rules 下发，改规则递增 version 即生效不用更新软件。
+    // 旧规则包（无此字段）时用内置小红书兜底，云端带字段后以云端为准
+    // （空数组=明确停用）。stripIdentifying 时不补 Referer。
+    headers = HttpClient.applyDownloadHeaderRule(headers, targetUrl, targetHost,
+      stripIdentifying);
     return headers;
   }
 
@@ -552,6 +848,29 @@ export class HttpClient {
     }
     if (explicitUa.length > 0) {
       out['User-Agent'] = explicitUa;
+      // Sec-CH 三件套随显式 UA 对齐：默认头是 Android 移动版，桌面 UA
+      // 配移动 Sec-CH 是伪造组合会被严的 CDN 403；非浏览器 UA（百度
+      // PCS 的 pan.baidu.com/netdisk/aria2、YouTube 原生客户端 UA）
+      // 根本不该带 Sec-CH，整套剥掉。
+      const chromeVer: RegExpExecArray | null =
+        /Chrome\/(\d+)/.exec(explicitUa);
+      if (chromeVer !== null) {
+        out['Sec-CH-UA'] = `"Chromium";v="${chromeVer[1]}", ` +
+          `"Google Chrome";v="${chromeVer[1]}", "Not-A.Brand";v="99"`;
+        out['Sec-CH-UA-Mobile'] =
+          explicitUa.indexOf('Mobile') >= 0 ? '?1' : '?0';
+        out['Sec-CH-UA-Platform'] = explicitUa.indexOf('Windows NT') >= 0 ?
+          '"Windows"' : '"Android"';
+      } else {
+        const filtered: Record<string, string> = {};
+        for (const key of Object.keys(out)) {
+          if (key !== 'Sec-CH-UA' && key !== 'Sec-CH-UA-Mobile' &&
+            key !== 'Sec-CH-UA-Platform') {
+            filtered[key] = out[key];
+          }
+        }
+        return filtered;
+      }
       return out;
     }
     if (HttpClient.webUserAgent.length > 0) {
@@ -623,7 +942,7 @@ export class HttpClient {
    */
   static async fetchRaw(url: string, method: string, extraHeaders?: Record<string, string>,
     bodyText: string = '', maxRedirects: number = -1,
-    taskId: string = ''): Promise<RawHttpResponse> {
+    taskId: string = '', readTimeoutMs: number = 0): Promise<RawHttpResponse> {
     const upper: string = method.toUpperCase();
     if (upper !== 'GET' && upper !== 'POST' && upper !== 'PUT' && upper !== 'DELETE' &&
       upper !== 'HEAD' && upper !== 'OPTIONS') {
@@ -650,7 +969,10 @@ export class HttpClient {
         header: HttpClient.mergeHeaders(HttpClient.defaultHeaders, extraHeaders),
         expectDataType: http.HttpDataType.ARRAY_BUFFER,
         connectTimeout: t.connect,
-        readTimeout: Math.min(t.read, 30000)
+        // r1049：图集抓完一次性全出，解析请求可显式放宽整段读超时
+        // （默认仍封顶 30 秒，其余调用方不变）
+        readTimeout: readTimeoutMs > 0 ? readTimeoutMs :
+          Math.min(t.read, 30000)
       };
       if (bodyText.length > 0 && upper !== 'GET' && upper !== 'HEAD') {
         reqOptions.extraData = bodyText;
@@ -671,6 +993,239 @@ export class HttpClient {
       HttpClient.untrackRequest(taskId, request);
       HttpClient.cancelledRequests.delete(request);
       request.destroy();
+    }
+  }
+
+  /**
+   * 只取首个重定向 Location，不跟随下载正文。
+   * fetchRaw 传 maxRedirects=0 时鸿蒙 HTTP 不回 302 响应、直接抛
+   * 2300047（重定向次数超限，真机阿里 /v2/file/download 实证），
+   * 拿不到 Location。改 requestInStream：headersReceive 对中间
+   * 重定向响应也会触发（fetchCapped 已实证），一见 3xx+Location
+   * 立即 destroy 并返回；非 3xx（或无 Location）返回空串。
+   * 不设 maxRedirects，避免先抛错后到头；destroy 抢在跟随完成前。
+   */
+  static async fetchRedirectLocation(url: string,
+    extraHeaders: Record<string, string>): Promise<string> {
+    const request: http.HttpRequest = http.createHttp();
+    const t: Timeouts = HttpClient.timeouts();
+    let settled: boolean = false;
+    let finish: (loc: string) => void = (_loc: string): void => {
+    };
+    const headersHandler = (header: Object): void => {
+      if (settled) {
+        return;
+      }
+      const raw: Record<string, Object> = header as Record<string, Object>;
+      let status: number = -1;
+      let loc: string = '';
+      for (const key of Object.keys(raw)) {
+        const lk: string = key.toLowerCase();
+        const value: string = `${raw[key]}`;
+        if (lk === 'location') {
+          loc = value;
+        } else if (lk === 'status-line' || lk === ':status' ||
+          lk === 'status') {
+          const m: RegExpExecArray | null =
+            /^(?:HTTP\/[\d.]+\s+)?(\d{3})(?:\s|$)/i.exec(value.trim());
+          if (m !== null) {
+            status = parseInt(m[1], 10);
+          }
+        } else if (lk.startsWith('http/')) {
+          const m: RegExpExecArray | null =
+            /^HTTP\/[\d.]+\s+(\d{3})(?:\s|$)/i.exec(key);
+          if (m !== null) {
+            status = parseInt(m[1], 10);
+          }
+        }
+      }
+      if (status >= 100 && status < 200) {
+        return;
+      }
+      // 首个真实响应头即定案：3xx 带 Location 返回它，其余空串
+      finish(status >= 300 && status < 400 ? loc : '');
+    };
+    const dataHandler = (_chunk: ArrayBuffer): void => {
+      // 正文不要：头还没定案就先到数据说明不是重定向，空串定案
+      finish('');
+    };
+    try {
+      const loc: string = await new Promise<string>(
+        (resolve: (loc: string) => void): void => {
+          finish = (value: string): void => {
+            if (settled) {
+              return;
+            }
+            settled = true;
+            resolve(value);
+            try { request.destroy(); } catch (e) { /* 已断开忽略 */ }
+          };
+          request.on('headersReceive', headersHandler);
+          request.on('dataReceive', dataHandler);
+          const headers: Record<string, string> =
+            HttpClient.mergeHeaders(HttpClient.defaultHeaders, extraHeaders);
+          headers['Accept-Encoding'] = 'identity';
+          request.requestInStream(url, {
+            method: http.RequestMethod.GET,
+            header: headers,
+            expectDataType: http.HttpDataType.ARRAY_BUFFER,
+            connectTimeout: t.connect,
+            readTimeout: Math.min(t.read, 30000)
+          }).then((_code: number): void => {
+            finish('');
+          }).catch((_e: Object): void => {
+            finish('');
+          });
+        });
+      return loc;
+    } finally {
+      settled = true;
+      try { request.off('headersReceive', headersHandler); } catch (e) { /* 忽略 */ }
+      try { request.off('dataReceive', dataHandler); } catch (e) { /* 忽略 */ }
+      try { request.destroy(); } catch (e) { /* 忽略 */ }
+    }
+  }
+
+  /**
+   * 封顶探活：流式收正文最多 maxBytes，收满立即断流返回（不等整包）。
+   * 给「Range 探活但要看正文是不是小错误体」的场景用——fetchRange 严格
+   * 校验区间字节数，服务器回 206 头却塞 77 字节 JSON 错误体时只会抛
+   * SHORT_READ 分不清是真短读还是错误体；这里把状态/头/正文原样交
+   * 调用方判读。非 2xx 不抛错；重定向中间响应正文丢弃、等最终响应。
+   */
+  static async fetchCapped(url: string, extraHeaders: Record<string, string>,
+    maxBytes: number): Promise<CappedProbeResult> {
+    const request: http.HttpRequest = http.createHttp();
+    const t: Timeouts = HttpClient.timeouts();
+    const chunks: Array<ArrayBuffer> = [];
+    let received: number = 0;
+    let truncated: boolean = false;
+    let respHeaders: Record<string, string> = {};
+    let headerStatus: number = -1;
+    let settled: boolean = false;
+    let finish: (code: number) => void = (_code: number): void => {
+    };
+    const headersHandler = (header: Object): void => {
+      if (settled) {
+        return;
+      }
+      const headers: Record<string, string> = {};
+      const raw: Record<string, Object> = header as Record<string, Object>;
+      for (const key of Object.keys(raw)) {
+        headers[key] = `${raw[key]}`;
+      }
+      let status: number = -1;
+      for (const key of Object.keys(headers)) {
+        const lower: string = key.toLowerCase();
+        if (lower === 'status-line' || lower === ':status' || lower === 'status') {
+          const m: RegExpExecArray | null =
+            /^(?:HTTP\/[\d.]+\s+)?(\d{3})(?:\s|$)/i.exec(headers[key].trim());
+          if (m !== null) {
+            status = parseInt(m[1], 10);
+            break;
+          }
+        } else if (lower.startsWith('http/')) {
+          const m: RegExpExecArray | null =
+            /^HTTP\/[\d.]+\s+(\d{3})(?:\s|$)/i.exec(key);
+          if (m !== null) {
+            status = parseInt(m[1], 10);
+            break;
+          }
+        }
+      }
+      if (status >= 300 && status < 400) {
+        // 重定向中间响应：丢弃已收正文，等最终响应头覆盖
+        chunks.length = 0;
+        received = 0;
+        truncated = false;
+        headerStatus = status;
+        return;
+      }
+      if (status >= 100 && status < 200) {
+        return;
+      }
+      respHeaders = headers;
+      if (status > 0) {
+        headerStatus = status;
+      }
+    };
+    const dataHandler = (chunk: ArrayBuffer): void => {
+      if (settled || chunk.byteLength === 0) {
+        return;
+      }
+      if (headerStatus >= 300 && headerStatus < 400) {
+        return;
+      }
+      const room: number = maxBytes - received;
+      if (room <= 0) {
+        truncated = true;
+        finish(headerStatus);
+        return;
+      }
+      if (chunk.byteLength > room) {
+        chunks.push(chunk.slice(0, room));
+        received += room;
+        truncated = true;
+        finish(headerStatus);
+        return;
+      }
+      chunks.push(chunk);
+      received += chunk.byteLength;
+      if (received >= maxBytes) {
+        truncated = true;
+        finish(headerStatus);
+      }
+    };
+    try {
+      const code: number = await new Promise<number>(
+        (resolve: (code: number) => void, reject: (err: Object) => void): void => {
+          finish = (finalCode: number): void => {
+            if (settled) {
+              return;
+            }
+            settled = true;
+            resolve(finalCode);
+            try { request.destroy(); } catch (e) { /* 已断开忽略 */ }
+          };
+          request.on('headersReceive', headersHandler);
+          request.on('dataReceive', dataHandler);
+          const headers: Record<string, string> =
+            HttpClient.mergeHeaders(HttpClient.defaultHeaders, extraHeaders);
+          headers['Accept-Encoding'] = 'identity';
+          request.requestInStream(url, {
+            method: http.RequestMethod.GET,
+            header: headers,
+            expectDataType: http.HttpDataType.ARRAY_BUFFER,
+            connectTimeout: t.connect,
+            readTimeout: Math.min(t.read, 10000)
+          }).then((streamCode: number): void => {
+            finish(streamCode > 0 ? streamCode : headerStatus);
+          }).catch((e: Object): void => {
+            if (!settled) {
+              settled = true;
+              reject(e);
+            }
+          });
+        });
+      const body: Uint8Array = new Uint8Array(received);
+      let offset: number = 0;
+      for (const chunk of chunks) {
+        body.set(new Uint8Array(chunk), offset);
+        offset += chunk.byteLength;
+      }
+      return {
+        code: code > 0 ? code : headerStatus,
+        headers: respHeaders,
+        body: body.buffer as ArrayBuffer,
+        truncated: truncated
+      };
+    } catch (e) {
+      throw HttpClient.normalizeError(e as Object);
+    } finally {
+      settled = true;
+      try { request.off('headersReceive', headersHandler); } catch (e) { /* 忽略 */ }
+      try { request.off('dataReceive', dataHandler); } catch (e) { /* 忽略 */ }
+      try { request.destroy(); } catch (e) { /* 忽略 */ }
     }
   }
 
@@ -892,6 +1447,11 @@ export class HttpClient {
     HttpClient.trackRequest(options?.taskId ?? '', request);
     const t: Timeouts = override ?? HttpClient.timeouts();
     const resumeFrom: number = options?.resumeFrom ?? 0;
+    const reqRangeEnd: number = options?.rangeEnd ?? -1;
+    const boundedRange: boolean = reqRangeEnd >= resumeFrom &&
+      options?.liveStream !== true;
+    const idleTimeoutMs: number = options?.idleTimeoutMs ?? 0;
+    let lastDataAt: number = Date.now();
     const liveStream: boolean = options?.liveStream === true;
     const appendFrom: number = liveStream ? (options?.appendFrom ?? 0) : 0;
     const stripFlvHeader: boolean = liveStream && options?.stripFlvHeader === true;
@@ -991,7 +1551,21 @@ export class HttpClient {
       }
     };
 
-    const enqueueWrite = (chunk: ArrayBuffer): void => {
+    let acceptedBytes: number = resumeFrom;
+    const enqueueWrite = (rawChunk: ArrayBuffer): void => {
+      // r1033：有界分片正文超发截断到区间终点，超长字节不落盘，
+      // 防文件实际长度与分片偏移脱节、下一片 append 核对必挂
+      let chunk: ArrayBuffer = rawChunk;
+      if (boundedRange) {
+        const allowed: number = reqRangeEnd + 1 - acceptedBytes;
+        if (allowed <= 0) {
+          return;
+        }
+        if (chunk.byteLength > allowed) {
+          chunk = chunk.slice(0, allowed);
+        }
+      }
+      acceptedBytes += chunk.byteLength;
       let offset: number = 0;
       while (offset < chunk.byteLength) {
         const end: number = Math.min(chunk.byteLength, offset + WRITE_SLICE);
@@ -1206,6 +1780,7 @@ export class HttpClient {
     };
 
     const headersHandler = (header: Object): void => {
+      lastDataAt = Date.now();
       if (decided || rangeInvalid) {
         return;
       }
@@ -1305,9 +1880,14 @@ export class HttpClient {
           const end: number = m ? parseInt(m[2], 10) : -1;
           const rangeTotal: number = m && m[3] !== '*' ? parseInt(m[3], 10) : -1;
           const expectedTotal: number = options?.expectedTotal ?? -1;
+          // r1033：有界分片以服务器 Content-Range 总量为准（候选透传
+          // 大小可能不准），不一致不判死，上层按 result.total 修正；
+          // 开放续传仍严格核对 expectedTotal 防新旧文件拼接
           const valid: boolean = start === resumeFrom && end >= start &&
+            (!boundedRange || end <= reqRangeEnd) &&
             (rangeTotal < 0 || end < rangeTotal) &&
-            (expectedTotal <= 0 || rangeTotal < 0 || rangeTotal === expectedTotal);
+            (boundedRange || expectedTotal <= 0 || rangeTotal < 0 ||
+              rangeTotal === expectedTotal);
           if (valid) {
             rangeEnd = end;
             if (rangeTotal > 0) {
@@ -1326,6 +1906,12 @@ export class HttpClient {
               `头=${contentRange}），回退全量重下`);
             try { request.destroy(); } catch (e) { /* 已断开则忽略 */ }
           }
+        } else if (status === 200 && boundedRange) {
+          // r1033：有界分片请求回 200 = 服务器忽略 Range，正文是整文件，
+          // 写进分片偏移必错位；判区间不合法交上层处理，绝不落盘
+          rangeInvalid = true;
+          logWarn(`Range 试探: 有界分片 ${resumeFrom}-${reqRangeEnd} 回 200，拒绝落盘`);
+          try { request.destroy(); } catch (e) { /* 已断开则忽略 */ }
         } else if (status === 200) {
           rangeEnd = -1;
           // r936：200 的 Content-Length 就是整文件总大小，必须纳入完成
@@ -1380,6 +1966,9 @@ export class HttpClient {
     };
 
     const dataHandler = (chunk: ArrayBuffer): void => {
+      if (chunk.byteLength > 0) {
+        lastDataAt = Date.now();
+      }
       if (stopReason !== null || rangeInvalid) {
         return;
       }
@@ -1422,7 +2011,7 @@ export class HttpClient {
             const htmlish: boolean = lower.startsWith('<!doctype') ||
               lower.startsWith('<html') || lower.startsWith('<head') ||
               lower.startsWith('<body') || lower.startsWith('<?xml');
-            if ((resumeFrom === 0 || waitingResume200) && !htmlish) {
+            if (!boundedRange && (resumeFrom === 0 || waitingResume200) && !htmlish) {
               logInfo(`Range 试探: 状态未知但正文已缓冲 ${pendingBytes} 字节且非 HTML，零起点直接落盘`);
               openForWrite(false);
             } else {
@@ -1477,8 +2066,9 @@ export class HttpClient {
         }
         headers = filtered;
       }
-      if (resumeFrom > 0 && !liveStream) {
-        headers['Range'] = `bytes=${resumeFrom}-`;
+      if ((resumeFrom > 0 || boundedRange) && !liveStream) {
+        headers['Range'] = boundedRange
+          ? `bytes=${resumeFrom}-${reqRangeEnd}` : `bytes=${resumeFrom}-`;
         // 审查 777：带 If-Range 做远端版本校验，文件换了服务器回 200，
         // 走 verifyResume200 校验而不是把新文件尾巴拼到旧文件上
         const ifRange: string = options?.ifRange ?? '';
@@ -1486,9 +2076,12 @@ export class HttpClient {
           headers['If-Range'] = ifRange;
         }
       }
-      if (liveStream) {
+      if (liveStream || idleTimeoutMs > 0) {
         // r932 停录看门狗：直播流无数据时 dataReceive 不触发，暂停/删除
-        // 原先要等 readTimeout（60s）才停；每 500ms 查 shouldStop 立即断流
+        // 原先要等 readTimeout（60s）才停；每 500ms 查 shouldStop 立即断流。
+        // r1033 扩到空闲超时：长 readTimeout 下真卡死靠它断（有数据到达
+        // 就刷新 lastDataAt，慢速有进度永不误掐），断流抛 2300028 续传。
+        lastDataAt = Date.now();
         liveWatchdog = setInterval((): void => {
           if (stopReason !== null) {
             return;
@@ -1501,7 +2094,16 @@ export class HttpClient {
           }
           if (decision !== 'continue') {
             stopReason = decision;
-            logInfo(`[r932] 直播停录看门狗触发 decision=${decision}`);
+            logInfo(`[r932] 流式停流看门狗触发 decision=${decision}`);
+            try { request.destroy(); } catch (e) { /* 忽略 */ }
+            return;
+          }
+          if (idleTimeoutMs > 0 && streamErrorMessage.length === 0 &&
+            Date.now() - lastDataAt > idleTimeoutMs) {
+            streamErrorMessage = `code=2300028 Operation timeout` +
+              `（${Math.round(idleTimeoutMs / 1000)}秒无数据，断流续传）`;
+            logWarn(`[r1033] 流式空闲超时断流 idleMs=${idleTimeoutMs} ` +
+              `received=${received} total=${total}`);
             try { request.destroy(); } catch (e) { /* 忽略 */ }
           }
         }, 500);
@@ -1513,6 +2115,12 @@ export class HttpClient {
         connectTimeout: t.connect,
         readTimeout: t.read
       });
+      // r1033：请求已 settled 就停看门狗，写队列排空慢/后台冻结恢复
+      // 的时钟跳变不得把已下完的响应误判空闲超时
+      if (liveWatchdog >= 0) {
+        clearInterval(liveWatchdog);
+        liveWatchdog = -1;
+      }
       // 等异步写队列排空再判定（暂停保留已写进度，取消丢弃队列）
       await flushWrites();
       if (alreadyComplete) {
@@ -1528,6 +2136,11 @@ export class HttpClient {
       if (rangeInvalid) {
         throw new Error(`${ERR_STREAM_RANGE_INVALID}: Range 试探不合法`);
       }
+      // r1033：空闲看门狗断流时 responseCode 可能为 0，先抛空闲超时
+      // 真因，别误报 HTTP 0 掩盖可续传的超时
+      if (streamErrorMessage.length > 0 && stopReason === null) {
+        throw new Error(streamErrorMessage);
+      }
       if (responseCode !== 200 && responseCode !== 206) {
         throw new Error(`HTTP ${responseCode}`);
       }
@@ -1539,6 +2152,11 @@ export class HttpClient {
         if (streamErrorMessage.length > 0) {
           throw new Error(streamErrorMessage);
         }
+      }
+      if (!decided && boundedRange) {
+        // r1033：有界分片响应头始终未判定（200 拒绝被绕过/错误页），
+        // 正文再像也不能当分片落盘，判区间不合法交上层降级
+        throw new Error(`${ERR_STREAM_RANGE_INVALID}: 有界分片响应头未判定`);
       }
       if (!decided && !liveStream) {
         if (responseCode === 206) {
@@ -1589,7 +2207,9 @@ export class HttpClient {
         throw new Error(`${ERR_SHORT_READ}: 流式下载区间未写满（已写 ${received}，` +
           `区间终点 ${rangeEnd}）`);
       }
-      if (!liveStream && total > 0 && received !== total) {
+      // r1033：有界分片（rangeEnd<total-1）已由上方区间终点核对，
+      // received 本就小于整文件 total，不得再按整文件判短读
+      if (!liveStream && rangeEnd < 0 && total > 0 && received !== total) {
         logWarn(`[r936] 大小不一致 downloaded=${received} total=${total} ` +
           `判失败重试（流式 Content-Length 核对）`);
         throw new Error(`${ERR_SHORT_READ}: 流式下载大小不符（已写 ${received}，` +
@@ -1707,6 +2327,10 @@ export class HttpClient {
     // r813：服务端可回缩短的 206 子区间（PikPak CDN 实证只给约460KB），
     // 起点对齐、终点在请求区间内即接受实际字节，上层从 end+1 继续。
     let actualExpected: number = expected;
+    // 空闲看门狗状态（idleTimeoutMs>0 时启用，口径同 streamToFile r1033）
+    const idleTimeoutMs: number = hooks?.idleTimeoutMs ?? 0;
+    let lastDataAt: number = Date.now();
+    let idleWatchdog: number = -1;
 
     const failTerminal = (message: string): void => {
       if (terminalError.length === 0) {
@@ -1751,6 +2375,7 @@ export class HttpClient {
     };
 
     const headersHandler = (header: Object): void => {
+      lastDataAt = Date.now();
       if (terminalError.length > 0) {
         return;
       }
@@ -1828,6 +2453,9 @@ export class HttpClient {
     };
 
     const dataHandler = (chunk: ArrayBuffer): void => {
+      if (chunk.byteLength > 0) {
+        lastDataAt = Date.now();
+      }
       if (terminalError.length > 0 || chunk.byteLength === 0) {
         return;
       }
@@ -1841,6 +2469,9 @@ export class HttpClient {
     };
 
     const progressHandler = (info: http.DataReceiveProgressInfo): void => {
+      if (info.receiveSize > received) {
+        lastDataAt = Date.now();
+      }
       reportProgress(info.receiveSize);
     };
 
@@ -1856,13 +2487,44 @@ export class HttpClient {
       if (ifRange && ifRange.length > 0) {
         headers['If-Range'] = ifRange;
       }
+      // 空闲口径下 readTimeout 只作整块防细流上限：按期望字节数放宽
+      // （平均低于约 4KiB/s 才可能撞顶），下限 30 分钟、上限 2 小时；
+      // 真卡死由空闲看门狗按 idleTimeoutMs 无数据断流，不等整块上限。
+      const readCapMs: number = idleTimeoutMs > 0 ?
+        Math.max(t.read, Math.min(2 * 60 * 60 * 1000,
+          Math.max(30 * 60 * 1000, Math.ceil(expected / 4096) * 1000))) :
+        t.read;
+      if (idleTimeoutMs > 0) {
+        lastDataAt = Date.now();
+        idleWatchdog = setInterval((): void => {
+          if (terminalError.length > 0 ||
+            HttpClient.cancelledRequests.has(request)) {
+            return;
+          }
+          // 已收满期望字节只等 promise 落定，不得误判空闲超时
+          if (rangeValidated && received >= actualExpected) {
+            return;
+          }
+          if (Date.now() - lastDataAt > idleTimeoutMs) {
+            terminalError = `code=2300028 Operation timeout` +
+              `（${Math.round(idleTimeoutMs / 1000)}秒无数据，分段断流重试）`;
+            logWarn(`[空闲超时] 分段断流 idleMs=${idleTimeoutMs} ` +
+              `received=${received}/${actualExpected} range=${from}-${to}`);
+            try { request.destroy(); } catch (e) { /* 忽略 */ }
+          }
+        }, 500);
+      }
       const code: number = await request.requestInStream(url, {
         method: http.RequestMethod.GET,
         header: headers,
         expectDataType: http.HttpDataType.ARRAY_BUFFER,
         connectTimeout: t.connect,
-        readTimeout: t.read
+        readTimeout: readCapMs
       });
+      if (idleWatchdog >= 0) {
+        clearInterval(idleWatchdog);
+        idleWatchdog = -1;
+      }
       if (terminalError.length > 0) {
         throw new Error(terminalError);
       }
@@ -1899,6 +2561,10 @@ export class HttpClient {
       }
       throw HttpClient.normalizeError(e as Object);
     } finally {
+      if (idleWatchdog >= 0) {
+        clearInterval(idleWatchdog);
+        idleWatchdog = -1;
+      }
       try { request.off('headersReceive', headersHandler); } catch (e) { /* 忽略 */ }
       try { request.off('dataReceive', dataHandler); } catch (e) { /* 忽略 */ }
       try { request.off('dataReceiveProgress', progressHandler); } catch (e) { /* 忽略 */ }
@@ -1987,6 +2653,15 @@ export class HttpClient {
 
   private static async probeInner(url: string, extraHeaders?: Record<string, string>,
     forGrab: boolean = false): Promise<ProbeResult> {
+    // r1021：云端探大小方式（none 跳过 / range 只 Range / head 只 HEAD）
+    const probePolicy: CloudDownloadPolicy | null = CloudConfig.policyForUrl(url);
+    if (probePolicy !== null && probePolicy.probeMode === 'none') {
+      return emptyProbe();
+    }
+    if (probePolicy !== null && probePolicy.probeMode === 'range') {
+      return await HttpClient.probeByRange(url, extraHeaders, forGrab);
+    }
+    const headOnly: boolean = probePolicy !== null && probePolicy.probeMode === 'head';
     const request: http.HttpRequest = http.createHttp();
     const t: Timeouts = HttpClient.timeouts();
     const timeout: number = forGrab ? Math.min(t.connect, 3000) : t.connect;
@@ -2011,7 +2686,7 @@ export class HttpClient {
           return headResult;
         }
         // HEAD 没给大小再 Range 试探，合并两边信息（HEAD 的类型/ETag 优先）
-        const rangeResult: ProbeResult =
+        const rangeResult: ProbeResult = headOnly ? emptyProbe() :
           await HttpClient.probeByRange(url, extraHeaders, forGrab);
         if (rangeResult.totalSize < 0 && !rangeResult.acceptRanges) {
           return headResult;
@@ -2050,14 +2725,16 @@ export class HttpClient {
       if (!forGrab) {
         logWarn(`HEAD 探测返回 ${response.responseCode}，改用 Range 探测: ${maskUrlPassword(url)}`);
       }
-      return await HttpClient.probeByRange(url, extraHeaders, forGrab);
+      return headOnly ? emptyProbe() :
+        await HttpClient.probeByRange(url, extraHeaders, forGrab);
     } catch (e) {
       if (forGrab) {
         HttpClient.noteProbeFailure(hostOf(url));
       } else {
         logWarn(`HEAD 探测失败，改用 Range 探测: ${maskUrlPassword(url).substring(0, 120)} | ${(e as Error).message}`);
       }
-      return await HttpClient.probeByRange(url, extraHeaders, forGrab);
+      return headOnly ? emptyProbe() :
+        await HttpClient.probeByRange(url, extraHeaders, forGrab);
     } finally {
       request.destroy();
     }

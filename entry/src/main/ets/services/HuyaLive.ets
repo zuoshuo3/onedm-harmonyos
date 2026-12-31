@@ -10,6 +10,7 @@ import util from '@ohos.util';
 import { HttpClient } from '../utils/HttpClient';
 import { HashUtil } from './HashUtil';
 import { logInfo, logWarn } from '../utils/Logger';
+import { CloudConfig } from './CloudConfig';
 
 /** r933：一档虎牙直播 FLV：rateName 档位名，url 直链（https）。 */
 export class HuyaLiveRate {
@@ -89,8 +90,8 @@ export class HuyaLive {
       return '';
     }
     try {
-      const html: string = await HttpClient.fetchText(`https://www.huya.com/${alias}`, {
-        'Referer': 'https://www.huya.com/',
+      const html: string = await HttpClient.fetchText(`${CloudConfig.endpoint('huyaHome', 'https://www.huya.com')}/${alias}`, {
+        'Referer': CloudConfig.endpoint('huyaHome', 'https://www.huya.com') + '/',
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) ' +
           'AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36'
       });
@@ -109,7 +110,7 @@ export class HuyaLive {
 
   /** 房间页地址（候选/任务 referer 口径，与服务器一致）。 */
   static roomUrl(roomId: string): string {
-    return `https://www.huya.com/${roomId}`;
+    return `${CloudConfig.endpoint('huyaHome', 'https://www.huya.com')}/${roomId}`;
   }
 
   /**
@@ -124,7 +125,7 @@ export class HuyaLive {
     let root: Record<string, Object> | null = null;
     try {
       const text: string = await HttpClient.fetchText(
-        `https://mp.huya.com/cache.php?m=Live&do=profileRoom&roomid=${roomId}`, {
+        `${CloudConfig.endpoint('huyaProfile', 'https://mp.huya.com/cache.php')}?m=Live&do=profileRoom&roomid=${roomId}`, {
           'Referer': HuyaLive.roomUrl(roomId),
           'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) ' +
             'AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36'
@@ -243,7 +244,7 @@ export class HuyaLive {
     rateDefs: HuyaLiveRate[]): Promise<HuyaLiveRate[]> {
     try {
       const html: string = await HttpClient.fetchText(HuyaLive.roomUrl(roomId), {
-        'Referer': 'https://www.huya.com/',
+        'Referer': CloudConfig.endpoint('huyaHome', 'https://www.huya.com') + '/',
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) ' +
           'AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36'
       });
@@ -337,11 +338,11 @@ export class HuyaLive {
     const empty: HuyaRateInfo = new HuyaRateInfo();
     try {
       const headers: Record<string, string> = {
-        'Referer': `https://www.huya.com/${roomId}`,
+        'Referer': `${CloudConfig.endpoint('huyaHome', 'https://www.huya.com')}/${roomId}`,
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) ' +
           'AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36'
       };
-      const html: string = await HttpClient.fetchText(`https://www.huya.com/${roomId}`, headers);
+      const html: string = await HttpClient.fetchText(`${CloudConfig.endpoint('huyaHome', 'https://www.huya.com')}/${roomId}`, headers);
       const names: string[] = [];
       const re: RegExp = new RegExp('"sDisplayName":"([^"]+)","iBitRate":(-?\\d+)', 'g');
       let m: RegExpExecArray | null = re.exec(html);

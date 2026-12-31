@@ -110,6 +110,12 @@ export class SniffHost {
    * （清单导航取正文）都驱动同一个宿主 Web 的主框架导航，必须排队，
    * 不许两个导航在宿主上互踩。 */
   private static navLockTail: Promise<void> = Promise.resolve();
+  /** 阿里云盘等登录态读取用的常驻无痕宿主（与浏览器无痕同 profile，
+   * 普通宿主读不到无痕 localStorage）。只作存储读取，不参与旁听/嗅探。 */
+  private static incognitoController: webview.WebviewController | null = null;
+  private static incognitoWaiter: ((ok: boolean) => void) | null = null;
+  private static incognitoTimer: number = -1;
+  private static incognitoLockTail: Promise<void> = Promise.resolve();
   private static readonly NAV_TEXT_TIMEOUT_MS: number = 30000;
   /** 宿主目标页 URL 的片段标记：CDP 目标列表里据此认出宿主页。进程内
    * 随机生成（'#odh' + UUID 去横线），站点页面无法预先伪造同名片段。 */
@@ -367,6 +373,85 @@ export class SniffHost {
   /** r519：宿主控制器出口（宿主 CDP 取流触发、宿主 fetch 注入拉流函数用）。 */
   static getController(): webview.WebviewController | null {
     return SniffHost.hasController() ? SniffHost.controller : null;
+  }
+
+  static setIncognitoController(c: webview.WebviewController): void {
+    if (SniffHost.incognitoController !== c) {
+      SniffHost.incognitoController = c;
+      logInfo('无痕宿主 Web 已挂载（登录态读取用）');
+    }
+  }
+
+  static clearIncognitoController(c: webview.WebviewController): void {
+    if (SniffHost.incognitoController === c) {
+      SniffHost.incognitoController = null;
+      SniffHost.failIncognitoWaiter();
+    }
+  }
+
+  static getIncognitoController(): webview.WebviewController | null {
+    return SniffHost.incognitoController;
+  }
+
+  private static failIncognitoWaiter(): void {
+    const w: ((ok: boolean) => void) | null = SniffHost.incognitoWaiter;
+    SniffHost.incognitoWaiter = null;
+    if (SniffHost.incognitoTimer !== -1) {
+      clearTimeout(SniffHost.incognitoTimer);
+      SniffHost.incognitoTimer = -1;
+    }
+    if (w) {
+      w(false);
+    }
+  }
+
+  static onIncognitoPageEnd(c: webview.WebviewController, url: string): void {
+    if (SniffHost.incognitoController !== c || !url.startsWith('http')) {
+      return;
+    }
+    const w: ((ok: boolean) => void) | null = SniffHost.incognitoWaiter;
+    SniffHost.incognitoWaiter = null;
+    if (SniffHost.incognitoTimer !== -1) {
+      clearTimeout(SniffHost.incognitoTimer);
+      SniffHost.incognitoTimer = -1;
+    }
+    if (w) {
+      w(true);
+    }
+  }
+
+  /** 把页面载入无痕宿主并等主文档结束；串行排队，20 秒超时返回 false。
+   * 已停在同 origin 时也真导航一次（localStorage 以最终落点 origin 为准）。 */
+  static async loadIncognitoPage(pageUrl: string): Promise<boolean> {
+    const prev: Promise<void> = SniffHost.incognitoLockTail;
+    let release: () => void = () => {
+    };
+    SniffHost.incognitoLockTail = new Promise<void>((res: () => void) => {
+      release = res;
+    });
+    await prev;
+    try {
+      const c: webview.WebviewController | null =
+        SniffHost.incognitoController;
+      if (!c) {
+        return false;
+      }
+      return await new Promise<boolean>((resolve: (ok: boolean) => void) => {
+        SniffHost.incognitoWaiter = resolve;
+        SniffHost.incognitoTimer = setTimeout(() => {
+          SniffHost.incognitoWaiter = null;
+          SniffHost.incognitoTimer = -1;
+          resolve(false);
+        }, 20000);
+        try {
+          c.loadUrl(pageUrl);
+        } catch (e) {
+          SniffHost.failIncognitoWaiter();
+        }
+      });
+    } finally {
+      release();
+    }
   }
 
   /** 串行执行一段宿主导航操作：等前一段结束（成败不影响）再跑本段。 */

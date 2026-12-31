@@ -23,6 +23,7 @@
  * 公共下载目录时能否解压以真机为准，失败走上面的保留口径，不阻塞完成流程。
  */
 import fs from '@ohos.file.fs';
+import { CloudConfig } from './CloudConfig';
 import zlib from '@ohos.zlib';
 import util from '@ohos.util';
 import statfs from '@ohos.file.statvfs';
@@ -67,6 +68,14 @@ export function categoryOfFile(fileName: string): string {
   }
   if (ARCHIVE_EXTS.includes(ext)) {
     return '压缩包';
+  }
+  const cloudCats: Record<string, string[]> = CloudConfig.get().fileCategories;
+  for (const cat of Object.keys(cloudCats)) {
+    if (cloudCats[cat].includes(ext)) {
+      return cat === 'video' ? '视频' : (cat === 'image' ? '图片' :
+        (cat === 'audio' ? '音频' : (cat === 'doc' ? '文档' :
+          (cat === 'archive' ? '压缩包' : '其他'))));
+    }
   }
   return '其他';
 }

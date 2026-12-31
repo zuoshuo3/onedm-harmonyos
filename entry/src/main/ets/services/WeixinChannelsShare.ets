@@ -22,12 +22,13 @@ import util from '@ohos.util';
 import webview from '@ohos.web.webview';
 import { HttpClient, RawHttpResponse } from '../utils/HttpClient';
 import { logInfo, logWarn } from '../utils/Logger';
-import { LOGIN_HINT_YUANBAO, logLoginHint } from '../utils/LoginHints';
+import { logLoginHint, loginHintText } from '../utils/LoginHints';
 import { PageMediaCandidate, PageMediaResult } from './PageMediaProbe';
 import { QualityOption } from './QualityProbe';
 import { SniffHost } from './SniffHost';
 import { CdpPassiveSniffer } from './CdpPassiveSniffer';
 import { SettingsStore } from './SettingsStore';
+import { CloudConfig } from './CloudConfig';
 
 function asRecord(v: Object | undefined): Record<string, Object> | null {
   if (v === undefined || v === null || typeof v !== 'object' || Array.isArray(v)) {
@@ -92,10 +93,9 @@ function extOfUrl(url: string, fallback: string): string {
 
 const DESKTOP_UA: string = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
   '(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36 Edg/130.0.0.0';
-const YUANBAO_HOME: string = 'https://yuanbao.tencent.com/';
-const FEED_API: string =
-  'https://channels.weixin.qq.com/finder-preview/api/feed/get_feed_info';
-const REFERER: string = 'https://channels.weixin.qq.com/';
+function yuanbaoHome(): string { return CloudConfig.endpoint('yuanbaoHome', 'https://yuanbao.tencent.com/'); }
+function feedApi(): string { return CloudConfig.endpoint('weixinFeedApi', 'https://channels.weixin.qq.com/finder-preview/api/feed/get_feed_info'); }
+function referer(): string { return CloudConfig.endpoint('weixinReferer', 'https://channels.weixin.qq.com/'); }
 
 interface FeedBaseReq { generalToken: string; }
 interface FeedBody { baseReq: FeedBaseReq; exportId: string; }
@@ -165,7 +165,7 @@ export class WeixinChannelsShare {
   private static async yuanbaoNative(shareUrl: string): Promise<YuanbaoResult | null> {
     let cookie: string = '';
     try {
-      cookie = webview.WebCookieManager.fetchCookieSync(YUANBAO_HOME) || '';
+      cookie = webview.WebCookieManager.fetchCookieSync(yuanbaoHome()) || '';
     } catch (e) {
       cookie = '';
     }
@@ -183,7 +183,7 @@ export class WeixinChannelsShare {
     });
     try {
       const resp: RawHttpResponse | null = await Promise.race([
-        HttpClient.fetchRaw('https://yuanbao.tencent.com/api/weixin/get_parse_result',
+        HttpClient.fetchRaw(CloudConfig.endpoint('yuanbaoParseApi', 'https://yuanbao.tencent.com/api/weixin/get_parse_result'),
           'POST', {
             'User-Agent': DESKTOP_UA,
             'Accept': 'application/json, text/plain, */*',
@@ -257,7 +257,7 @@ export class WeixinChannelsShare {
           timerId = setTimeout(() => resolve(false), 6000);
         });
       const loaded: boolean = await Promise.race(
-        [SniffHost.loadPageEarly(YUANBAO_HOME), cap]);
+        [SniffHost.loadPageEarly(yuanbaoHome()), cap]);
       if (timerId !== -1) {
         clearTimeout(timerId);
       }
@@ -302,11 +302,13 @@ export class WeixinChannelsShare {
 
   private static async yuanbaoFetch(controller: webview.WebviewController,
     shareUrl: string, isCancelled: () => boolean): Promise<YuanbaoResult | null> {
+    const parseApi: string = CloudConfig.endpoint('yuanbaoParseApi',
+      'https://yuanbao.tencent.com/api/weixin/get_parse_result');
     const script: string = `(function(){try{` +
       `window.__onedmWxSph={done:false,status:0,text:''};` +
       `var ctl=(typeof AbortController!=='undefined')?new AbortController():null;` +
       `var tm=ctl?setTimeout(function(){try{ctl.abort();}catch(e){}},8000):0;` +
-      `fetch('https://yuanbao.tencent.com/api/weixin/get_parse_result',{` +
+      `fetch(${JSON.stringify(parseApi)},{` +
       `method:'POST',credentials:'include',signal:ctl?ctl.signal:undefined,` +
       `headers:{'content-type':'application/json','accept':'application/json, text/plain, */*',` +
       `'x-language':'zh-CN','x-platform':'web','x-source':'web','x-webversion':'2.69.0'},` +
@@ -355,7 +357,7 @@ export class WeixinChannelsShare {
   /** 浏览器里是否已有元宝登录 cookie（只判有无，值不记日志） */
   private static hasYuanbaoCookie(): boolean {
     try {
-      const cookie: string = webview.WebCookieManager.fetchCookieSync(YUANBAO_HOME) || '';
+      const cookie: string = webview.WebCookieManager.fetchCookieSync(yuanbaoHome()) || '';
       return cookie.indexOf('hy_token=') >= 0 || cookie.indexOf('hy_user=') >= 0;
     } catch (e) {
       return false;
@@ -384,7 +386,7 @@ export class WeixinChannelsShare {
       `https://channels.weixin.qq.com/finder-preview/pages/sph?id=${id}`;
     const rid: string =
       `${Date.now().toString(16)}${Math.floor(Math.random() * 65536).toString(16)}`;
-    const apiUrl: string = `${FEED_API}?_rid=${rid}` +
+    const apiUrl: string = `${feedApi()}?_rid=${rid}` +
       `&_pageUrl=${encodeURIComponent(pageUrl)}`;
     const body: string = JSON.stringify(
       { baseReq: { generalToken: '' }, shortUri: id } as FeedAnonBody);
@@ -523,7 +525,7 @@ export class WeixinChannelsShare {
       candidate.estimatedBytes = size;
       candidate.sizeExact = size > 0;
       candidate.referer = asString(item['referer']).length > 0 ?
-        asString(item['referer']) : REFERER;
+        asString(item['referer']) : referer();
       result.candidates.push(candidate);
       const option: QualityOption = new QualityOption();
       option.estimatedBytes = size;
@@ -708,7 +710,7 @@ export class WeixinChannelsShare {
             `https://channels.weixin.qq.com/finder-preview/pages/sph?id=${id}`;
           const rid: string =
             `${Date.now().toString(16)}${Math.floor(Math.random() * 65536).toString(16)}`;
-          const apiUrl: string = `${FEED_API}?_rid=${rid}` +
+          const apiUrl: string = `${feedApi()}?_rid=${rid}` +
             `&_pageUrl=${encodeURIComponent(pageUrl)}`;
           const feedBody: FeedBody = {
             baseReq: { generalToken: yuanbao.token },
@@ -732,15 +734,15 @@ export class WeixinChannelsShare {
           const st: number = yuanbao !== null ? yuanbao.status : 0;
           logWarn(`[r923] wxsph yuanbao no token status=${st}`);
           if (st !== -2 && st !== -3) {
-            logLoginHint(LOGIN_HINT_YUANBAO);
+            logLoginHint(loginHintText('yuanbao'));
           }
           partialNote = (st === -2 || st === -3) ?
             '已免登录列出图片；视频/音频解析超时（网络到腾讯元宝不通），换网络后重试' :
-            `已免登录列出图片；${LOGIN_HINT_YUANBAO}（登录可能已失效）`;
+            `已免登录列出图片；${loginHintText('yuanbao')}（登录可能已失效）`;
         }
       } else {
-        logLoginHint(LOGIN_HINT_YUANBAO);
-        partialNote = `已免登录列出图片；${LOGIN_HINT_YUANBAO}`;
+        logLoginHint(loginHintText('yuanbao'));
+        partialNote = `已免登录列出图片；${loginHintText('yuanbao')}`;
       }
       if (feed === null && anon.feed !== null) {
         // 免登录部分结果：公开图片/图集照出，不假装有视频
@@ -812,7 +814,7 @@ export class WeixinChannelsShare {
         candidate.width = width;
         candidate.height = height;
         candidate.durationSec = duration > 1000 ? duration / 1000 : duration;
-        candidate.referer = REFERER;
+        candidate.referer = referer();
         const size: number = node !== null ?
           firstNumber(node, ['fileSize', 'size', 'videoSize']) : 0;
         candidate.estimatedBytes = size;
@@ -833,7 +835,7 @@ export class WeixinChannelsShare {
       // 图片：picInfo 图集全出；无图集时封面图
       const picRaw: Object | undefined = feed['picInfo'];
       const pics: Object[] = Array.isArray(picRaw) ? picRaw as Object[] : [];
-      for (let i: number = 0; i < pics.length && imageCount < 50; i++) {
+      for (let i: number = 0; i < pics.length && imageCount < 500; i++) {
         const pic: Record<string, Object> | null = asRecord(pics[i]);
         if (pic === null) {
           continue;
@@ -854,7 +856,7 @@ export class WeixinChannelsShare {
         candidate.kind = 'image';
         candidate.width = firstNumber(pic, ['width', 'picWidth']);
         candidate.height = firstNumber(pic, ['height', 'picHeight']);
-        candidate.referer = REFERER;
+        candidate.referer = referer();
         result.candidates.push(candidate);
         const option: QualityOption = new QualityOption();
         option.key = `wxsph-image-${imageCount}`;
@@ -875,7 +877,7 @@ export class WeixinChannelsShare {
           candidate.title = title;
           candidate.format = ext;
           candidate.kind = 'image';
-          candidate.referer = REFERER;
+          candidate.referer = referer();
           result.candidates.push(candidate);
           const option: QualityOption = new QualityOption();
           option.key = 'wxsph-cover';
@@ -905,7 +907,7 @@ export class WeixinChannelsShare {
           candidate.kind = 'audio';
           candidate.isAudio = true;
           candidate.durationSec = firstNumber(bgm, ['duration', 'durationSec']);
-          candidate.referer = REFERER;
+          candidate.referer = referer();
           result.candidates.push(candidate);
           const option: QualityOption = new QualityOption();
           option.key = 'wxsph-audio';

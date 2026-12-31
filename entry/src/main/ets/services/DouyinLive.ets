@@ -11,6 +11,7 @@
  */
 import { HttpClient } from '../utils/HttpClient';
 import { logInfo, logWarn } from '../utils/Logger';
+import { CloudConfig } from './CloudConfig';
 
 /** 一档直播 FLV：rateName 档位中文名（蓝光/超清/高清/标清），url 直链。 */
 export class DouyinLiveRate {
@@ -72,7 +73,7 @@ export class DouyinLive {
     }
     try {
       const html: string = await HttpClient.fetchText(
-        `https://live.douyin.com/${roomId}`, {
+        `${CloudConfig.endpoint('douyinLive', 'https://live.douyin.com')}/${roomId}`, {
           'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) ' +
             'AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36'
         });
@@ -91,7 +92,7 @@ export class DouyinLive {
 
   /** reflow 页地址（候选/任务 referer 口径，与服务器一致）。 */
   static reflowUrl(roomId: string): string {
-    return `https://webcast.amemv.com/douyin/webcast/reflow/${roomId}`;
+    return `${CloudConfig.endpoint('douyinReflow', 'https://webcast.amemv.com/douyin/webcast/reflow')}/${roomId}`;
   }
 
   /**
@@ -100,7 +101,7 @@ export class DouyinLive {
    */
   static async fetchInfo(roomId: string, referer: string): Promise<DouyinLiveInfo> {
     const out: DouyinLiveInfo = new DouyinLiveInfo();
-    const api: string = 'https://webcast.amemv.com/webcast/room/reflow/info/' +
+    const api: string = CloudConfig.endpoint('douyinReflowInfo', 'https://webcast.amemv.com/webcast/room/reflow/info/') +
       `?room_id=${roomId}&type_id=0&live_id=1&version_code=99.99.99&app_id=1128`;
     let text: string = '';
     try {

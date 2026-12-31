@@ -14,7 +14,14 @@ export const utlsFetch: (url: string, referer: string, cookie: string, ua: strin
  * 调用方按文本判读；失败时 destPath 不留文件。
  */
 export const utlsFetchToFile: (url: string, referer: string, cookie: string, ua: string,
-  destPath: string) => Promise<string>;
+  destPath: string, cancelKey?: string) => Promise<string>;
+
+/**
+ * r1069: cancel in-flight keyed utlsFetchToFile requests (cancelKey =
+ * task id) for real on pause/cancel/delete; returns how many were
+ * signalled. Synchronous, never blocks behind in-flight fetches.
+ */
+export const utlsCancelFetch: (cancelKey: string) => number;
 
 /**
  * r602: drop libfetcher's shared connection pools (network switch).

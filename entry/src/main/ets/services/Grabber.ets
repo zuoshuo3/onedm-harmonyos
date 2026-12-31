@@ -19,6 +19,7 @@ import { logInfo, logWarn } from '../utils/Logger';
 import { isDashContentType, isMpdUrl, looksLikeMpdText } from './MpdParser';
 import common from '@ohos.app.ability.common';
 import { SniffRuleManager } from './SniffRuleManager';
+import { CloudConfig } from './CloudConfig';
 
 /** 抓到的可下载链接 */
 export class GrabbedLink {
@@ -416,9 +417,11 @@ export class Grabber {
     const ruleManager: SniffRuleManager = SniffRuleManager.getInstance();
     const minMainSec: number = ruleManager.minMainVideoDurationSec;
     const hasQualified: boolean = grabbed.some((l: GrabbedLink) =>
-      l.durationSec >= minMainSec && !ruleManager.isAdByRules(l.url));
+      l.durationSec >= minMainSec && !ruleManager.isAdByRules(l.url) &&
+        !CloudConfig.candidateRejected(l.url));
     for (const link of grabbed) {
-      if (ruleManager.isAdByRules(link.url)) {
+      if (ruleManager.isAdByRules(link.url) ||
+        CloudConfig.candidateRejected(link.url)) {
         link.adLike = true;
       } else if (hasQualified && link.durationSec > 0 && link.durationSec < minMainSec) {
         link.shortClip = true;

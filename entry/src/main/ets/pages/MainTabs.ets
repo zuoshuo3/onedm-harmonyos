@@ -62,6 +62,9 @@
  * 与 r279 的几何审计一致（栏边距：左右 24、底部 max(底部避让,28)+8）。
  */
 import common from '@ohos.app.ability.common';
+import promptAction from '@ohos.promptAction';
+import preferences from '@ohos.data.preferences';
+import { CloudConfig } from '../services/CloudConfig';
 import { SymbolGlyphModifier, SegmentButton, SegmentButtonOptions, Chip, uiMaterial } from '@kit.ArkUI';
 import { LengthMetrics } from '@ohos.arkui.node';
 import { HdsNavigation, HdsNavDestination, ScrollEffectType, BlurStrategy } from '@kit.UIDesignKit'; // r820 主底栏改 ArkUI Tabs 真材质宿主（同浏览器底栏）
@@ -120,6 +123,7 @@ struct MainTabs {
   @State filesSearchToggleOn: boolean = false;
   @State homeSearchClearToggleOn: boolean = false;
   @State backToggleOn: boolean = false; // r888 二级页返回钮 Toggle 真材质宿主复位用
+  private lastBackTapAt: number = 0; // 返回钮防重：滑出转场 320ms 内忽略第二次点按，防双重 pop 弹掉栈底白屏
   @State filesSearchClearToggleOn: boolean = false;
   @State selectedTab: number = 0;
   @State visitedTabs: boolean[] = [true, false, false, false];
@@ -474,9 +478,37 @@ struct MainTabs {
     // 静默500ms后设置→文件→浏览壳依次挂载，约800ms内四页齐备。
     this.tabPreloadQueue = [3, 1, 2];
     this.runTabPreloadQueue(0);
+    // r1021：云端公告（规则热更新后查，只弹一次、可关闭）
+    setTimeout(() => { this.showCloudNotice(); }, 10000);
     this.armHostIdleWatch();
     // r371：首帧前先把分段选中配色按当前主题对齐一次（字段初值是浅色钉法，
     // 深色启动时靠这一下在挂载前纠正，之后靠 themeListener 跟随）
+  }
+
+  private async showCloudNotice(): Promise<void> {
+    try {
+      const notice = CloudConfig.get().notice;
+      if (notice.id.length === 0 || notice.body.length === 0 ||
+        notice.minVersionCode > 419) {
+        return;
+      }
+      const context: common.UIAbilityContext =
+        getContext(this) as common.UIAbilityContext;
+      const prefs: preferences.Preferences =
+        await preferences.getPreferences(context, 'onedm_cloud_notice');
+      if (await prefs.get('seenNoticeId', '') === notice.id) {
+        return;
+      }
+      await prefs.put('seenNoticeId', notice.id);
+      await prefs.flush();
+      promptAction.showDialog({
+        title: notice.title.length > 0 ? notice.title : '提示',
+        message: notice.body,
+        buttons: [{ text: '知道了', color: '#007DFF' }]
+      });
+    } catch (e) {
+      logWarn(`云端公告显示失败: ${(e as Error).message}`);
+    }
   }
 
   aboutToDisappear(): void {
@@ -707,6 +739,13 @@ struct MainTabs {
     .systemMaterial(Theme.barMaterial())
     .onChange(() => {
       this.backToggleOn = false;
+      // 防重：页面滑出 320ms 期间返回钮仍可点中，350ms 内第二次点按忽略
+      // （与 VideoPlayer closing 标志同思路）；NavStore.pop 栈深守卫为最终兜底
+      const now: number = Date.now();
+      if (now - this.lastBackTapAt < 350) {
+        return;
+      }
+      this.lastBackTapAt = now;
       // 与 Settings 目标页 onBackPressed 同规则：设置子菜单开着先关子菜单
       const names: string[] = NavStore.stack.getAllPathName();
       const top: string = names.length > 0 ? names[names.length - 1] : '';

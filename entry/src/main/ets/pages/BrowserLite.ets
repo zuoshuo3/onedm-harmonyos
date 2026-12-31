@@ -25,6 +25,7 @@ import { Grabber, GrabbedLink } from '../services/Grabber';
 import { QualityProbe } from '../services/QualityProbe';
 import { sanitizeGrabQueueLinks, GrabQueueSanitizeResult, isCaptureNoiseUrl } from '../services/GrabQueueSanitizer';
 import { SettingsStore, SEARCH_ENGINES, SearchEngine } from '../services/SettingsStore';
+import { CloudConfig } from '../services/CloudConfig';
 import { AdBlocker } from '../services/AdBlocker';
 import { FilterMatch, ResourceType, isExtendedCosmeticSelector } from '../services/FilterEngine';
 import { FilterSourceStore } from '../services/FilterSourceStore';
@@ -44,6 +45,8 @@ import { tryRouteShareUrl } from '../services/ShareRoute';
 import { ShareParser, ShareParseResult } from '../services/ShareParser';
 import { ShareParseSession, getHostYtExtractor } from '../services/ShareParseSession';
 import { ShareCandidateDispatcher } from '../services/ShareCandidateDispatcher';
+import { ServerParseFallback, ParseServerEndpoint } from '../services/ServerParseFallback';
+import { ParseProgress } from '../services/ParseProgress';
 import { ShareParseDialog, ShareResultDialog } from '../components/TaskDialogs';
 import { GlassConfirmDialog } from '../components/GlassDialog';
 import { StrongSniffStore } from '../services/StrongSniff';
@@ -51,10 +54,11 @@ import { DouyuLive, DouyuRateCandidate } from '../services/DouyuLive';
 import { HuyaLive, HuyaRateInfo } from '../services/HuyaLive';
 import { WebViewFetcher } from '../services/WebViewFetcher';
 import { BrowserGateHosts } from '../services/BrowserGateHosts';
+import { AliShare } from '../services/AliShare';
 import { NavWebFetcher } from '../services/NavWebFetcher';
 import { formatSize, isHashLikeName, isGenericMediaName, fallbackMediaName, guessFileName, hostOf, registrableDomain, redirectorTarget, sameUrl, isMediaContentType, isM3u8ContentType, encodeUrlForLoad, isHlsTechName, hlsTitleFileName, titleAsPrefix, isStubMediaName, hostnameOf } from '../utils/UrlUtils';
 import { logInfo, logWarn, redactUrlForLog } from '../utils/Logger';
-import { LOGIN_HINT_YOUTUBE_AGE, logLoginHint } from '../utils/LoginHints';
+import { logLoginHint, loginHintText } from '../utils/LoginHints';
 import { calcMenuWidth } from '../utils/MenuWidth';
 import { MountTrace } from '../utils/MountTrace';
 import { Immersive, AvoidAreaSize } from '../services/Immersive';
@@ -1908,7 +1912,7 @@ struct SearchEngineDialog {
 
   build() {
     Column({ space: 0 }) {
-      ForEach(SEARCH_ENGINES, (engine: SearchEngine) => {
+      ForEach(SettingsStore.searchEngines(), (engine: SearchEngine) => {
         Row() {
           Text(engine.name).fontSize(16).layoutWeight(1).maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -1931,11 +1935,9 @@ struct SearchEngineDialog {
 @CustomDialog
 struct MoreMenuDialog {
   controller?: CustomDialogController;
-  incognito: boolean = false;
   tabsCount: number = 0;
   /** r254：当前页是否已收藏（点开菜单时算一次的快照） */
   bookmarked: boolean = false;
-  onPrivacy: () => void = () => {};
   onTabs: () => void = () => {};
   onHistory: () => void = () => {};
   onSiteSettings: () => void = () => {};
@@ -1945,6 +1947,7 @@ struct MoreMenuDialog {
   onSettings: () => void = () => {};
   onBookmark: () => void = () => {};
   onCopyLink: () => void = () => {};
+  onUploadCookie: () => void = () => {};
   onRefresh: () => void = () => {};
   onDismiss: () => void = () => {};
 
@@ -2003,21 +2006,22 @@ struct MoreMenuDialog {
         this.gridCellImage($r('app.media.ic_refresh'), '刷新', false, this.onRefresh)
       }.width('100%')
 
-      // r265：下方 7 项（隐私/标签/本站设置/已捕获/查找页内/设置/保存网页）改成与上方一致的图标+文字格，
+      // r265：下方各项（标签/本站设置/已捕获/查找页内/设置/保存网页）改成与上方一致的图标+文字格，
       // 图标为 Material Design Icons（Templarian/MaterialDesign，Apache 2.0）实心 SVG，fillColor 换色。
+      // 隐私模式按钮已按用户要求移除（无痕默认开关仍在设置里）。
       Row({ space: 0 }) {
-        this.gridCellImage($r('app.media.ic_privacy'), this.incognito ? '隐私●' : '隐私', this.incognito, this.onPrivacy)
         this.gridCellImage($r('app.media.ic_tabs'), `标签（${this.tabsCount}）`, false, this.onTabs)
         this.gridCellImage($r('app.media.ic_site_settings'), '本站设置', false, this.onSiteSettings)
         this.gridCellImage($r('app.media.ic_captured'), '已捕获', false, this.onCaptured)
+        this.gridCellImage($r('app.media.ic_find_in_page'), '查找页内', false, this.onFind)
       }.width('100%')
 
       Row({ space: 0 }) {
-        this.gridCellImage($r('app.media.ic_find_in_page'), '查找页内', false, this.onFind)
         this.gridCellImage($r('app.media.ic_settings'), '设置', false, this.onSettings)
         this.gridCellImage($r('app.media.ic_save_page'), '保存网页', false, this.onSavePage)
-        Column() {}.layoutWeight(1)
+        this.gridCell($r('sys.symbol.lock_fill'), '上传Cookie', false, this.onUploadCookie)
       }.width('100%')
+
     }
     .padding(16)
     .width('100%')
@@ -2059,11 +2063,15 @@ struct GrabListDialog {
   @State localItems: GrabItem[] = [];
   /** r584：诊断详情开关——展开后每条候选显示来源/请求头/清单/评分，便于定位哪条源没进来 */
   @State showDiagnostics: boolean = false;
+  @State progressTick: number = 0;
+  private progressTimer: number = -1;
   /** r768：预览钮点击时间戳，整行点击据此防冒泡误切换选中 */
   private previewTapAt: number = 0;
 
   aboutToAppear(): void {
     this.localItems = this.items.slice();
+    // r1049 解析进度每秒刷新（未抓取时 loading=false 不显示）
+    this.progressTimer = setInterval(() => { this.progressTick++; }, 1000);
   }
 
   /** items 变化时触发（@Watch 挂在变量上，回调方法名写在括号里） */
@@ -2207,7 +2215,7 @@ struct GrabListDialog {
           if (this.loading) {
             LoadingProgress().width(18).height(18)
           }
-          Text(this.hint.length > 0 ? this.hint : '正在抓取…')
+          Text(this.loading && this.progressTick >= 0 && ParseProgress.active() ? ParseProgress.text() : (this.hint.length > 0 ? this.hint : '正在抓取…'))
             .fontSize(12)
             .fontColor($r('sys.color.font_primary'))
             .opacity(0.7)
@@ -3313,17 +3321,15 @@ export struct BrowserLite {
     }
   }
 
-  /** “更多”菜单控制器：每次打开新建一个，把当下的隐私/桌面/标签数传进去（状态会变，不能只建一次复用）。 */
+  /** “更多”菜单控制器：每次打开新建一个，把当下的标签数等状态传进去（状态会变，不能只建一次复用）。 */
   private moreMenuController: CustomDialogController | null = null;
   private mseHintController: CustomDialogController | null = null; // r824 真材质确认窗
 
   private openMoreMenu(): void {
     this.moreMenuController = new CustomDialogController({
       builder: MoreMenuDialog({
-        incognito: this.incognito,
         tabsCount: this.tabs.length,
         bookmarked: BookmarkStore.getInstance().getAll().some((b) => b.url === this.currentUrl),
-        onPrivacy: () => { this.showMoreMenu = false; this.toggleIncognito(); },
         onTabs: () => { this.showMoreMenu = false; this.openTabsDialog(); },
         onHistory: () => { this.showMoreMenu = false; NavStore.push('History'); },
         onSiteSettings: () => { this.showMoreMenu = false; this.openSiteSettings(); },
@@ -3334,6 +3340,7 @@ export struct BrowserLite {
         // r263：底部菜单只剩一行 4 个操作（历史/收藏/复制/刷新）
         onBookmark: () => { this.showMoreMenu = false; this.toggleBookmarkCurrentPage(); },
         onCopyLink: () => { this.showMoreMenu = false; this.copyCurrentLink(); },
+        onUploadCookie: () => { this.showMoreMenu = false; this.uploadCurrentCookie(); },
         onRefresh: () => { this.showMoreMenu = false; this.webController.refresh(); },
         onDismiss: () => { this.showMoreMenu = false; }
       }),
@@ -3401,7 +3408,7 @@ export struct BrowserLite {
   private openEngineDialog(): void {
     const a: number[] = this.engineAnchor;
     const anchored: boolean = a.length === 4;
-    const menuW: number = calcMenuWidth(SEARCH_ENGINES.map((e: SearchEngine): string => e.name), true); // r781
+    const menuW: number = calcMenuWidth(SettingsStore.searchEngines().map((e: SearchEngine): string => e.name), true); // r781
     this.engineDialogController = new CustomDialogController({
       builder: SearchEngineDialog({
         current: this.searchEngineName,
@@ -3844,7 +3851,7 @@ export struct BrowserLite {
     }
     // r371：从设置页回来时同步“无痕模式默认开启”（本组件常驻，aboutToAppear
     // 只在首次挂载读一次，不同步的话改完设置必须重启应用才生效）。仅在设置值
-    // 变过时才动，且生效方式与页内隐私开关 toggleIncognito 一致（重挂 Web）；
+    // 变过时才动，生效方式为重挂 Web（setIncognitoMode）；
     // 带参一次性无痕的会话不被默认值关掉。
     const incognitoDefNow: boolean = SettingsStore.getInstance().incognitoDefault;
     if (incognitoDefNow !== this.lastIncognitoDefault) {
@@ -4697,9 +4704,11 @@ export struct BrowserLite {
                   this.dnsAutoRetryActive = true;
                   this.dnsAutoRetryUrl = failUrl;
                   try {
-                    webview.WebviewController.setHttpDns(webview.SecureDnsMode.AUTO, DOH_SERVER);
+                    const dohCfg: string = CloudConfig.get().dohUrl.length > 0 ?
+                      CloudConfig.get().dohUrl : DOH_SERVER;
+                    webview.WebviewController.setHttpDns(webview.SecureDnsMode.AUTO, dohCfg);
                     this.secureDnsApplied = true;
-                    this.appliedSecureDns = DOH_SERVER;
+                    this.appliedSecureDns = dohCfg;
                   } catch (eDns) {
                     logWarn(`安全 DNS 自动重试开启失败: ${(eDns as Error).message}`);
                     this.restoreDnsAfterAutoRetry();
@@ -5561,8 +5570,8 @@ export struct BrowserLite {
               return false;
             }
             if (!ShareParser.youtubeLoginPresent()) {
-              logLoginHint(LOGIN_HINT_YOUTUBE_AGE);
-              promptAction.showToast({ message: LOGIN_HINT_YOUTUBE_AGE });
+              logLoginHint(loginHintText('youtubeAge'));
+              promptAction.showToast({ message: loginHintText('youtubeAge') });
               return false;
             }
             logInfo(`ShareParse youtube 用户选档录制 quality=${rc.recordQuality}p label=${rc.label}`);
@@ -5577,7 +5586,7 @@ export struct BrowserLite {
           ShareCandidateDispatcher.createShareDownloadSnapshot(result, ctx).then((snap) => {
             return ShareCandidateDispatcher.downloadShareCandidate(result, index, false, snap, ctx);
           }).then((state: string) => {
-            promptAction.showToast({ message: state === 'added' ? '已加入下载队列' : state === 'skipped' ? '已跳过重复任务' : '加入下载队列失败' });
+            promptAction.showToast({ message: state === 'added' ? '已加入下载队列' : state === 'skipped' ? '已跳过' : '加入下载队列失败' });
           }).catch(() => { promptAction.showToast({ message: '加入下载队列失败' }); });
           return true;
         },
@@ -5682,12 +5691,6 @@ export struct BrowserLite {
     }).catch((e: Error) => { logWarn(`保存密码失败: ${e.message}`); }).finally(() => { this.openNextPasswordPrompt(); });
   }
 
-  /** 切换隐私模式（重新挂载 Web 生效，当前页会重载） */
-  private toggleIncognito(): void {
-    this.setIncognitoMode(!this.incognito);
-    promptAction.showToast({ message: this.incognito ? '已开启隐私模式' : '已关闭隐私模式' });
-  }
-
   /** r254：收藏/取消收藏当前页（底部菜单“收藏”） */
   private async toggleBookmarkCurrentPage(): Promise<void> {
     const store: BookmarkStore = BookmarkStore.getInstance();
@@ -5713,6 +5716,79 @@ export struct BrowserLite {
       promptAction.showToast({ message: '已复制链接' });
     } catch (e) {
       promptAction.showToast({ message: '复制失败' });
+    }
+  }
+
+  /** r1043：上传当前站 cookie 到自有 Ready 服务器存云端供解析用
+   * （YouTube/B站）。只发确切自有 https 主机+统一令牌通道；
+   * 只保留登录必要键；cookie 不进日志。公开版无令牌不上传。 */
+  private async uploadCurrentCookie(): Promise<void> {
+    const host: string = hostnameOf(this.currentUrl).toLowerCase();
+    // 阿里登录态在 localStorage token 不在 Cookie，单独上传到 Ready
+    if (AliShare.isShareHost(host)) {
+      promptAction.showToast({ message: await AliShare.uploadTokenToCloud() });
+      return;
+    }
+    let platform: string = '';
+    let fetchUrl: string = '';
+    let keepKeys: string[] = [];
+    if (host === 'youtube.com' || host.endsWith('.youtube.com')) {
+      platform = 'youtube';
+      fetchUrl = 'https://www.youtube.com/';
+      keepKeys = ['LOGIN_INFO', 'SAPISID', '__Secure-3PAPISID',
+        '__Secure-1PAPISID', 'HSID', 'SSID', 'APISID', 'SID',
+        '__Secure-1PSID', '__Secure-3PSID', 'SIDCC', '__Secure-1PSIDCC',
+        '__Secure-3PSIDCC', '__Secure-1PSIDTS', '__Secure-3PSIDTS', 'PREF'];
+    } else if (host === 'bilibili.com' || host.endsWith('.bilibili.com')) {
+      platform = 'bilibili';
+      fetchUrl = 'https://www.bilibili.com/';
+      keepKeys = ['SESSDATA', 'bili_jct', 'DedeUserID', 'DedeUserID__ckMd5',
+        'buvid3', 'buvid4', 'b_nut', 'CURRENT_FNVAL'];
+    } else {
+      promptAction.showToast({ message: '只支持 YouTube/B站/阿里云盘，先打开对应站登录' });
+      return;
+    }
+    const token: string = SettingsStore.getInstance().wxsphServerToken.trim();
+    if (token.length === 0) {
+      promptAction.showToast({ message: '未配置解析令牌，不能上传' });
+      return;
+    }
+    let raw: string = '';
+    try {
+      raw = webview.WebCookieManager.fetchCookieSync(fetchUrl, this.incognito) || '';
+    } catch (e) {
+      raw = '';
+    }
+    const kept: string[] = [];
+    for (const part of raw.split(';')) {
+      const idx: number = part.indexOf('=');
+      if (idx > 0 && keepKeys.includes(part.substring(0, idx).trim()) &&
+        part.substring(idx + 1).trim().length > 0) {
+        kept.push(part.trim());
+      }
+    }
+    const cookie: string = kept.join('; ');
+    const loggedIn: boolean = platform === 'youtube' ?
+      (cookie.includes('LOGIN_INFO=') && cookie.includes('SAPISID=')) :
+      cookie.includes('SESSDATA=');
+    if (!loggedIn) {
+      promptAction.showToast({ message: '没读到登录 Cookie，先登录再上传' });
+      return;
+    }
+    try {
+      const resp: RawHttpResponse = await HttpClient.fetchRaw(
+        'https://38-225-101-59.sslip.io/cookie-upload', 'POST',
+        { 'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}` },
+        JSON.stringify({ platform: platform, cookie: cookie }), 0);
+      if (resp.code === 200) {
+        logInfo(`[r1043] cookie 已上传云端 platform=${platform} len=${cookie.length}`);
+        promptAction.showToast({ message: 'Cookie 已存到自有服务器' });
+      } else {
+        promptAction.showToast({ message: `上传失败（${resp.code}）` });
+      }
+    } catch (e) {
+      promptAction.showToast({ message: '上传失败，网络不通' });
     }
   }
 
@@ -7009,6 +7085,53 @@ export struct BrowserLite {
     return title === undefined || title === null ? '' : title;
   }
 
+  /** r1048：浏览器抓取通用解析兜底（与首页 generic-first 同口径） */
+  private async tryGenericGrabFallback(url: string,
+    generation: number): Promise<ShareParseResult | null> {
+    const eps: ParseServerEndpoint[] = ServerParseFallback.endpointsFor('generic')
+      .filter((ep: ParseServerEndpoint) => ep.name === 'ready' || ep.name === 'cloady');
+    if (eps.length === 0) {
+      return null;
+    }
+    this.grabHint = '正在通用解析…';
+    logInfo(`[r1048] 浏览器抓取转通用解析 lanes=${eps.map((ep: ParseServerEndpoint) => ep.name).join('+')}`);
+    return await new Promise<ShareParseResult | null>((resolve) => {
+      let settled: boolean = false;
+      let done: number = 0;
+      const timer: number = setTimeout(() => {
+        if (!settled) { settled = true; resolve(null); }
+      }, 300000); // r1049 图集抓完一次性全出
+      for (const ep of eps) {
+        ServerParseFallback.tryResolve(url, 'generic', ep)
+          .then((r: ShareParseResult | null) => {
+            if (settled) { return; }
+            if (r !== null && r.candidates.length > 0 &&
+              generation === this.grabGeneration) {
+              settled = true;
+              clearTimeout(timer);
+              logInfo(`[r1048] 浏览器通用解析胜出 lane=${ep.name} candidates=${r.candidates.length}`);
+              resolve(r);
+              return;
+            }
+            done++;
+            if (done >= eps.length) {
+              settled = true;
+              clearTimeout(timer);
+              resolve(null);
+            }
+          }, () => {
+            if (settled) { return; }
+            done++;
+            if (done >= eps.length) {
+              settled = true;
+              clearTimeout(timer);
+              resolve(null);
+            }
+          });
+      }
+    });
+  }
+
   private async grabCurrentPage(generation: number): Promise<void> {
     const url: string = this.currentUrl;
     if (!this.grabSourceStillCurrent(generation)) { return; }
@@ -7309,6 +7432,21 @@ export struct BrowserLite {
       // 默认只勾排第一的（得分最高、最可能是主视频），其余不勾；没视频时保持原样。
       if (!this.grabSourceStillCurrent(generation)) { return; }
       const ordered: GrabbedLink[] = bestVideos.length > 0 ? [...bestVideos] : [...otherLinks];
+      // r1048：未知站抓取没抓到真视频（图集站只有缩略图/空/只有广告）时，
+      // 补一路通用解析（ready/cloady yt-dlp，失败 gallery-dl/cobalt 备胎）；
+      // 有候选就用候选窗（图集全量），失败保留原抓取列表不丢。
+      if (realVideos.length === 0 && !ShareParser.isContentUrl(url)) {
+        const genericWin: ShareParseResult | null =
+          await this.tryGenericGrabFallback(url, generation);
+        if (!this.grabSourceStillCurrent(generation)) { return; }
+        if (genericWin !== null && genericWin.candidates.length > 0) {
+          genericWin.sourceUrl = url;
+          this.shareResult = genericWin;
+          this.closeGrabDialog();
+          setTimeout(() => { this.openGrabDialogNow(); }, 350);
+          return;
+        }
+      }
       // 默认勾选：有视频只勾排第一的 ★ 主视频；没有视频全勾
       this.grabItems = ordered.map((link: GrabbedLink, i: number) => {
         const selected: boolean = false;
@@ -7650,8 +7788,9 @@ export struct BrowserLite {
     const enabled: boolean = SettingsStore.getInstance().secureDns;
     // OFF 时也要传一个合法 URL：API 要求 secureDnsConfig 必须以 http(s) 开头，传 '' 会报 401；
     // OFF 模式下这个 URL 不会被使用，只是占位。去重 key 用开关状态，避免 ON→OFF 时因 cfg 相同被跳过。
-    const cfg: string = DOH_SERVER;
-    const key: string = enabled ? DOH_SERVER : 'OFF';
+    const cloudDoh: string = CloudConfig.get().dohUrl;
+    const cfg: string = cloudDoh.length > 0 ? cloudDoh : DOH_SERVER;
+    const key: string = enabled ? cfg : 'OFF';
     if (this.secureDnsApplied && key === this.appliedSecureDns) {
       return;
     }

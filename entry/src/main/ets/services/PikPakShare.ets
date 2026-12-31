@@ -11,10 +11,11 @@ import util from '@ohos.util';
 import { HttpClient, RawHttpResponse } from '../utils/HttpClient';
 import { formatSize } from '../utils/UrlUtils';
 import { logInfo, logWarn } from '../utils/Logger';
-import { LOGIN_HINT_PIKPAK, logLoginHint } from '../utils/LoginHints';
+import { logLoginHint, loginHintText } from '../utils/LoginHints';
 import { HashUtil } from './HashUtil';
 import { PageMediaCandidate, PageMediaResult } from './PageMediaProbe';
 import { QualityOption } from './QualityProbe';
+import { CloudConfig } from './CloudConfig';
 
 function asRecord(v: Object | undefined): Record<string, Object> | null {
   if (v === undefined || v === null || typeof v !== 'object' || Array.isArray(v)) {
@@ -114,7 +115,7 @@ export class PikPakShare {
     };
     const body: string = JSON.stringify(reqBody);
     const resp: RawHttpResponse = await HttpClient.fetchRaw(
-      'https://user.mypikpak.com/v1/shield/captcha/init', 'POST', this.headers(), body, 0);
+      CloudConfig.endpoint('pikpakCaptcha', 'https://user.mypikpak.com/v1/shield/captcha/init'), 'POST', this.headers(), body, 0);
     const data: Record<string, Object> | null = bodyJson(resp);
     const token: string = data !== null ? asString(data['captcha_token']) : '';
     if (token.length === 0) {
@@ -165,7 +166,7 @@ export class PikPakShare {
         const q: string = `share_id=${encodeURIComponent(shareId)}` +
           `&pass_code=${encodeURIComponent(passCode)}&thumbnail_size=SIZE_LARGE&limit=100`;
         const passResp: Record<string, Object> | null = await self.getJson(
-          `https://api-drive.mypikpak.com/drive/v1/share?${q}`, 'GET:/drive/v1/share');
+          `${CloudConfig.endpoint('pikpakDrive', 'https://api-drive.mypikpak.com')}/drive/v1/share?${q}`, 'GET:/drive/v1/share');
         if (passResp !== null) {
           self.passCodeToken = asString(passResp['pass_code_token']);
         }
@@ -196,7 +197,7 @@ export class PikPakShare {
             `&page_token=${encodeURIComponent(pageToken)}` +
             `&pass_code_token=${encodeURIComponent(self.passCodeToken)}`;
           const resp: Record<string, Object> | null = await self.getJson(
-            `https://api-drive.mypikpak.com/drive/v1/share/detail?${q}`,
+            `${CloudConfig.endpoint('pikpakDrive', 'https://api-drive.mypikpak.com')}/drive/v1/share/detail?${q}`,
             'GET:/drive/v1/share/detail');
           if (resp === null) {
             return result.candidates.length > 0 ? result : null;
@@ -321,7 +322,7 @@ export class PikPakShare {
       `&file_id=${encodeURIComponent(fileId)}` +
       `&pass_code_token=${encodeURIComponent(self.passCodeToken)}`;
     const info: Record<string, Object> | null = await self.getJson(
-      `https://api-drive.mypikpak.com/drive/v1/share/file_info?${iq}`,
+      `${CloudConfig.endpoint('pikpakDrive', 'https://api-drive.mypikpak.com')}/drive/v1/share/file_info?${iq}`,
       'GET:/drive/v1/share/file_info');
     const fileInfo: Record<string, Object> | null =
       info !== null ? asRecord(info['file_info']) : null;
@@ -333,7 +334,7 @@ export class PikPakShare {
     if (!PikPakShare.pushCandidate(fileInfo, candidate.fileName, '', holder) ||
       holder.candidates.length === 0) {
       logWarn(`[r812] pikpak lazy no link name=${candidate.fileName}（非视频需登录转存）`);
-      logLoginHint(LOGIN_HINT_PIKPAK);
+      logLoginHint(loginHintText('pikpak'));
       return false;
     }
     const got: PageMediaCandidate = holder.candidates[0];
@@ -382,7 +383,7 @@ export class PikPakShare {
       `&file_id=${encodeURIComponent(fileId)}` +
       `&pass_code_token=${encodeURIComponent(self.passCodeToken)}`;
     const info: Record<string, Object> | null = await self.getJson(
-      `https://api-drive.mypikpak.com/drive/v1/share/file_info?${iq}`,
+      `${CloudConfig.endpoint('pikpakDrive', 'https://api-drive.mypikpak.com')}/drive/v1/share/file_info?${iq}`,
       'GET:/drive/v1/share/file_info');
     const fileInfo: Record<string, Object> | null =
       info !== null ? asRecord(info['file_info']) : null;

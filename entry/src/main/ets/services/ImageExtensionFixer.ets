@@ -56,6 +56,7 @@ import fs from '@ohos.file.fs';
 import common from '@ohos.app.ability.common';
 import image from '@ohos.multimedia.image';
 import { DownloadEngine } from './DownloadEngine';
+import { MediaHelper } from './MediaHelper';
 import { TempDirs } from './TempDirs';
 import { DownloadTaskInfo, TaskStatus } from '../models/DownloadTask';
 import { logInfo, logWarn } from '../utils/Logger';
@@ -237,24 +238,64 @@ export class ImageExtensionFixer {
       ImageExtensionFixer.registerInGallery(taskId, finalFile);
       return;
     }
-    ImageExtensionFixer.countWebpFrames(finalFile.path)
-      .then((frames: number): void => {
-        if (frames === 1) {
-          ImageExtensionFixer.startWebpConvert(taskId, finalFile);
-          return;
+    // 同步打待转标记：后处理链若先跑，登记入口见标记跳过 .webp，
+    // 不与转换竞速出 .webp+.jpg 双份。判定/转换入按任务串行链，
+    // 与移动/分类归位/登记互斥；链内重读任务当前路径（可能已被
+    // 后处理搬走），只登记最终文件一份。标记在链任务 finally 清，
+    // 清理发生在排队其后的登记任务执行之前。
+    MediaHelper.markWebpConvertPending(taskId, finalFile.path);
+    DownloadEngine.getInstance().enqueueTaskSerialChain(taskId,
+      async (): Promise<void> => {
+        try {
+          await ImageExtensionFixer.handleWebp(taskId, finalFile);
+        } catch (e) {
+          logWarn(`WebP 处理异常，保留原图按原格式登记: ${finalFile.name}，` +
+            `${(e as Error).message}`);
+          ImageExtensionFixer.registerInGallery(taskId, finalFile);
+        } finally {
+          MediaHelper.clearWebpConvertPending(taskId, finalFile.path);
         }
-        if (frames > 1) {
-          logInfo(`动图WebP保留原图: ${finalFile.name}（${frames} 帧），按原格式登记`);
-        } else {
-          logWarn(`WebP帧数未知，保留原图: ${finalFile.name}，按原格式登记`);
-        }
-        ImageExtensionFixer.registerInGallery(taskId, finalFile);
-      })
-      .catch((e: Error): void => {
-        // 593修复第4批C：帧数判定异常时保留原图，避免转码丢失动画。
-        logWarn(`图片帧数判定异常，保留原图按原格式登记: ${finalFile.name}，${e.message}`);
-        ImageExtensionFixer.registerInGallery(taskId, finalFile);
+      }).catch((e: Error): void => {
+        MediaHelper.clearWebpConvertPending(taskId, finalFile.path);
+        logWarn(`WebP 处理入链异常: ${finalFile.name}，${e.message}`);
       });
+  }
+
+  /** 串行链内处理真 WebP：重读当前路径，静态转 JPEG 后登记 .jpg，
+   * 动图/帧数未知/转换失败保留原图登记 .webp，只登记一份。 */
+  private static async handleWebp(taskId: string,
+    captured: FinalImageFile): Promise<void> {
+    const currentTask: DownloadTaskInfo | undefined =
+      DownloadEngine.getInstance().getTask(taskId);
+    const current: FinalImageFile = currentTask && currentTask.filePath.length > 0 ?
+      { path: currentTask.filePath, name: currentTask.fileName } : captured;
+    if (ImageExtensionFixer.sniffImageExt(current.path) !== 'webp') {
+      // 已被前一轮转成 .jpg 等最终形态，直接登记最终文件
+      ImageExtensionFixer.registerInGallery(taskId, current);
+      return;
+    }
+    let frames: number = -1;
+    try {
+      frames = await ImageExtensionFixer.countWebpFrames(current.path);
+    } catch (e) {
+      // 593修复第4批C：帧数判定异常时保留原图，避免转码丢失动画。
+      logWarn(`图片帧数判定异常，保留原图按原格式登记: ${current.name}，` +
+        `${(e as Error).message}`);
+      ImageExtensionFixer.registerInGallery(taskId, current);
+      return;
+    }
+    if (frames === 1) {
+      const jpg: FinalImageFile | null =
+        await ImageExtensionFixer.startWebpConvert(taskId, current);
+      ImageExtensionFixer.registerInGallery(taskId, jpg ?? current);
+      return;
+    }
+    if (frames > 1) {
+      logInfo(`动图WebP保留原图: ${current.name}（${frames} 帧），按原格式登记`);
+    } else {
+      logWarn(`WebP帧数未知，保留原图: ${current.name}，按原格式登记`);
+    }
+    ImageExtensionFixer.registerInGallery(taskId, current);
   }
 
   /**
@@ -291,35 +332,35 @@ export class ImageExtensionFixer {
     }
   }
 
-  /** r332 的 WebP 转 JPEG 分流本体（r397 起由 afterFix 数完帧数后调用，逻辑未动） */
-  private static startWebpConvert(taskId: string, finalFile: FinalImageFile): void {
+  /** r332 的 WebP 转 JPEG 分流本体：串行链内 await，成功返回 .jpg，
+   * 失败/已失败过返回 null 由调用方登记原图（登记只在 handleWebp 一处） */
+  private static async startWebpConvert(taskId: string,
+    finalFile: FinalImageFile): Promise<FinalImageFile | null> {
     const key: string = `${taskId}|${finalFile.path}`;
-    if (ImageExtensionFixer.convertInFlight.has(key)) {
-      return;
-    }
     if (ImageExtensionFixer.convertFailed.has(key)) {
-      ImageExtensionFixer.registerInGallery(taskId, finalFile);
-      return;
+      return null;
+    }
+    if (ImageExtensionFixer.convertInFlight.has(key)) {
+      // 同任务转换已串行入链，此分支仅作防重入保险
+      logWarn(`图片转JPEG已在途，跳过重复转换: ${finalFile.name}`);
+      return null;
     }
     ImageExtensionFixer.convertInFlight.add(key);
-    ImageExtensionFixer.convertWebpToJpeg(taskId, finalFile)
-      .then((jpg: FinalImageFile | null): void => {
-        if (jpg !== null) {
-          ImageExtensionFixer.registerInGallery(taskId, jpg);
-        } else {
-          ImageExtensionFixer.addBounded(ImageExtensionFixer.convertFailed, key);
-          ImageExtensionFixer.registerInGallery(taskId, finalFile);
-        }
-      })
-      .catch((e: Error): void => {
-        // convertWebpToJpeg 内部已全兜底，这里只是防漏网
+    try {
+      const jpg: FinalImageFile | null =
+        await ImageExtensionFixer.convertWebpToJpeg(taskId, finalFile);
+      if (jpg === null) {
         ImageExtensionFixer.addBounded(ImageExtensionFixer.convertFailed, key);
-        logWarn(`图片转JPEG异常，保留原图: ${finalFile.name}，${e.message}`);
-        ImageExtensionFixer.registerInGallery(taskId, finalFile);
-      })
-      .finally((): void => {
-        ImageExtensionFixer.convertInFlight.delete(key);
-      });
+      }
+      return jpg;
+    } catch (e) {
+      // convertWebpToJpeg 内部已全兜底，这里只是防漏网
+      ImageExtensionFixer.addBounded(ImageExtensionFixer.convertFailed, key);
+      logWarn(`图片转JPEG异常，保留原图: ${finalFile.name}，${(e as Error).message}`);
+      return null;
+    } finally {
+      ImageExtensionFixer.convertInFlight.delete(key);
+    }
   }
 
   /**

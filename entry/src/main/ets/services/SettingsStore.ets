@@ -6,6 +6,7 @@
  */
 import preferences from '@ohos.data.preferences';
 import { logInfo } from '../utils/Logger';
+import { CloudConfig } from './CloudConfig';
 
 /** 浏览器默认 UA（现代 Chrome 131 移动版；ArkWeb 自带 UA 太旧，谷歌会报“浏览器已不再受支持”） */
 export const DEFAULT_USER_AGENT: string =
@@ -97,11 +98,12 @@ export class SettingsStore {
   browserReturnChain: boolean = false;
 
   // ---- 下载 ----
-  /** 最大并行线程数（单个任务内的分段并发数，1-8） */
+  /** 最大并行线程数（单个任务内的分段并发数，1-32；设置页 1/2/4/6/8/12/16/24/32） */
   maxThreads: number = 4;
-  /** r588：门禁接管并发配置（2/4/8/12，默认 8）——接管自适应并发的
-   * 起步值与上限；慢速均时降并发、429/503 降至 4 路退避的保护不变，
-   * 恢复上限即此值。普通 HLS 路线并发（maxThreads）不动。 */
+  /** r588：门禁接管并发配置（设置页 2/4/8/12/16/24/32，默认 8；存值认
+   * 1-32 任意整数）——接管自适应并发的起步值与上限；慢速均时降并发、
+   * 429/503 降至 4 路退避的保护不变，恢复上限即此值。普通 HLS 分片
+   * 并发也跟此值走（HlsDownloader.concurrency，多任务时全局预算收敛）。 */
   takeoverConcurrency: number = 8;
   /** 同时下载的任务数上限（排队执行，默认 3） */
   maxParallelTasks: number = 3;
@@ -142,9 +144,9 @@ export class SettingsStore {
   // ---- Aria2（r253：设置页可改，下次下载生效；默认值 = 奇妙下载实测能下通的那套） ----
   /** 最大同时下载数 */
   aria2MaxConcurrent: number = 5;
-  /** 单服务器最大连接数 */
+  /** 单服务器最大连接数（默认 16，上限 32） */
   aria2MaxConnectionPerServer: number = 16;
-  /** 单任务最大线程数 */
+  /** 单任务最大线程数（默认 16，上限 32） */
   aria2Split: number = 16;
   /** 最小分片大小（MB）：r705 默认 4MB（1DM 约 2MiB，普通站切更多段提速；原 20MB 太大） */
   aria2MinSplitSizeMB: number = 1;
@@ -539,10 +541,10 @@ export class SettingsStore {
     } catch (e) {
       this.siteUaModes = {};
     }
-    this.maxThreads = values[10] as number;
-    // r588：接管并发只认 2/4/8/12 四档，存值异常回默认 8
-    const tc: number = values[11] as number;
-    this.takeoverConcurrency = (tc === 2 || tc === 4 || tc === 8 || tc === 12) ? tc : 8;
+    // 线程数/接管并发存值认 1-32 任意整数（设置页只给固定档位，备份/
+    // 旧存值可为任意整数）；超界夹到边界，非数回各自默认 4/8
+    this.maxThreads = SettingsStore.clampInt(values[10] as number, 1, 32, 4);
+    this.takeoverConcurrency = SettingsStore.clampInt(values[11] as number, 1, 32, 8);
     this.maxParallelTasks = values[12] as number;
     if (this.maxParallelTasks < 1) {
       this.maxParallelTasks = 1;
@@ -579,8 +581,8 @@ export class SettingsStore {
     this.autoResumeOnStart = values[24] as boolean;
     this.backgroundKeepAlive = values[25] as boolean;
     this.aria2MaxConcurrent = SettingsStore.clampInt(values[26] as number, 1, 10, 5);
-    this.aria2MaxConnectionPerServer = SettingsStore.clampInt(values[27] as number, 1, 16, 16);
-    this.aria2Split = SettingsStore.clampInt(values[28] as number, 1, 16, 16);
+    this.aria2MaxConnectionPerServer = SettingsStore.clampInt(values[27] as number, 1, 32, 16);
+    this.aria2Split = SettingsStore.clampInt(values[28] as number, 1, 32, 16);
     this.aria2MinSplitSizeMB = SettingsStore.clampInt(values[29] as number, 1, 100, 1);
     // r583 一次性迁移：411 把 min-split 默认 20MB→4MB，但已存旧值的用户不受新默认影响。
     // 仅当存值恰为旧默认 20 且无迁移标记时改 4 并置标记；用户后来手动改回 20 不再被覆盖。
@@ -872,14 +874,33 @@ export class SettingsStore {
     });
   }
 
+  /** r1021：云端搜索引擎表优先，内置兜底补齐未覆盖的 */
+  static searchEngines(): SearchEngine[] {
+    const cloud = CloudConfig.get().searchEngines;
+    if (cloud.length === 0) {
+      return SEARCH_ENGINES;
+    }
+    const out: SearchEngine[] = [];
+    for (const e of cloud) {
+      out.push(new SearchEngine(e.name, e.searchUrl, e.suggestUrl));
+    }
+    for (const e of SEARCH_ENGINES) {
+      if (!out.some((x: SearchEngine): boolean => x.name === e.name)) {
+        out.push(e);
+      }
+    }
+    return out;
+  }
+
   /** 当前搜索引擎 */
   getSearchEngine(): SearchEngine {
-    for (const engine of SEARCH_ENGINES) {
+    const engines: SearchEngine[] = SettingsStore.searchEngines();
+    for (const engine of engines) {
       if (engine.name === this.searchEngineName) {
         return engine;
       }
     }
-    return SEARCH_ENGINES[0];
+    return engines[0];
   }
 
   /** 把地址栏输入转成要打开的地址：像网址就直接打开，否则按搜索引擎搜 */
@@ -999,7 +1020,8 @@ export class SettingsStore {
   /** 按当前页面地址决定 UA：'' = 用 ArkWeb 自带 UA */
   getBrowserUserAgentFor(desktopMode: boolean, url: string): string {
     if (desktopMode) {
-      return DESKTOP_USER_AGENT;
+      const cloudDesktop: string = CloudConfig.get().desktopUserAgent;
+      return cloudDesktop.length > 0 ? cloudDesktop : DESKTOP_USER_AGENT;
     }
     if (this.getUaModeForUrl(url) === 'native') {
       return '';
@@ -1007,13 +1029,18 @@ export class SettingsStore {
     if (this.cloudflareFix) {
       return this.customUserAgent.replace('Chrome/131.0.0.0', 'Chrome/133.0.0.0');
     }
+    const cloudMobile: string = CloudConfig.get().mobileUserAgent;
+    if (cloudMobile.length > 0 && this.customUserAgent === DEFAULT_USER_AGENT) {
+      return cloudMobile;
+    }
     return this.customUserAgent;
   }
 
   /** 当前生效的 UA（下载器/兼容旧调用：这里永远给一个具体字符串） */
   getEffectiveUserAgent(desktopMode: boolean): string {
     if (desktopMode) {
-      return DESKTOP_USER_AGENT;
+      const cloudDesktop: string = CloudConfig.get().desktopUserAgent;
+      return cloudDesktop.length > 0 ? cloudDesktop : DESKTOP_USER_AGENT;
     }
     if (this.cloudflareFix) {
       // Cloudflare 修复：用更新的 Chrome 大版本，降低被识别为旧浏览器的概率
@@ -1077,8 +1104,9 @@ export class SettingsStore {
   aria2OptionsString(forceIPv4: boolean = false): string {
     const lines: string[] = [
       `user-agent=${this.aria2UserAgent}`,
-      `max-connection-per-server=${this.aria2MaxConnectionPerServer}`,
-      `split=${this.aria2Split}`,
+      // 上限 32 在拼串处再夹一次：内存值无论经哪条路径写入都不超限
+      `max-connection-per-server=${SettingsStore.clampInt(this.aria2MaxConnectionPerServer, 1, 32, 16)}`,
+      `split=${SettingsStore.clampInt(this.aria2Split, 1, 32, 16)}`,
       `min-split-size=${Math.min(1, Math.max(1, this.aria2MinSplitSizeMB))}M`, // r971 统一 1M 让小文件也多连接
       `connect-timeout=${this.aria2ConnectTimeoutSec}`,
       `timeout=${this.aria2TimeoutSec}`,

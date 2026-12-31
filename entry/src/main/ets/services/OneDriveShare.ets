@@ -24,6 +24,7 @@ import { formatSize } from '../utils/UrlUtils';
 import { logInfo, logWarn } from '../utils/Logger';
 import { PageMediaCandidate, PageMediaResult } from './PageMediaProbe';
 import { QualityOption } from './QualityProbe';
+import { CloudConfig } from './CloudConfig';
 
 /** JSON 值收窄：是普通对象才返回记录，否则 null */
 function asRecord(v: Object | undefined): Record<string, Object> | null {
@@ -190,7 +191,7 @@ export class OneDriveShare {
   static async resolve(shareUrl: string): Promise<PageMediaResult | null> {
     try {
       const tokenResp: RawHttpResponse = await HttpClient.fetchRaw(
-        'https://api-badgerp.svc.ms/v1.0/token', 'POST',
+        CloudConfig.endpoint('onedriveToken', 'https://api-badgerp.svc.ms/v1.0/token'), 'POST',
         { 'Content-Type': 'application/json' },
         JSON.stringify({ appId: BADGER_APP_ID }), 0);
       if (tokenResp.code !== 200) {
@@ -212,7 +213,7 @@ export class OneDriveShare {
         'Authorization': `badger ${token}`,
         'Prefer': 'autoredeem'
       };
-      const base: string = 'https://my.microsoftpersonalcontent.com/_api/v2.0';
+      const base: string = CloudConfig.endpoint('onedriveApi', 'https://my.microsoftpersonalcontent.com/_api/v2.0');
       const select: string =
         'id,name,size,file,folder,video,audio,parentReference,@content.downloadUrl';
       const item: Record<string, Object> | null = await OneDriveShare.fetchJson(

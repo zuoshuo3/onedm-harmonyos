@@ -43,6 +43,10 @@ export struct SniffHostWeb {
    * 实例的控制器登记与页面回调喂进 SniffHost。 */
   slot: string = 'maintabs';
   private controller: webview.WebviewController = new webview.WebviewController();
+  /** 无痕宿主：与浏览器无痕同 profile，供阿里云盘等读 localStorage 登录态
+   * （普通宿主读不到无痕存储，用户无痕登录时 auth 恒 false 的根因）。 */
+  private incognitoController: webview.WebviewController =
+    new webview.WebviewController();
   private jsBridge: SniffHostJsBridge = new SniffHostJsBridge();
 
   aboutToAppear(): void {
@@ -54,9 +58,11 @@ export struct SniffHostWeb {
   aboutToDisappear(): void {
     // r556：组件销毁即清登记（活动槽被清时 SniffHost 内部让备用顶上）
     SniffHost.clearController(this.controller);
+    SniffHost.clearIncognitoController(this.incognitoController);
   }
 
   build() {
+    Stack() {
     // r539：初始页即带标记的空白页——宿主从挂载起在 CDP 目标列表里就可
     // 凭 #odh518 认出（旧版纯 about:blank 与取流 Web 的空白页不可区分，
     // 预挂载「唯一空白目标」规则恒不成立，见 r539 报告）
@@ -157,5 +163,30 @@ export struct SniffHostWeb {
           // 读不到也不阻塞
         }
       })
+    // 无痕宿主（登录态读取专用）：初始空白页带独立标记，不与旁听宿主/
+    // 取流 Web 的 CDP 目标混淆；不接 JS 桥、不参与嗅探。
+    Web({ src: 'about:blank#odh-incognito', controller: this.incognitoController,
+      incognitoMode: true })
+      .width(366)
+      .height(400)
+      .opacity(0)
+      .hitTestBehavior(HitTestMode.None)
+      .position({ x: 0, y: 0 })
+      .javaScriptAccess(true)
+      .domStorageAccess(true)
+      .databaseAccess(true)
+      .mediaPlayGestureAccess(false)
+      .imageAccess(false)
+      .onControllerAttached(() => {
+        SniffHost.setIncognitoController(this.incognitoController);
+      })
+      .onPageEnd((event: OnPageEndEvent) => {
+        try {
+          SniffHost.onIncognitoPageEnd(this.incognitoController, event.url);
+        } catch (e) {
+          // 回调读不到也不阻塞
+        }
+      })
+    }
   }
 }

@@ -4,6 +4,11 @@
 //
 //	Fetch(url, referer, cookie, ua) -> char* result text (free with FetchFree)
 //	FetchToFile(url, referer, cookie, ua, destPath) -> char* result text
+//	FetchToFileKeyed(url, referer, cookie, ua, destPath, cancelKey)
+//	               (r1069: FetchToFile + per-task cancellation registry
+//	               + 30 s read-idle watchdog; see below)
+//	CancelFetch(cancelKey) -> int  (r1069: cancel in-flight keyed
+//	               requests, returns how many were signalled)
 //	FetchFree(p)
 //	ResetPool()  (r602: drop every shared client/pool; app calls on
 //	              network switch so no request reuses a dead-network conn)
@@ -52,6 +57,7 @@ package main
 import "C"
 
 import (
+	"context"
 	"crypto/x509"
 	"errors"
 	"fmt"
@@ -59,6 +65,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -74,6 +81,17 @@ const (
 	timeoutSecs     = 30
 	maxRedirects    = 3
 	fileTimeoutSecs = 120 // r532: per-segment budget for FetchToFile
+	// r1069: read-idle watchdog for FetchToFile — if no byte arrives
+	// (headers or body) for this long, the connection is presumed
+	// silently hung by the CDN (device 2026-12-31: missav segment
+	// speed fell to 0 with no error, batch never settled, pause/
+	// resume could not revive it because nothing cancelled the dead
+	// connections; only killing the app recovered). The request
+	// context is cancelled, which truly closes the connection, and
+	// the result text gains IDLE_TIMEOUT: 1 so the caller retries
+	// the segment on a fresh connection instead of waiting out the
+	// 120 s total budget.
+	idleTimeoutSecs = 30
 )
 
 func goStr(p *C.char) string {
@@ -113,22 +131,40 @@ func headText(b []byte) string {
 // (r535 cert retry only — see isCertVerifyError).
 //
 // r588: explicit transport pool options. HTTP/2 is already the default
-// for the Chrome_152 profile (WithForceHttp1 is never set; tls-client has
-// no stdlib ForceAttemptHTTP2 knob), so the win here is keep-alive reuse:
-// MaxIdleConnsPerHost 16 / IdleConnTimeout 30 s / MaxIdleConns 64, so
-// segment fetches to the same CDN host reuse pooled HTTP/2 connections
-// instead of paying a fresh TLS handshake per segment. No cookie jar is
-// configured (tls-client only installs one via WithCookieJar), so sharing
-// a client across requests cannot leak cookies between callers — each
-// request carries exactly its own headers.
-func newClient(timeout int, insecure bool) (tlsclient.HttpClient, error) {
+// for the Chrome_152 profile (tls-client has no stdlib
+// ForceAttemptHTTP2 knob), so the win here is keep-alive reuse:
+// IdleConnTimeout 30 s / MaxIdleConns 64, so segment fetches to the
+// same CDN host reuse pooled connections instead of paying a fresh TLS
+// handshake per segment. No cookie jar is configured (tls-client only
+// installs one via WithCookieJar), so sharing a client across requests
+// cannot leak cookies between callers — each request carries exactly
+// its own headers.
+//
+// r1068: forceHttp1=true (segment layer only, see doWithCertRetry)
+// forces HTTP/1.1 so each concurrent segment rides its own TCP
+// connection. Device evidence 2026-12-31 (missav/surrit): adaptive
+// concurrency 4→12 left aggregate speed flat ~1 MB/s while per-segment
+// time ballooned 4.3 s→17.2 s — the signature of HTTP/2 multiplexing
+// onto one connection that the CDN throttles per connection. The
+// Chrome_152 TLS fingerprint is unchanged; only the ALPN-negotiated
+// protocol drops to http/1.1. If the CDN also checks protocol version
+// this will 403 on device — rollback is dropping the WithForceHttp1
+// append below and rebuilding (back to HTTP/2). MaxIdleConnsPerHost
+// rises to 32 on this tier so the pool can hold one idle connection
+// per adaptive-concurrency lane (cap 32); the page/playlist tier
+// keeps 16.
+func newClient(timeout int, insecure bool, forceHttp1 bool) (tlsclient.HttpClient, error) {
 	idleTimeout := 30 * time.Second
+	maxIdlePerHost := 16
+	if forceHttp1 {
+		maxIdlePerHost = 32
+	}
 	opts := []tlsclient.HttpClientOption{
 		tlsclient.WithTimeoutSeconds(timeout),
 		tlsclient.WithClientProfile(profiles.Chrome_152),
 		tlsclient.WithTransportOptions(&tlsclient.TransportOptions{
 			MaxIdleConns:        64,
-			MaxIdleConnsPerHost: 16,
+			MaxIdleConnsPerHost: maxIdlePerHost,
 			IdleConnTimeout:     &idleTimeout,
 		}),
 		tlsclient.WithCustomRedirectFunc(func(req *http.Request, via []*http.Request) error {
@@ -140,6 +176,9 @@ func newClient(timeout int, insecure bool) (tlsclient.HttpClient, error) {
 	}
 	if insecure {
 		opts = append(opts, tlsclient.WithInsecureSkipVerify())
+	}
+	if forceHttp1 {
+		opts = append(opts, tlsclient.WithForceHttp1())
 	}
 	return tlsclient.NewHttpClient(tlsclient.NewNoopLogger(), opts...)
 }
@@ -170,6 +209,107 @@ var (
 // resetSharedPool drops every shared client (and with it every pooled
 // idle connection). Safe concurrently with in-flight requests: they hold
 // their own client reference and finish (or EOF-retry fresh) on it.
+// r1069: in-flight keyed FetchToFile registry. ArkTS passes the task
+// id as cancelKey; pause/cancel/delete call CancelFetch(taskId) which
+// cancels every in-flight request of that task (and only that task —
+// a second task's requests carry a different key). Each call registers
+// its parent-context cancel func; cert/EOF retries run as children of
+// the same parent so one cancel kills whichever attempt is live.
+var (
+	inflightMu  sync.Mutex
+	inflight    = make(map[string]map[uint64]context.CancelFunc)
+	inflightSeq uint64
+)
+
+func registerInflight(key string, cancel context.CancelFunc) uint64 {
+	if key == "" {
+		return 0
+	}
+	inflightMu.Lock()
+	defer inflightMu.Unlock()
+	inflightSeq++
+	id := inflightSeq
+	m := inflight[key]
+	if m == nil {
+		m = make(map[uint64]context.CancelFunc)
+		inflight[key] = m
+	}
+	m[id] = cancel
+	return id
+}
+
+func unregisterInflight(key string, id uint64) {
+	if key == "" || id == 0 {
+		return
+	}
+	inflightMu.Lock()
+	defer inflightMu.Unlock()
+	if m := inflight[key]; m != nil {
+		delete(m, id)
+		if len(m) == 0 {
+			delete(inflight, key)
+		}
+	}
+}
+
+//export CancelFetch
+func CancelFetch(keyC *C.char) C.int {
+	key := goStr(keyC)
+	if key == "" {
+		return 0
+	}
+	inflightMu.Lock()
+	m := inflight[key]
+	cancels := make([]context.CancelFunc, 0, len(m))
+	for _, c := range m {
+		cancels = append(cancels, c)
+	}
+	inflightMu.Unlock()
+	for _, c := range cancels {
+		c()
+	}
+	return C.int(len(cancels))
+}
+
+// idleWatchdog cancels ctx when no activity (headers received or body
+// chunk read) has been noted for idleTimeoutSecs. touch() is called by
+// the copy loop per chunk; the goroutine exits when done closes.
+type idleWatchdog struct {
+	lastActive atomic.Int64 // unix nano
+	fired      atomic.Bool
+}
+
+func startIdleWatchdog(ctx context.Context, cancel context.CancelFunc) (*idleWatchdog, chan struct{}) {
+	w := &idleWatchdog{}
+	w.lastActive.Store(time.Now().UnixNano())
+	done := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ctx.Done():
+				return
+			case now := <-ticker.C:
+				if now.UnixNano()-w.lastActive.Load() > int64(idleTimeoutSecs)*int64(time.Second) {
+					w.fired.Store(true)
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	return w, done
+}
+
+func (w *idleWatchdog) touch() {
+	if w != nil {
+		w.lastActive.Store(time.Now().UnixNano())
+	}
+}
+
 func resetSharedPool() {
 	sharedClientsMu.Lock()
 	sharedClients = make(map[clientTier]tlsclient.HttpClient)
@@ -182,14 +322,14 @@ func ResetPool() {
 	resetSharedPool()
 }
 
-func sharedClient(timeout int, insecure bool) (tlsclient.HttpClient, error) {
+func sharedClient(timeout int, insecure bool, forceHttp1 bool) (tlsclient.HttpClient, error) {
 	key := clientTier{timeout: timeout, insecure: insecure}
 	sharedClientsMu.Lock()
 	defer sharedClientsMu.Unlock()
 	if c, ok := sharedClients[key]; ok {
 		return c, nil
 	}
-	c, err := newClient(timeout, insecure)
+	c, err := newClient(timeout, insecure, forceHttp1)
 	if err != nil {
 		return nil, err
 	}
@@ -248,18 +388,18 @@ func isConnReuseError(err error) bool {
 // pre-r535 shapes ("client init: …", "new request: …", bare Do error).
 // r602: fresh=true builds a throwaway client with an empty pool (EOF
 // retry — never reuse the pool that just proved stale).
-func doOnce(url, referer, cookie, ua string, timeout int, insecure bool, fresh bool) (*http.Response, error) {
+func doOnce(ctx context.Context, url, referer, cookie, ua string, timeout int, insecure bool, fresh bool, forceHttp1 bool) (*http.Response, error) {
 	var client tlsclient.HttpClient
 	var err error
 	if fresh {
-		client, err = newClient(timeout, insecure)
+		client, err = newClient(timeout, insecure, forceHttp1)
 	} else {
-		client, err = sharedClient(timeout, insecure)
+		client, err = sharedClient(timeout, insecure, forceHttp1)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("client init: %v", err)
 	}
-	req, err := newRequest(url, referer, cookie, ua)
+	req, err := newRequest(ctx, url, referer, cookie, ua)
 	if err != nil {
 		return nil, fmt.Errorf("new request: %v", err)
 	}
@@ -270,12 +410,16 @@ func doOnce(url, referer, cookie, ua string, timeout int, insecure bool, fresh b
 // failure earns one relaxed (InsecureSkipVerify) retry, whose outcome
 // then replaces the first attempt's. Returns the response (body open),
 // the final error, and whether the relaxed retry was used.
-func doWithCertRetry(url, referer, cookie, ua string, timeout int, fresh bool) (*http.Response, error, bool) {
-	resp, err := doOnce(url, referer, cookie, ua, timeout, false, fresh)
+func doWithCertRetry(ctx context.Context, url, referer, cookie, ua string, timeout int, fresh bool) (*http.Response, error, bool) {
+	// r1068: only the segment layer (FetchToFile, fileTimeoutSecs)
+	// forces HTTP/1.1 multi-connection; page/playlist Fetch keeps
+	// HTTP/2 so parsing/probing behavior is unchanged.
+	forceHttp1 := timeout == fileTimeoutSecs
+	resp, err := doOnce(ctx, url, referer, cookie, ua, timeout, false, fresh, forceHttp1)
 	if err == nil || !isCertVerifyError(err) {
 		return resp, err, false
 	}
-	resp2, err2 := doOnce(url, referer, cookie, ua, timeout, true, fresh)
+	resp2, err2 := doOnce(ctx, url, referer, cookie, ua, timeout, true, fresh, forceHttp1)
 	if err2 != nil {
 		return nil, err2, true
 	}
@@ -286,8 +430,8 @@ func doWithCertRetry(url, referer, cookie, ua string, timeout int, fresh bool) (
 // User-Agent / Referer / Cookie only when non-empty. r530: no Range header
 // — the player's own segment requests carry only UA + Referer, and both
 // fetch flavours must match that wire shape exactly.
-func newRequest(url, referer, cookie, ua string) (*http.Request, error) {
-	req, err := http.NewRequest(http.MethodGet, url, nil)
+func newRequest(ctx context.Context, url, referer, cookie, ua string) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -325,7 +469,7 @@ func doFetchOnce(url, referer, cookie, ua string, fresh bool) (string, bool) {
 		return out.String(), false
 	}
 
-	resp, err, relaxed := doWithCertRetry(url, referer, cookie, ua, timeoutSecs, fresh)
+	resp, err, relaxed := doWithCertRetry(context.Background(), url, referer, cookie, ua, timeoutSecs, fresh)
 	if relaxed {
 		out.WriteString("CERT_RELAXED: 1\n")
 	} else {
@@ -376,16 +520,30 @@ func Fetch(urlC, refererC, cookieC, uaC *C.char) *C.char {
 // (same shape as doFetch): conn-reuse failure -> drop shared pool ->
 // retry this segment once on a fresh client, RETRIED_EOF: 1 in text.
 func doFetchToFile(url, referer, cookie, ua, destPath string) string {
-	text, connErr := doFetchToFileOnce(url, referer, cookie, ua, destPath, false)
-	if !connErr {
+	return doFetchToFileKeyed(url, referer, cookie, ua, destPath, "")
+}
+
+// r1069: keyed variant — cancelKey (the ArkTS task id) registers this
+// call's parent context so CancelFetch(key) truly aborts the in-flight
+// request on pause/cancel/delete; the idle watchdog runs for every
+// FetchToFile call, keyed or not. EOF retry shares the parent context:
+// if the user paused during attempt 1, attempt 2 dies instantly on the
+// cancelled context instead of reviving a download nobody wants.
+func doFetchToFileKeyed(url, referer, cookie, ua, destPath, cancelKey string) string {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	regID := registerInflight(cancelKey, cancel)
+	defer unregisterInflight(cancelKey, regID)
+	text, connErr := doFetchToFileOnce(ctx, url, referer, cookie, ua, destPath, false)
+	if !connErr || ctx.Err() != nil {
 		return text
 	}
 	resetSharedPool()
-	text2, _ := doFetchToFileOnce(url, referer, cookie, ua, destPath, true)
+	text2, _ := doFetchToFileOnce(ctx, url, referer, cookie, ua, destPath, true)
 	return strings.Replace(text2, "CERT_RELAXED:", "RETRIED_EOF: 1\nCERT_RELAXED:", 1)
 }
 
-func doFetchToFileOnce(url, referer, cookie, ua, destPath string, fresh bool) (string, bool) {
+func doFetchToFileOnce(ctx context.Context, url, referer, cookie, ua, destPath string, fresh bool) (string, bool) {
 	var out strings.Builder
 	fmt.Fprintf(&out, "PROFILE: %s (tls-client v1.16.0)\n", profileName)
 
@@ -398,16 +556,33 @@ func doFetchToFileOnce(url, referer, cookie, ua, destPath string, fresh bool) (s
 		return out.String(), false
 	}
 
-	resp, err, relaxed := doWithCertRetry(url, referer, cookie, ua, fileTimeoutSecs, fresh)
+	// r1069: idle watchdog over the whole attempt — time-to-headers
+	// and every body chunk count as activity; 30 s of silence cancels
+	// the attempt context, closing the hung connection for real.
+	attemptCtx, attemptCancel := context.WithCancel(ctx)
+	defer attemptCancel()
+	watchdog, watchdogDone := startIdleWatchdog(attemptCtx, attemptCancel)
+	defer close(watchdogDone)
+	resp, err, relaxed := doWithCertRetry(attemptCtx, url, referer, cookie, ua, fileTimeoutSecs, fresh)
 	if relaxed {
 		out.WriteString("CERT_RELAXED: 1\n")
 	} else {
 		out.WriteString("CERT_RELAXED: 0\n")
 	}
+	if watchdog.fired.Load() {
+		out.WriteString("IDLE_TIMEOUT: 1\n")
+	}
 	if err != nil {
+		if watchdog.fired.Load() {
+			fmt.Fprintf(&out, "STATUS: 0\nBYTES: 0\nERROR: idle timeout: no data for %ds, connection closed by watchdog\n", idleTimeoutSecs)
+			// Not a conn-reuse EOF: the caller retries the segment
+			// itself (and drops the pool) on IDLE_TIMEOUT.
+			return out.String(), false
+		}
 		fmt.Fprintf(&out, "STATUS: 0\nBYTES: 0\nERROR: %v\n", err)
 		return out.String(), isConnReuseError(err)
 	}
+	watchdog.touch() // headers arrived = activity
 	defer resp.Body.Close()
 
 	fmt.Fprintf(&out, "STATUS: %d\n", resp.StatusCode)
@@ -424,10 +599,21 @@ func doFetchToFileOnce(url, referer, cookie, ua, destPath string, fresh bool) (s
 		fmt.Fprintf(&out, "BYTES: 0\nERROR: create dest: %v\n", err)
 		return out.String(), false
 	}
-	n, copyErr := io.Copy(f, resp.Body)
+	// r1069: chunked copy so each read feeds the idle watchdog
+	// (io.Copy gave no per-chunk hook). A watchdog cancel makes the
+	// blocked Read fail and closes the connection — the partial file
+	// is removed below exactly like any other copy failure.
+	n, copyErr := copyWithWatchdog(f, resp.Body, watchdog)
 	closeErr := f.Close()
 	if copyErr != nil {
 		os.Remove(destPath)
+		if watchdog.fired.Load() {
+			// IDLE_TIMEOUT line not yet emitted (headers arrived fine,
+			// watchdog fired mid-body) — emit it here.
+			out.WriteString("IDLE_TIMEOUT: 1\n")
+			fmt.Fprintf(&out, "BYTES: %d\nERROR: idle timeout: no data for %ds mid-body, connection closed by watchdog\n", n, idleTimeoutSecs)
+			return out.String(), false
+		}
 		fmt.Fprintf(&out, "BYTES: %d\nERROR: body write: %v\n", n, copyErr)
 		return out.String(), isConnReuseError(copyErr)
 	}
@@ -440,9 +626,42 @@ func doFetchToFileOnce(url, referer, cookie, ua, destPath string, fresh bool) (s
 	return out.String(), false
 }
 
+// copyWithWatchdog is io.Copy with a per-chunk activity hook.
+func copyWithWatchdog(dst io.Writer, src io.Reader, watchdog *idleWatchdog) (int64, error) {
+	buf := make([]byte, 64<<10)
+	var written int64
+	for {
+		nr, readErr := src.Read(buf)
+		if nr > 0 {
+			watchdog.touch()
+			nw, writeErr := dst.Write(buf[:nr])
+			written += int64(nw)
+			if writeErr != nil {
+				return written, writeErr
+			}
+			if nw != nr {
+				return written, io.ErrShortWrite
+			}
+		}
+		if readErr != nil {
+			if readErr == io.EOF {
+				return written, nil
+			}
+			return written, readErr
+		}
+	}
+}
+
 //export FetchToFile
 func FetchToFile(urlC, refererC, cookieC, uaC, destPathC *C.char) *C.char {
 	res := doFetchToFile(goStr(urlC), goStr(refererC), goStr(cookieC), goStr(uaC), goStr(destPathC))
+	return C.CString(res)
+}
+
+//export FetchToFileKeyed
+func FetchToFileKeyed(urlC, refererC, cookieC, uaC, destPathC, cancelKeyC *C.char) *C.char {
+	res := doFetchToFileKeyed(goStr(urlC), goStr(refererC), goStr(cookieC), goStr(uaC),
+		goStr(destPathC), goStr(cancelKeyC))
 	return C.CString(res)
 }
 

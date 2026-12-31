@@ -93,7 +93,7 @@ export struct Bookmarks {
     Column() {
       Text(b.title).fontSize(15).fontColor(Theme.text()).maxLines(1)
       Text(b.url).fontSize(12).fontColor(Theme.muted()).maxLines(1)
-    }.padding(12).width('100%')
+    }.padding(12).width('100%').alignItems(HorizontalAlign.Start)
     .backgroundColor(Theme.surface())
     .borderRadius(8)
     .margin({ bottom: 8 })

@@ -171,7 +171,7 @@ export class SettingsBackup {
       });
       SettingsBackup.applyIfPresent(obj, 'maxThreads', (v: Object) => {
         if (typeof v === 'number' && Number.isFinite(v as number)) {
-          s.maxThreads = Math.trunc(Math.max(1, Math.min(64, v as number)));
+          s.maxThreads = Math.trunc(Math.max(1, Math.min(32, v as number)));
         }
       });
       SettingsBackup.applyIfPresent(obj, 'maxParallelTasks', (v: Object) => {
@@ -530,8 +530,8 @@ export class SettingsBackup {
         }
       });
       SettingsBackup.applyIfPresent(obj, 'takeoverConcurrency', (v: Object) => {
-        if (typeof v === 'number' && (v === 2 || v === 4 || v === 8 || v === 12)) {
-          s.takeoverConcurrency = v as number;
+        if (typeof v === 'number' && Number.isFinite(v as number)) {
+          s.takeoverConcurrency = Math.trunc(Math.max(1, Math.min(32, v as number)));
         }
       });
       SettingsBackup.applyIfPresent(obj, 'downloadDir', (v: Object) => {
@@ -552,13 +552,13 @@ export class SettingsBackup {
       });
       SettingsBackup.applyIfPresent(obj, 'aria2MaxConnectionPerServer', (v: Object) => {
         if (typeof v === 'number' && Number.isFinite(v as number)) {
-          const clamped: number = (v as number) < 1 ? 1 : ((v as number) > 16 ? 16 : v as number);
+          const clamped: number = (v as number) < 1 ? 1 : ((v as number) > 32 ? 32 : v as number);
           s.aria2MaxConnectionPerServer = clamped - clamped % 1;
         }
       });
       SettingsBackup.applyIfPresent(obj, 'aria2Split', (v: Object) => {
         if (typeof v === 'number' && Number.isFinite(v as number)) {
-          const clamped: number = (v as number) < 1 ? 1 : ((v as number) > 16 ? 16 : v as number);
+          const clamped: number = (v as number) < 1 ? 1 : ((v as number) > 32 ? 32 : v as number);
           s.aria2Split = clamped - clamped % 1;
         }
       });

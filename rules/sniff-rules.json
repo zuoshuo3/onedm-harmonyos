@@ -1,1 +1,1270 @@
-{"adBlockPatterns":["adjump","advert","_ad_","preroll","midroll","postroll","/ads/","adserver","doubleclick","googlesyndication"],"bodyScanRegex":"https?:\\/\\/[^\\s\"'<>\\\\]+?\\.(?:m3u8|mpd|mp4|flv|m4s)(?:\\?[^\\s\"'<>\\\\]*)?","mediaExtensions":[".m3u8",".mpd",".mp4",".m4v",".webm",".mov",".mkv",".flv",".3gp",".3g2",".mpg",".mpeg",".avi",".wmv",".ts",".m4s",".mp3",".m4a",".aac",".flac",".ogg",".wav",".opus"],"mediaMimePrefixes":["video/","audio/","application/vnd.apple.mpegurl","application/x-mpegurl","application/dash+xml","application/octet-stream-m3u8"],"minMainVideoDurationSec":15,"siteOverrides":[{"customJs":"","extraHeaders":{},"hostPatterns":["*.example.com"],"stripCsp":false}],"version":2,"siteParsers":[{"name":"Internet Archive","hostPatterns":["archive.org","*.archive.org"],"urlPattern":"archive\\.org/details/([^/?#]+)","fetchUrlTemplate":"https://archive.org/metadata/$1","fetchHeaders":{},"refererTemplate":"","extractType":"json","embeddedVar":"","titlePath":"metadata.title","titleRegex":"","candidates":[{"kind":"video","path":"files[].name","regex":"","label":"视频","ext":"","urlTemplate":"https://archive.org/download/$1/{value}","valueRegex":"\\.(mp4|mkv|webm|mov|avi|mpg|mpeg)$","urlReplaceFrom":"","urlReplaceTo":"","thumbnailPath":""},{"kind":"audio","path":"files[].name","regex":"","label":"音频","ext":"","urlTemplate":"https://archive.org/download/$1/{value}","valueRegex":"\\.(mp3|flac|ogg|wav|m4a)$","urlReplaceFrom":"","urlReplaceTo":"","thumbnailPath":""}]},{"name":"Wikimedia Commons","hostPatterns":["commons.wikimedia.org"],"urlPattern":"commons\\.wikimedia\\.org/wiki/File:([^?#]+)","fetchUrlTemplate":"https://commons.wikimedia.org/w/api.php?action=query&titles=File:$1&prop=imageinfo&iiprop=url&format=json","fetchHeaders":{},"refererTemplate":"","extractType":"json","embeddedVar":"","titlePath":"","titleRegex":"<title>([^<]+)</title>","candidates":[{"kind":"image","path":"query.pages.*.imageinfo[].url","regex":"","label":"原图","ext":"","urlTemplate":"","valueRegex":"","urlReplaceFrom":"","urlReplaceTo":"","thumbnailPath":""}]},{"name":"通用网页媒体","hostPatterns":["*"],"urlPattern":"^https?://","fetchUrlTemplate":"","fetchHeaders":{},"refererTemplate":"","extractType":"htmlRegex","embeddedVar":"","titlePath":"","titleRegex":"<title[^>]*>([^<]+)</title>","candidates":[{"kind":"video","path":"","regex":"(https?:\\\\/\\\\/[^\\s\"'<>\\\\]+?\\.(?:m3u8|mpd|mp4|webm|mov|flv)(?:\\?[^\\s\"'<>\\\\]*)?)","label":"视频","ext":"","urlTemplate":"","valueRegex":"","urlReplaceFrom":"","urlReplaceTo":"","thumbnailPath":""}]}]}
+{
+  "adBlockPatterns": [
+    "adjump",
+    "advert",
+    "_ad_",
+    "preroll",
+    "midroll",
+    "postroll",
+    "/ads/",
+    "adserver",
+    "doubleclick",
+    "googlesyndication"
+  ],
+  "bodyScanRegex": "https?:\\/\\/[^\\s\"'<>\\\\]+?\\.(?:m3u8|mpd|mp4|flv|m4s)(?:\\?[^\\s\"'<>\\\\]*)?",
+  "cloud": {
+    "browser": {
+      "desktopUserAgent": "",
+      "dohUrl": "https://dns.alidns.com/dns-query",
+      "filterSources": [
+        {
+          "title": "EasyList",
+          "url": "https://easylist.to/easylist/easylist.txt"
+        },
+        {
+          "title": "EasyPrivacy",
+          "url": "https://easylist.to/easylist/easyprivacy.txt"
+        },
+        {
+          "title": "AdGuard Base",
+          "url": "https://filters.adtidy.org/windows/filters/2.txt"
+        },
+        {
+          "title": "uBlock filters",
+          "url": "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters.txt"
+        },
+        {
+          "title": "Fanboy's Annoyance",
+          "url": "https://secure.fanboy.co.nz/fanboy-annoyance.txt"
+        }
+      ],
+      "mobileUserAgent": "",
+      "searchEngines": [
+        {
+          "name": "Google",
+          "searchUrl": "https://www.google.com/search?q=%s",
+          "suggestUrl": "https://suggestqueries.google.com/complete/search?client=firefox&q=%s"
+        },
+        {
+          "name": "Bing",
+          "searchUrl": "https://www.bing.com/search?q=%s",
+          "suggestUrl": "https://api.bing.com/osjson.aspx?query=%s"
+        },
+        {
+          "name": "DuckDuckGo",
+          "searchUrl": "https://duckduckgo.com/?q=%s",
+          "suggestUrl": "https://duckduckgo.com/ac/?q=%s&type=list"
+        },
+        {
+          "name": "百度",
+          "searchUrl": "https://www.baidu.com/s?wd=%s",
+          "suggestUrl": "https://suggestion.baidu.com/su?wd=%s&cb=window.baidu.sug"
+        },
+        {
+          "name": "Yandex",
+          "searchUrl": "https://yandex.com/search/?text=%s",
+          "suggestUrl": ""
+        },
+        {
+          "name": "Brave",
+          "searchUrl": "https://search.brave.com/search?q=%s",
+          "suggestUrl": ""
+        },
+        {
+          "name": "Startpage",
+          "searchUrl": "https://www.startpage.com/sp/search?query=%s",
+          "suggestUrl": ""
+        },
+        {
+          "name": "雅虎",
+          "searchUrl": "https://search.yahoo.com/search?p=%s",
+          "suggestUrl": ""
+        }
+      ],
+      "shortcuts": []
+    },
+    "candidate": {
+      "labels": {},
+      "qualityHoldManyImagesMs": 3500,
+      "qualityHoldMs": 900,
+      "rejectPatterns": [
+        "(logo|icon|avatar|profile_images|sprite|favicon|placeholder|tracking|pixel|qrcode|badge)"
+      ]
+    },
+    "downloadPolicies": [
+      {
+        "aria2MinSplitMb": 1,
+        "hostPatterns": [
+          "xhscdn.com"
+        ],
+        "maxConcurrency": 4,
+        "probeMode": "",
+        "retryCapSec": 0,
+        "retryDelaySec": 0,
+        "segmentSizeMb": 0
+      }
+    ],
+    "fileTypes": {
+      "categories": {
+        "archive": [
+          "zip",
+          "rar",
+          "7z",
+          "tar",
+          "gz",
+          "tgz",
+          "bz2",
+          "xz",
+          "zst",
+          "lz4",
+          "cab",
+          "iso"
+        ],
+        "audio": [
+          "mp3",
+          "m4a",
+          "aac",
+          "flac",
+          "wav",
+          "ogg",
+          "opus",
+          "wma",
+          "amr",
+          "m4b",
+          "ape",
+          "aiff",
+          "mka"
+        ],
+        "doc": [
+          "doc",
+          "docx",
+          "rtf",
+          "odt",
+          "pdf",
+          "txt",
+          "md",
+          "xls",
+          "xlsx",
+          "csv",
+          "ppt",
+          "pptx",
+          "epub"
+        ],
+        "image": [
+          "jpg",
+          "jpeg",
+          "png",
+          "gif",
+          "webp",
+          "bmp",
+          "svg",
+          "heic",
+          "heif",
+          "avif",
+          "tif",
+          "tiff",
+          "ico"
+        ],
+        "install": [
+          "hap",
+          "app",
+          "hsp",
+          "har",
+          "apk",
+          "apks",
+          "aab",
+          "xapk",
+          "apkm",
+          "ipa",
+          "exe",
+          "msi",
+          "dmg",
+          "pkg",
+          "deb",
+          "rpm",
+          "appimage"
+        ],
+        "video": [
+          "mp4",
+          "mkv",
+          "webm",
+          "mov",
+          "m4v",
+          "avi",
+          "wmv",
+          "flv",
+          "ts",
+          "m2ts",
+          "mpg",
+          "mpeg",
+          "3gp",
+          "rmvb"
+        ]
+      },
+      "mime": {
+        "apk": "application/vnd.android.package-archive",
+        "epub": "application/epub+zip",
+        "flac": "audio/flac",
+        "m4a": "audio/mp4",
+        "mkv": "video/x-matroska",
+        "mp3": "audio/mpeg",
+        "mp4": "video/mp4",
+        "pdf": "application/pdf",
+        "webm": "video/webm",
+        "zip": "application/zip"
+      }
+    },
+    "flags": {},
+    "localEndpoints": {
+      "baiduHost": "https://pan.baidu.com",
+      "bilibiliApi": "https://api.bilibili.com",
+      "bilibiliHome": "https://www.bilibili.com/",
+      "douyinLive": "https://live.douyin.com",
+      "douyinReflow": "https://webcast.amemv.com/douyin/webcast/reflow",
+      "douyinReflowInfo": "https://webcast.amemv.com/webcast/room/reflow/info/",
+      "douyuEncryption": "https://www.douyu.com/wgapi/livenc/liveweb/websec/getEncryption",
+      "douyuHome": "https://www.douyu.com",
+      "douyuPlay": "https://www.douyu.com/lapi/live/getH5PlayV1",
+      "douyuRoomApi": "https://open.douyucdn.cn/api/RoomApi/room",
+      "huyaHome": "https://www.huya.com",
+      "huyaProfile": "https://mp.huya.com/cache.php",
+      "onedriveApi": "https://my.microsoftpersonalcontent.com/_api/v2.0",
+      "onedriveToken": "https://api-badgerp.svc.ms/v1.0/token",
+      "pikpakCaptcha": "https://user.mypikpak.com/v1/shield/captcha/init",
+      "pikpakDrive": "https://api-drive.mypikpak.com",
+      "quarkApi": "https://drive-pc.quark.cn",
+      "quarkPreview": "https://drive.quark.cn",
+      "twitterFx": "https://api.fxtwitter.com",
+      "twitterGraphql": "https://x.com/i/api/graphql",
+      "twitterSyndication": "https://cdn.syndication.twimg.com/tweet-result",
+      "weixinFeedApi": "https://channels.weixin.qq.com/finder-preview/api/feed/get_feed_info",
+      "weixinReferer": "https://channels.weixin.qq.com/",
+      "yuanbaoHome": "https://yuanbao.tencent.com/",
+      "yuanbaoParseApi": "https://yuanbao.tencent.com/api/weixin/get_parse_result"
+    },
+    "loginHints": {},
+    "notice": {
+      "body": "",
+      "id": "",
+      "minVersionCode": 0,
+      "title": ""
+    },
+    "platforms": [
+      {
+        "contentPatterns": [
+          "/(video|note|slides)/[0-9]+",
+          "modal_id=[0-9]{6,}"
+        ],
+        "hosts": [
+          "douyin.com",
+          "iesdouyin.com",
+          "webcast.amemv.com"
+        ],
+        "key": "douyin",
+        "label": "抖音"
+      },
+      {
+        "contentPatterns": [
+          "/explore/[^/?#]+",
+          "/discovery/item/[^/?#]+"
+        ],
+        "hosts": [
+          "xiaohongshu.com",
+          "xhslink.com",
+          "xhslink.cn",
+          "rednote.com"
+        ],
+        "key": "xhs",
+        "label": "小红书"
+      },
+      {
+        "contentPatterns": [
+          "/watch\\?[^#]*v=[^&]+",
+          "/(shorts|live|embed)/[^/?#]+"
+        ],
+        "hosts": [
+          "youtube.com",
+          "youtu.be"
+        ],
+        "key": "youtube",
+        "label": "YouTube"
+      },
+      {
+        "contentPatterns": [
+          "/status/[0-9]+"
+        ],
+        "hosts": [
+          "x.com",
+          "twitter.com"
+        ],
+        "key": "twitter",
+        "label": "推特"
+      },
+      {
+        "contentPatterns": [
+          "/video/(BV[0-9A-Za-z]+|av[0-9]+)",
+          "/bangumi/play/"
+        ],
+        "hosts": [
+          "bilibili.com",
+          "b23.tv"
+        ],
+        "key": "bilibili",
+        "label": "B站"
+      },
+      {
+        "contentPatterns": [],
+        "hosts": [
+          "douyu.com"
+        ],
+        "key": "douyu",
+        "label": "斗鱼"
+      },
+      {
+        "contentPatterns": [],
+        "hosts": [
+          "huya.com"
+        ],
+        "key": "huya",
+        "label": "虎牙"
+      }
+    ],
+    "servers": [
+      {
+        "base": "https://wxsph.zuoshuo3.workers.dev",
+        "enabled": true,
+        "name": "cf",
+        "platforms": [
+          "douyin",
+          "xhs",
+          "twitter",
+          "douyu",
+          "huya",
+          "generic"
+        ],
+        "timeoutMs": 15000,
+        "tokenKind": "shared",
+        "weight": 1
+      },
+      {
+        "base": "https://wxsph-zuoshuo3.gcorecdn.com",
+        "enabled": true,
+        "name": "gcore",
+        "platforms": [
+          "douyin",
+          "xhs",
+          "twitter",
+          "douyu",
+          "huya",
+          "generic"
+        ],
+        "timeoutMs": 15000,
+        "tokenKind": "shared",
+        "weight": 1
+      },
+      {
+        "base": "https://onedm-parse.wispbyte.app",
+        "enabled": true,
+        "name": "wisp",
+        "platforms": [
+          "*"
+        ],
+        "timeoutMs": 15000,
+        "tokenKind": "shared",
+        "weight": 1
+      },
+      {
+        "base": "https://zuoshuo3.helioho.st",
+        "enabled": true,
+        "name": "helio",
+        "platforms": [
+          "*"
+        ],
+        "timeoutMs": 15000,
+        "tokenKind": "shared",
+        "weight": 1
+      },
+      {
+        "base": "https://onedm-parse.go.altare.global",
+        "enabled": true,
+        "name": "altare",
+        "platforms": [
+          "*"
+        ],
+        "timeoutMs": 15000,
+        "tokenKind": "altare",
+        "weight": 1
+      }
+    ],
+    "youtube": {
+      "anonymousOrder": [
+        "VISIONOS",
+        "TV_DOWNGRADED",
+        "ANDROID_VR",
+        "MWEB",
+        "WEB_EMBEDDED",
+        "ANDROID",
+        "IOS",
+        "TV",
+        "WEB"
+      ],
+      "authOrder": [
+        "VISIONOS",
+        "TV_DOWNGRADED",
+        "ANDROID_VR",
+        "WEB",
+        "MWEB",
+        "WEB_EMBEDDED",
+        "TV_AUTH",
+        "ANDROID_VR_AUTH",
+        "IOS_AUTH"
+      ],
+      "profiles": [
+        {
+          "clientFields": {
+            "clientScreen": "WATCH",
+            "deviceMake": "Apple",
+            "deviceModel": "RealityDevice17,1",
+            "osName": "visionOS",
+            "osVersion": "26.6.0.23O770",
+            "platform": "MOBILE"
+          },
+          "clientName": "VISIONOS",
+          "clientVersion": "1.04",
+          "endpoint": "",
+          "name": "VISIONOS",
+          "timeoutMs": 6000,
+          "userAgent": "com.google.visionos.youtube/1.04(RealityDevice17,1; U; CPU visionOS 26_6_0 like Mac OS X; US)"
+        },
+        {
+          "clientFields": {
+            "browserName": "Cobalt",
+            "browserVersion": "4.13031-qa",
+            "clientScreen": "WATCH"
+          },
+          "clientName": "TVHTML5",
+          "clientVersion": "5.20260901",
+          "endpoint": "",
+          "name": "TV_DOWNGRADED",
+          "timeoutMs": 6000,
+          "userAgent": "Mozilla/5.0 (DirectFB; Linux x86_64) Cobalt/4.13031-qa (unlike Gecko) Starboard/1"
+        },
+        {
+          "clientFields": {
+            "androidSdkVersion": "32",
+            "deviceMake": "Oculus",
+            "deviceModel": "Quest 3",
+            "osName": "Android",
+            "osVersion": "12L"
+          },
+          "clientName": "ANDROID_VR",
+          "clientVersion": "1.65.10",
+          "endpoint": "",
+          "name": "ANDROID_VR",
+          "timeoutMs": 10000,
+          "userAgent": "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
+        },
+        {
+          "clientFields": {},
+          "clientName": "MWEB",
+          "clientVersion": "2.20250311.01.00",
+          "endpoint": "",
+          "name": "MWEB",
+          "timeoutMs": 10000,
+          "userAgent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+        },
+        {
+          "clientFields": {},
+          "clientName": "WEB_EMBEDDED_PLAYER",
+          "clientVersion": "2.20260708.00.00",
+          "endpoint": "",
+          "name": "WEB_EMBEDDED",
+          "timeoutMs": 10000,
+          "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.5 Safari/605.1.15,gzip(gfe)"
+        },
+        {
+          "clientFields": {
+            "androidSdkVersion": "30",
+            "osName": "Android",
+            "osVersion": "11"
+          },
+          "clientName": "ANDROID",
+          "clientVersion": "21.02.35",
+          "endpoint": "",
+          "name": "ANDROID",
+          "timeoutMs": 10000,
+          "userAgent": ""
+        },
+        {
+          "clientFields": {
+            "deviceMake": "Apple",
+            "deviceModel": "iPhone16,2",
+            "osName": "iOS",
+            "osVersion": "18.3.2.22D82"
+          },
+          "clientName": "IOS",
+          "clientVersion": "21.02.3",
+          "endpoint": "",
+          "name": "IOS",
+          "timeoutMs": 10000,
+          "userAgent": "com.google.ios.youtube/21.02.3 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
+        },
+        {
+          "clientFields": {},
+          "clientName": "TVHTML5",
+          "clientVersion": "7.20250316.18.00",
+          "endpoint": "",
+          "name": "TV",
+          "timeoutMs": 10000,
+          "userAgent": "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version"
+        },
+        {
+          "clientFields": {},
+          "clientName": "WEB",
+          "clientVersion": "2.20250312.04.00",
+          "endpoint": "",
+          "name": "WEB",
+          "timeoutMs": 10000,
+          "userAgent": ""
+        }
+      ]
+    }
+  },
+  "downloadHeaderRules": [
+    {
+      "defaultReferer": "https://www.xiaohongshu.com/",
+      "headers": {
+        "Sec-Fetch-Mode": "no-cors"
+      },
+      "hostPatterns": [
+        "xhscdn.com",
+        "*.xhscdn.com",
+        "rednotecdn.com",
+        "*.rednotecdn.com",
+        "ci.xiaohongshu.com"
+      ],
+      "imageHeaders": {
+        "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+        "Sec-Fetch-Dest": "image"
+      },
+      "name": "小红书图床",
+      "sameSiteHosts": [
+        "ci.xiaohongshu.com"
+      ],
+      "sameSiteValue": "same-site",
+      "secFetchSite": "cross-site",
+      "stripHeaders": [
+        "origin",
+        "accept",
+        "sec-fetch-*"
+      ],
+      "variants": [],
+      "videoHeaders": {
+        "Sec-Fetch-Dest": "video"
+      },
+      "videoHostContains": [
+        "sns-video"
+      ],
+      "videoUrlRegex": "\\.mp4(\\?|$)"
+    },
+    {
+      "defaultReferer": "",
+      "headers": {},
+      "hostPatterns": [
+        "twimg.com",
+        "*.twimg.com"
+      ],
+      "imageHeaders": {},
+      "name": "推特媒体",
+      "sameSiteHosts": [],
+      "sameSiteValue": "",
+      "secFetchSite": "",
+      "stripHeaders": [
+        "referer",
+        "origin"
+      ],
+      "variants": [],
+      "videoHeaders": {},
+      "videoHostContains": [],
+      "videoUrlRegex": ""
+    },
+    {
+      "defaultReferer": "",
+      "headers": {},
+      "hostPatterns": [
+        "googlevideo.com",
+        "*.googlevideo.com"
+      ],
+      "imageHeaders": {},
+      "name": "YouTube直链",
+      "sameSiteHosts": [],
+      "sameSiteValue": "",
+      "secFetchSite": "",
+      "stripHeaders": [],
+      "variants": [
+        {
+          "forceOrigin": "",
+          "forceReferer": "",
+          "headers": {},
+          "matchExistingUaContains": "Cobalt/4.13031",
+          "matchQueryParam": "c",
+          "matchValues": [],
+          "stripHeaders": [
+            "referer",
+            "origin",
+            "sec-fetch-*"
+          ],
+          "uaOnlyIfMissing": true
+        },
+        {
+          "forceOrigin": "https://m.youtube.com",
+          "forceReferer": "https://m.youtube.com/",
+          "headers": {
+            "User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+          },
+          "matchExistingUaContains": "",
+          "matchQueryParam": "c",
+          "matchValues": [
+            "MWEB"
+          ],
+          "stripHeaders": [],
+          "uaOnlyIfMissing": true
+        },
+        {
+          "forceOrigin": "",
+          "forceReferer": "",
+          "headers": {
+            "User-Agent": "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12; en_US; Quest 3) gzip"
+          },
+          "matchExistingUaContains": "",
+          "matchQueryParam": "c",
+          "matchValues": [
+            "ANDROID_VR"
+          ],
+          "stripHeaders": [
+            "referer",
+            "origin",
+            "sec-fetch-*"
+          ],
+          "uaOnlyIfMissing": true
+        },
+        {
+          "forceOrigin": "",
+          "forceReferer": "",
+          "headers": {
+            "User-Agent": "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_1 like Mac OS X)"
+          },
+          "matchExistingUaContains": "",
+          "matchQueryParam": "c",
+          "matchValues": [
+            "IOS"
+          ],
+          "stripHeaders": [
+            "referer",
+            "origin",
+            "sec-fetch-*"
+          ],
+          "uaOnlyIfMissing": true
+        },
+        {
+          "forceOrigin": "",
+          "forceReferer": "",
+          "headers": {
+            "User-Agent": "com.google.android.youtube/21.26.364 (Linux; U; Android 11) gzip"
+          },
+          "matchExistingUaContains": "",
+          "matchQueryParam": "c",
+          "matchValues": [
+            "ANDROID"
+          ],
+          "stripHeaders": [
+            "referer",
+            "origin",
+            "sec-fetch-*"
+          ],
+          "uaOnlyIfMissing": true
+        },
+        {
+          "forceOrigin": "https://www.youtube.com",
+          "forceReferer": "https://www.youtube.com/",
+          "headers": {
+            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.5 Safari/605.1.15,gzip(gfe)"
+          },
+          "matchExistingUaContains": "",
+          "matchQueryParam": "c",
+          "matchValues": [
+            "WEB_EMBEDDED"
+          ],
+          "stripHeaders": [],
+          "uaOnlyIfMissing": true
+        },
+        {
+          "forceOrigin": "https://www.youtube.com",
+          "forceReferer": "https://www.youtube.com/",
+          "headers": {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+          },
+          "matchExistingUaContains": "",
+          "matchQueryParam": "c",
+          "matchValues": [
+            "WEB",
+            "TVHTML5",
+            ""
+          ],
+          "stripHeaders": [],
+          "uaOnlyIfMissing": true
+        },
+        {
+          "forceOrigin": "",
+          "forceReferer": "",
+          "headers": {},
+          "matchExistingUaContains": "",
+          "matchQueryParam": "c",
+          "matchValues": [
+            "*"
+          ],
+          "stripHeaders": [
+            "referer",
+            "origin",
+            "sec-fetch-*"
+          ],
+          "uaOnlyIfMissing": true
+        }
+      ],
+      "videoHeaders": {},
+      "videoHostContains": [],
+      "videoUrlRegex": ""
+    },
+    {
+      "defaultReferer": "https://www.bilibili.com/",
+      "headers": {},
+      "hostPatterns": [
+        "bilivideo.com",
+        "*.bilivideo.com",
+        "hdslb.com",
+        "*.hdslb.com"
+      ],
+      "imageHeaders": {},
+      "name": "B站媒体",
+      "sameSiteHosts": [],
+      "sameSiteValue": "",
+      "secFetchSite": "",
+      "stripHeaders": [],
+      "variants": [],
+      "videoHeaders": {},
+      "videoHostContains": [],
+      "videoUrlRegex": ""
+    },
+    {
+      "defaultReferer": "https://www.douyin.com/",
+      "headers": {},
+      "hostPatterns": [
+        "douyinvod.com",
+        "*.douyinvod.com",
+        "byteimg.com",
+        "*.byteimg.com",
+        "douyinpic.com",
+        "*.douyinpic.com",
+        "douyincdn.com",
+        "*.douyincdn.com",
+        "snssdk.com",
+        "*.snssdk.com",
+        "pstatp.com",
+        "*.pstatp.com"
+      ],
+      "imageHeaders": {},
+      "name": "抖音媒体",
+      "sameSiteHosts": [],
+      "sameSiteValue": "",
+      "secFetchSite": "",
+      "stripHeaders": [],
+      "variants": [],
+      "videoHeaders": {},
+      "videoHostContains": [],
+      "videoUrlRegex": ""
+    },
+    {
+      "defaultReferer": "https://channels.weixin.qq.com/",
+      "headers": {},
+      "hostPatterns": [
+        "finder.video.qq.com",
+        "wxapp.tc.qq.com"
+      ],
+      "imageHeaders": {},
+      "name": "视频号媒体",
+      "sameSiteHosts": [],
+      "sameSiteValue": "",
+      "secFetchSite": "",
+      "stripHeaders": [],
+      "variants": [],
+      "videoHeaders": {},
+      "videoHostContains": [],
+      "videoUrlRegex": ""
+    },
+    {
+      "defaultReferer": "https://www.huya.com/",
+      "headers": {},
+      "hostPatterns": [
+        "huya.com",
+        "*.huya.com"
+      ],
+      "imageHeaders": {},
+      "name": "虎牙媒体",
+      "sameSiteHosts": [],
+      "sameSiteValue": "",
+      "secFetchSite": "",
+      "stripHeaders": [],
+      "variants": [],
+      "videoHeaders": {},
+      "videoHostContains": [],
+      "videoUrlRegex": ""
+    },
+    {
+      "defaultReferer": "https://www.douyu.com/",
+      "headers": {},
+      "hostPatterns": [
+        "douyucdn.cn",
+        "*.douyucdn.cn",
+        "douyu.com",
+        "*.douyu.com"
+      ],
+      "imageHeaders": {},
+      "name": "斗鱼媒体",
+      "sameSiteHosts": [],
+      "sameSiteValue": "",
+      "secFetchSite": "",
+      "stripHeaders": [],
+      "variants": [],
+      "videoHeaders": {},
+      "videoHostContains": [],
+      "videoUrlRegex": ""
+    },
+    {
+      "defaultReferer": "https://www.reddit.com/",
+      "headers": {},
+      "hostPatterns": [
+        "redd.it",
+        "*.redd.it",
+        "redditmedia.com",
+        "*.redditmedia.com"
+      ],
+      "imageHeaders": {},
+      "name": "Reddit媒体",
+      "sameSiteHosts": [],
+      "sameSiteValue": "",
+      "secFetchSite": "",
+      "stripHeaders": [],
+      "variants": [],
+      "videoHeaders": {},
+      "videoHostContains": [],
+      "videoUrlRegex": ""
+    },
+    {
+      "defaultReferer": "https://vimeo.com/",
+      "headers": {},
+      "hostPatterns": [
+        "vimeocdn.com",
+        "*.vimeocdn.com"
+      ],
+      "imageHeaders": {},
+      "name": "Vimeo媒体",
+      "sameSiteHosts": [],
+      "sameSiteValue": "",
+      "secFetchSite": "",
+      "stripHeaders": [],
+      "variants": [],
+      "videoHeaders": {},
+      "videoHostContains": [],
+      "videoUrlRegex": ""
+    },
+    {
+      "defaultReferer": "https://archive.org/",
+      "headers": {},
+      "hostPatterns": [
+        "archive.org",
+        "*.archive.org"
+      ],
+      "imageHeaders": {},
+      "name": "Archive媒体",
+      "sameSiteHosts": [],
+      "sameSiteValue": "",
+      "secFetchSite": "",
+      "stripHeaders": [],
+      "variants": [],
+      "videoHeaders": {},
+      "videoHostContains": [],
+      "videoUrlRegex": ""
+    },
+    {
+      "defaultReferer": "",
+      "headers": {},
+      "hostPatterns": [
+        "surrit.com",
+        "*.surrit.com"
+      ],
+      "imageHeaders": {},
+      "name": "MegaTube媒体",
+      "sameSiteHosts": [],
+      "sameSiteValue": "",
+      "secFetchSite": "",
+      "stripHeaders": [],
+      "variants": [],
+      "videoHeaders": {},
+      "videoHostContains": [],
+      "videoUrlRegex": ""
+    }
+  ],
+  "engineHints": [
+    {
+      "engine": "utls",
+      "hostPatterns": [
+        "c.surrit.com",
+        "*.surrit.com"
+      ]
+    }
+  ],
+  "mediaExtensions": [
+    ".m3u8",
+    ".mpd",
+    ".mp4",
+    ".m4v",
+    ".webm",
+    ".mov",
+    ".mkv",
+    ".flv",
+    ".3gp",
+    ".3g2",
+    ".mpg",
+    ".mpeg",
+    ".avi",
+    ".wmv",
+    ".ts",
+    ".m4s",
+    ".mp3",
+    ".m4a",
+    ".aac",
+    ".flac",
+    ".ogg",
+    ".wav",
+    ".opus"
+  ],
+  "mediaMimePrefixes": [
+    "video/",
+    "audio/",
+    "application/vnd.apple.mpegurl",
+    "application/x-mpegurl",
+    "application/dash+xml",
+    "application/octet-stream-m3u8"
+  ],
+  "minMainVideoDurationSec": 15,
+  "siteOverrides": [
+    {
+      "customJs": "",
+      "extraHeaders": {},
+      "hostPatterns": [
+        "*.example.com"
+      ],
+      "stripCsp": false
+    }
+  ],
+  "siteParsers": [
+    {
+      "candidates": [
+        {
+          "ext": "",
+          "kind": "video",
+          "label": "视频",
+          "path": "files[].name",
+          "regex": "",
+          "thumbnailPath": "",
+          "urlReplaceFrom": "",
+          "urlReplaceTo": "",
+          "urlTemplate": "https://archive.org/download/$1/{value}",
+          "valueRegex": "\\.(mp4|mkv|webm|mov|avi|mpg|mpeg)$"
+        },
+        {
+          "ext": "",
+          "kind": "audio",
+          "label": "音频",
+          "path": "files[].name",
+          "regex": "",
+          "thumbnailPath": "",
+          "urlReplaceFrom": "",
+          "urlReplaceTo": "",
+          "urlTemplate": "https://archive.org/download/$1/{value}",
+          "valueRegex": "\\.(mp3|flac|ogg|wav|m4a)$"
+        }
+      ],
+      "embeddedVar": "",
+      "extractType": "json",
+      "fetchHeaders": {},
+      "fetchUrlTemplate": "https://archive.org/metadata/$1",
+      "hostPatterns": [
+        "archive.org",
+        "*.archive.org"
+      ],
+      "name": "Internet Archive",
+      "refererTemplate": "",
+      "titlePath": "metadata.title",
+      "titleRegex": "",
+      "urlPattern": "archive\\.org/details/([^/?#]+)"
+    },
+    {
+      "candidates": [
+        {
+          "ext": "",
+          "kind": "image",
+          "label": "原图",
+          "path": "query.pages.*.imageinfo[].url",
+          "regex": "",
+          "thumbnailPath": "",
+          "urlReplaceFrom": "",
+          "urlReplaceTo": "",
+          "urlTemplate": "",
+          "valueRegex": ""
+        }
+      ],
+      "embeddedVar": "",
+      "extractType": "json",
+      "fetchHeaders": {},
+      "fetchUrlTemplate": "https://commons.wikimedia.org/w/api.php?action=query&titles=File:$1&prop=imageinfo&iiprop=url&format=json",
+      "hostPatterns": [
+        "commons.wikimedia.org"
+      ],
+      "name": "Wikimedia Commons",
+      "refererTemplate": "",
+      "titlePath": "",
+      "titleRegex": "<title>([^<]+)</title>",
+      "urlPattern": "commons\\.wikimedia\\.org/wiki/File:([^?#]+)"
+    },
+    {
+      "candidates": [
+        {
+          "ext": "m3u8",
+          "kind": "video",
+          "label": "视频 HLS",
+          "path": "",
+          "regex": "v\\.redd\\.it/([A-Za-z0-9]+)",
+          "thumbnailPath": "",
+          "urlReplaceFrom": "",
+          "urlReplaceTo": "",
+          "urlTemplate": "https://v.redd.it/{value}/HLSPlaylist.m3u8",
+          "valueRegex": ""
+        },
+        {
+          "ext": "gif",
+          "kind": "image",
+          "label": "动图",
+          "path": "",
+          "regex": "(https://i\\.redd\\.it/[A-Za-z0-9]+\\.gif)",
+          "thumbnailPath": "",
+          "urlReplaceFrom": "",
+          "urlReplaceTo": "",
+          "urlTemplate": "",
+          "valueRegex": ""
+        },
+        {
+          "ext": "",
+          "kind": "image",
+          "label": "原图",
+          "path": "",
+          "regex": "(https://i\\.redd\\.it/[A-Za-z0-9]+\\.(?:jpg|png|gif|webp))",
+          "thumbnailPath": "",
+          "urlReplaceFrom": "",
+          "urlReplaceTo": "",
+          "urlTemplate": "",
+          "valueRegex": ""
+        },
+        {
+          "ext": "",
+          "kind": "image",
+          "label": "图片",
+          "path": "",
+          "regex": "\"(https://i\\.redd\\.it/[A-Za-z0-9]+\\.(?:jpg|png|gif|webp))\"",
+          "thumbnailPath": "",
+          "urlReplaceFrom": "",
+          "urlReplaceTo": "",
+          "urlTemplate": "",
+          "valueRegex": ""
+        }
+      ],
+      "embeddedVar": "",
+      "extractType": "htmlRegex",
+      "fetchHeaders": {},
+      "fetchUrlTemplate": "https://embed.reddit.com/$1/",
+      "hostPatterns": [
+        "reddit.com",
+        "*.reddit.com"
+      ],
+      "name": "Reddit",
+      "refererTemplate": "",
+      "resolveFirst": true,
+      "titlePath": "",
+      "titleRegex": "\"title\"\\s*:\\s*\"([^\"]+)\"",
+      "urlPattern": "reddit\\.com/(r/[^?#]+?)/?(?:\\?|#|$)"
+    },
+    {
+      "candidates": [
+        {
+          "ext": "m3u8",
+          "kind": "video",
+          "label": "视频 HLS",
+          "path": "",
+          "regex": "v\\.redd\\.it/([A-Za-z0-9]+)",
+          "thumbnailPath": "",
+          "urlReplaceFrom": "",
+          "urlReplaceTo": "",
+          "urlTemplate": "https://v.redd.it/{value}/HLSPlaylist.m3u8",
+          "valueRegex": ""
+        },
+        {
+          "ext": "",
+          "kind": "image",
+          "label": "图片",
+          "path": "",
+          "regex": "\"(https://i\\.redd\\.it/[A-Za-z0-9]+\\.(?:jpg|png|gif|webp))\"",
+          "thumbnailPath": "",
+          "urlReplaceFrom": "",
+          "urlReplaceTo": "",
+          "urlTemplate": "",
+          "valueRegex": ""
+        }
+      ],
+      "embeddedVar": "",
+      "extractType": "htmlRegex",
+      "fetchHeaders": {},
+      "fetchUrlTemplate": "https://embed.reddit.com/comments/$1/",
+      "hostPatterns": [
+        "redd.it"
+      ],
+      "name": "Reddit短链",
+      "refererTemplate": "",
+      "titlePath": "",
+      "titleRegex": "\"title\"\\s*:\\s*\"([^\"]+)\"",
+      "urlPattern": "redd\\.it/([A-Za-z0-9]+)"
+    },
+    {
+      "candidates": [
+        {
+          "ext": "mp4",
+          "kind": "video",
+          "label": "视频 MP4",
+          "path": "request.files.progressive[].url",
+          "regex": "",
+          "thumbnailPath": "",
+          "urlReplaceFrom": "",
+          "urlReplaceTo": "",
+          "urlTemplate": "",
+          "valueRegex": ""
+        },
+        {
+          "ext": "m3u8",
+          "kind": "video",
+          "label": "视频 HLS",
+          "path": "request.files.hls.cdns.*.url",
+          "regex": "",
+          "thumbnailPath": "",
+          "urlReplaceFrom": "",
+          "urlReplaceTo": "",
+          "urlTemplate": "",
+          "valueRegex": ""
+        }
+      ],
+      "embeddedVar": "",
+      "extractType": "json",
+      "fetchHeaders": {},
+      "fetchUrlTemplate": "https://player.vimeo.com/video/$1/config",
+      "hostPatterns": [
+        "vimeo.com",
+        "*.vimeo.com"
+      ],
+      "name": "Vimeo",
+      "refererTemplate": "https://vimeo.com/",
+      "titlePath": "video.title",
+      "titleRegex": "",
+      "urlPattern": "vimeo\\.com/(?:video/)?(\\d+)"
+    },
+    {
+      "candidates": [
+        {
+          "ext": "mp4",
+          "kind": "video",
+          "label": "高清",
+          "path": "",
+          "regex": "data-hd=\"([^\"]+)\"",
+          "thumbnailPath": "",
+          "urlReplaceFrom": "",
+          "urlReplaceTo": "",
+          "urlTemplate": "",
+          "valueRegex": ""
+        },
+        {
+          "ext": "mp4",
+          "kind": "video",
+          "label": "标清",
+          "path": "",
+          "regex": "data-sd=\"([^\"]+)\"",
+          "thumbnailPath": "",
+          "urlReplaceFrom": "",
+          "urlReplaceTo": "",
+          "urlTemplate": "",
+          "valueRegex": ""
+        },
+        {
+          "ext": "jpg",
+          "kind": "image",
+          "label": "封面",
+          "path": "",
+          "regex": "property=\"og:image\"\\s+content=\"([^\"]+)\"",
+          "thumbnailPath": "",
+          "urlReplaceFrom": "",
+          "urlReplaceTo": "",
+          "urlTemplate": "",
+          "valueRegex": ""
+        }
+      ],
+      "embeddedVar": "",
+      "extractType": "htmlRegex",
+      "fetchHeaders": {},
+      "fetchUrlTemplate": "",
+      "hostPatterns": [
+        "megatube.xxx",
+        "*.megatube.xxx"
+      ],
+      "name": "MegaTube",
+      "refererTemplate": "",
+      "titlePath": "",
+      "titleRegex": "property=\"og:title\"\\s+content=\"([^\"]+)\"",
+      "urlPattern": "megatube\\.xxx/videos/(\\d+)"
+    },
+    {
+      "candidates": [
+        {
+          "ext": "",
+          "kind": "video",
+          "label": "视频",
+          "path": "",
+          "regex": "(https?:\\\\/\\\\/[^\\s\"'<>\\\\]+?\\.(?:m3u8|mpd|mp4|webm|mov|flv)(?:\\?[^\\s\"'<>\\\\]*)?)",
+          "thumbnailPath": "",
+          "urlReplaceFrom": "",
+          "urlReplaceTo": "",
+          "urlTemplate": "",
+          "valueRegex": ""
+        }
+      ],
+      "embeddedVar": "",
+      "extractType": "htmlRegex",
+      "fetchHeaders": {},
+      "fetchUrlTemplate": "",
+      "hostPatterns": [
+        "*"
+      ],
+      "name": "通用网页媒体",
+      "refererTemplate": "",
+      "titlePath": "",
+      "titleRegex": "<title[^>]*>([^<]+)</title>",
+      "urlPattern": "^https?://"
+    }
+  ],
+  "version": 18
+}

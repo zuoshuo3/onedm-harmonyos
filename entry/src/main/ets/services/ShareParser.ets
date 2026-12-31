@@ -99,7 +99,7 @@
 import http from '@ohos.net.http';
 import webview from '@ohos.web.webview';
 import { logInfo, logWarn, redactLogText, redactUrlForLog } from '../utils/Logger';
-import { LOGIN_HINT_TWITTER, LOGIN_HINT_TWITTER_EXPIRED, LOGIN_HINT_YOUTUBE_AGE, logLoginHint } from '../utils/LoginHints';
+import { logLoginHint, loginHintText } from '../utils/LoginHints';
 import { hostMatchesAny, hostnameOf, isSensitiveHeaderName } from '../utils/UrlUtils';
 import { ShareResolverRegistry, ShareResolver } from './ShareResolverRegistry';
 import { HashUtil } from './HashUtil';
@@ -107,6 +107,7 @@ import { DouyinLive, DouyinLiveInfo } from './DouyinLive';
 import { DouyuLive, DouyuLiveInfo } from './DouyuLive';
 import { HuyaLive, HuyaLiveInfo } from './HuyaLive';
 import { BilibiliShare, BilibiliInfo } from './BilibiliShare';
+import { CloudConfig, CloudPlatform, CloudYoutubeProfile } from './CloudConfig';
 
 /** 一个可下载的媒体候选（视频或图片） */
 export class ShareCandidate {
@@ -152,6 +153,12 @@ export class ShareCandidate {
    * 无总大小不探大小、弹窗默认只选最高档且档间互斥、派发后走
    * LiveRecorder 录制。注意与 isLive（实况照片）语义完全不同。 */
   liveStream: boolean = false;
+  /** r1041：通用站 HLS 候选（ready 台 yt-dlp 解析、format=m3u8）——
+   * 派发建任务时标 hlsRelayGeneric，分片走 Ready 香港机中转加速 */
+  genericHlsRelay: boolean = false;
+  /** r1045：候选宽高（服务器透传，B站竞速质量门控比最高档用，0=未知） */
+  width: number = 0;
+  height: number = 0;
 }
 
 /** r340：YouTube 字幕轨道（来自 player 响应的 captions 段；抖音/小红书不用） */
@@ -171,6 +178,8 @@ export class ShareParseResult {
   traceId: string = '';
   platform: string = '';
   title: string = '';
+  /** r1037：解析源链接（YouTube 中转任务落库，断流换台时重新解析用） */
+  sourceUrl: string = '';
   referer: string = '';
   candidates: ShareCandidate[] = [];
   /** r340：字幕轨道（仅 YouTube 解析填充，其余平台恒空） */
@@ -620,6 +629,7 @@ function youtubeQualityLabel(f: Record<string, Object>): string {
 
 
 export class ShareParser {
+  private static youtubeBuiltinOnly: boolean = false;
   /**
    * 解析入口：吃整段粘贴文本（分享文案里混着说明文字也没关系，先把链接抠出来），
    * 按域名分发到四个平台的解析器。失败抛带中文说明的 Error。
@@ -749,6 +759,11 @@ export class ShareParser {
    */
   static detectPlatform(url: string): string {
     const host: string = ShareParser.hostOf(url);
+    // r1021：云端平台识别表优先（新域名/短链云端加一行即认）
+    const cloudPlatform: CloudPlatform | null = CloudConfig.platformForHost(host);
+    if (cloudPlatform !== null) {
+      return cloudPlatform.key;
+    }
     if (hostMatchesAny(host, ['douyin.com', 'iesdouyin.com'])) {
       return 'douyin';
     }
@@ -789,6 +804,15 @@ export class ShareParser {
    * 而非平台首页/搜索/频道等普通页面。ShareRoute 据此决定 URL 输入框里
    * 粘贴的平台链接要不要转分享解析；普通平台页仍按浏览器导航打开。
    */
+  static platformLabel(platform: string): string {
+    for (const p of CloudConfig.get().platforms) {
+      if (p.key === platform && p.label.length > 0) {
+        return p.label;
+      }
+    }
+    return '';
+  }
+
   static isContentUrl(url: string): boolean {
     const platform: string = ShareParser.detectPlatform(url);
     if (platform.length === 0) {
@@ -805,6 +829,19 @@ export class ShareParser {
     const path: string = tail.split('#')[0].split('?')[0];
     const query: string = tail.indexOf('?') >= 0 ? tail.split('#')[0].split('?')[1] : '';
     const segs: string[] = path.split('/').filter((s: string): boolean => s.length > 0);
+    const cloudPlatform: CloudPlatform | null = CloudConfig.platformForHost(host);
+    if (cloudPlatform !== null && cloudPlatform.contentPatterns.length > 0) {
+      for (const pat of cloudPlatform.contentPatterns) {
+        try {
+          if (new RegExp(pat, 'i').test(url)) {
+            return true;
+          }
+        } catch (e) {
+          // 校验期已预编译
+        }
+      }
+      // 云端给了内容形态但没命中：仍落内置判定，不误杀旧形态
+    }
     if (platform === 'douyin') {
       if (host === 'v.douyin.com') {
         return segs.length >= 1;
@@ -1238,6 +1275,69 @@ export class ShareParser {
   }
 
   /** 从图片直链猜扩展名（认不出来按 jpg；查询串与锚点先剥掉） */
+
+  /**
+   * 小红书无水印原图：urlDefault 是 CDN 按 !规格合成的带水印展示图，
+   * 原图在 sns-img-bd 按 image_id 直出（format/jpg 防 HEIC 相册不认）。
+   * 入参可为 fileId/traceId 或任一展示图地址；只认已知 id 形态
+   * （1040g… / notes_pre_post/… / spectrum/…），抠不到返回空串，
+   * 调用方回退展示图，防换错地址整张 403。与服务器 worker.js 同口径。
+   */
+  static xhsOriginalImageUrl(raw: string): string {
+    let s: string = raw.trim();
+    if (s.startsWith('//')) {
+      s = 'https:' + s;
+    }
+    let id: string = '';
+    if (s.startsWith('http')) {
+      const path: string = s.split(/[?#]/)[0];
+      const schemeEnd: number = path.indexOf('://');
+      const hostEnd: number = schemeEnd >= 0 ? path.indexOf('/', schemeEnd + 3) : -1;
+      const segs: string[] = (hostEnd >= 0 ? path.substring(hostEnd + 1) : path)
+        .split('/').filter((x: string) => x.length > 0);
+      for (let i: number = 0; i < segs.length; i++) {
+        if (/^1040g[0-9a-z]+/.test(segs[i]) || segs[i] === 'notes_pre_post' ||
+          segs[i] === 'spectrum') {
+          id = segs.slice(i).join('/');
+          break;
+        }
+      }
+    } else {
+      id = s.replace(/^\/+/, '');
+    }
+    id = id.split(/[?#]/)[0].split('!')[0];
+    if (!/^(1040g[0-9a-z]+|notes_pre_post\/.+|spectrum\/.+)$/.test(id) ||
+      /\s/.test(id)) {
+      return '';
+    }
+    return `https://sns-img-bd.xhscdn.com/${id}?imageView2/2/w/0/format/jpg`;
+  }
+
+  /** 结构化 imageList 条目取无水印原图（fileId/traceId/infoList/展示图逐个试） */
+  private static xhsOriginalOf(imgRec: Record<string, Object>): string {
+    const direct: string[] = [strOf(imgRec['fileId']), strOf(imgRec['traceId']),
+      strOf(imgRec['urlDefault']), strOf(imgRec['urlPre']), strOf(imgRec['url'])];
+    for (const raw of direct) {
+      const u: string = ShareParser.xhsOriginalImageUrl(raw);
+      if (u.length > 0) {
+        return u;
+      }
+    }
+    const infoList: Object[] | null = arrOf(imgRec['infoList']);
+    if (infoList) {
+      for (const node of infoList) {
+        const info: Record<string, Object> | null = recOf(node);
+        if (info) {
+          const u: string = ShareParser.xhsOriginalImageUrl(strOf(info['url']));
+          if (u.length > 0) {
+            return u;
+          }
+        }
+      }
+    }
+    return '';
+  }
+
   private static imageExt(url: string): string {
     const path: string = url.split(/[?#]/)[0].toLowerCase();
     const dot: number = path.lastIndexOf('.');
@@ -2023,6 +2123,10 @@ export class ShareParser {
         if (iUrl.length === 0) {
           iUrl = strOf(imgRec['url']);
         }
+        const origUrl: string = ShareParser.xhsOriginalOf(imgRec);
+        if (origUrl.length > 0) {
+          iUrl = origUrl;
+        }
         // 实况：条目自带 stream 时抠实况视频地址（h264/h265 全变体 masterUrl/url）
         let liveUrl: string = '';
         const imgStream: Record<string, Object> | null = recOf(imgRec['stream']);
@@ -2468,9 +2572,10 @@ export class ShareParser {
       idx = ordinals && i < ordinals.length && ordinals[i] > 0 ? ordinals[i] : idx + 1;
       const c: ShareCandidate = new ShareCandidate();
       c.kind = 'image';
-      c.url = img.url;
+      const origWeb: string = ShareParser.xhsOriginalImageUrl(img.url);
+      c.url = origWeb.length > 0 ? origWeb : img.url;
       c.label = `图片 ${idx}`;
-      c.fileName = `${base}_${idx}.${ShareParser.imageExt(img.url)}`;
+      c.fileName = `${base}_${idx}.${ShareParser.imageExt(c.url)}`;
       c.platform = result.platform;
       c.referer = result.referer;
       result.candidates.push(c);
@@ -2627,40 +2732,24 @@ export class ShareParser {
     // r340：先取 visitorData 再发 player 请求（旧客户端下线后不带 visitorData
     // 会被 FAILED_PRECONDITION 拒，配方照 yt-dlp：版本 + 首页抠 visitorData）。
     // r751：首页失败只是拿不到 visitorData，继续发 player 请求不提前判死刑。
-    // r752：已登录时首页请求带登录 Cookie，拿与账号会话对齐的 visitorData
-    // （匿名 visitorData 与登录 Cookie 不对齐会被降级为游客触发年龄门）；
-    // 失败/未匹配转匿名兜底，未登录路径与此前逐字一致。
+    // r1017：匿名档排第一，visitorData 先按匿名拿（不带 Cookie），
+    // 登录对齐的 visitorData 延后到真正落到登录兜底档时再拉（见循环内），
+    // 匿名直链命中时省一次带 Cookie 首页请求，也不让账号上下文污染匿名档。
     let visitorData: string = '';
-    if (hasLoginSession) {
-      try {
-        const authHomeHeaders: Record<string, string> = { 'Cookie': sessionCookie };
-        const authHome: string = await ShareParser.fetchText(
-          'https://www.youtube.com/', DESKTOP_UA, authHomeHeaders, true);
-        const authMatch: RegExpExecArray | null = /"visitorData":"([^"]+)"/.exec(authHome);
-        if (authMatch && authMatch[1]) {
-          visitorData = authMatch[1];
-          logInfo('ShareParse youtube 已登录首页请求成功 visitorData=ok');
-        } else {
-          logWarn('ShareParse youtube 已登录首页请求成功但未匹配 visitorData，转匿名兜底');
-        }
-      } catch (e) {
-        logWarn(`ShareParse youtube 已登录首页请求失败，转匿名兜底 msg=${redactLogText((e as Error).message ?? '')}`);
+    try {
+      const home: string = await ShareParser.fetchText('https://www.youtube.com/', DESKTOP_UA, undefined, true);
+      const m: RegExpExecArray | null = /"visitorData":"([^"]+)"/.exec(home);
+      if (m && m[1]) {
+        visitorData = m[1];
+        logInfo('ShareParse youtube 首页请求成功 visitorData=ok');
+      } else {
+        logWarn('ShareParse youtube 首页请求成功但未匹配 visitorData，继续无 visitorData 的 player 请求');
       }
+    } catch (e) {
+      logWarn(`ShareParse youtube 首页请求失败，继续无 visitorData 的 player 请求 msg=${redactLogText((e as Error).message ?? '')}`);
     }
-    if (visitorData.length === 0) {
-      try {
-        const home: string = await ShareParser.fetchText('https://www.youtube.com/', DESKTOP_UA, undefined, true);
-        const m: RegExpExecArray | null = /"visitorData":"([^"]+)"/.exec(home);
-        if (m && m[1]) {
-          visitorData = m[1];
-          logInfo('ShareParse youtube 首页请求成功 visitorData=ok');
-        } else {
-          logWarn('ShareParse youtube 首页请求成功但未匹配 visitorData，继续无 visitorData 的 player 请求');
-        }
-      } catch (e) {
-        logWarn(`ShareParse youtube 首页请求失败，继续无 visitorData 的 player 请求 msg=${redactLogText((e as Error).message ?? '')}`);
-      }
-    }
+    let authVisitorData: string = '';
+    let authVisitorTried: boolean = false;
 
     // r595 多客户端回退：SABR 灰度是按视频/客户端部分下发的。ANDROID 命中灰度时
     // adaptiveFormats 全无 url（只有 initRange/indexRange/contentLength 分段元数据），
@@ -2677,20 +2766,25 @@ export class ShareParser {
     // r610：WEB_EMBEDDED 是 yt-dlp 对「UNPLAYABLE / The page needs to be reloaded」的官方
     // workaround（issue #17389）——登录态 WEB 客户端触发前端 challenge 时，内嵌播放器
     // 身份常被放行。排在 WEB 前，紧跟已带登录态的 MWEB 之后。
-    // r752：未登录顺序逐字不变；已登录把能带 Cookie 的网页客户端提到最前，
-    // 只有它们注入登录凭证，原生客户端随后匿名兜底。
-    const anonymousProfiles: string[] = ['ANDROID_VR', 'MWEB', 'WEB_EMBEDDED', 'ANDROID', 'VISIONOS', 'IOS', 'TV', 'WEB'];
+    // r1017：匿名 VISIONOS/TV_DOWNGRADED 永远排第一（不带 Cookie/授权头，
+    // YourPipe 未登录默认顺序）；已登录时登录档只作兜底排在其后，
+    // 年龄门靠登录档、普通视频先走匿名直链，避免登录态先触发 bot 验证。
+    const builtinAnonymous: string[] = ['VISIONOS', 'TV_DOWNGRADED', 'ANDROID_VR', 'MWEB', 'WEB_EMBEDDED', 'ANDROID', 'IOS', 'TV', 'WEB'];
+    const cloudAnon: string[] = CloudConfig.get().youtubeAnonymousOrder;
+    const anonymousProfiles: string[] = cloudAnon.length > 0 ? cloudAnon : builtinAnonymous;
     let profiles: string[] = anonymousProfiles;
     if (hasLoginSession) {
-      // r755：已登录补 TV_AUTH（TVHTML5 原生支持 Cookie+SAPISIDHASH+www Origin/Referer），
-      // 匿名兜底逐字不变，WEB/MWEB/WEB_EMBEDDED 去重过滤不变，TV_AUTH 与匿名 TV 并存允许。
-      profiles = ['WEB', 'MWEB', 'WEB_EMBEDDED', 'TV_AUTH', 'ANDROID_VR_AUTH', 'IOS_AUTH'];
+      const cloudAuth: string[] = CloudConfig.get().youtubeAuthOrder;
+      profiles = cloudAuth.length > 0 ? cloudAuth.slice() :
+        ['VISIONOS', 'TV_DOWNGRADED', 'ANDROID_VR',
+          'WEB', 'MWEB', 'WEB_EMBEDDED', 'TV_AUTH', 'ANDROID_VR_AUTH', 'IOS_AUTH'];
       for (const p of anonymousProfiles) {
-        if (p !== 'WEB' && p !== 'MWEB' && p !== 'WEB_EMBEDDED') {
+        if (!profiles.includes(p)) {
           profiles.push(p);
         }
       }
     }
+    logInfo(`ShareParse youtube 客户端顺序=${profiles.join(',')}`);
     let firstReason: string = '';
     let sawAgeGate: boolean = false;
     let sawBotGate: boolean = false;
@@ -2698,6 +2792,11 @@ export class ShareParser {
     // 收集所有 status=OK 且有直链的结果，阶段 1 无 progressive 时逐组退回。
     const fallbackDatas: Record<string, Object>[] = [];
     const fallbackProfiles: string[] = [];
+    // r1017：匿名头两档探活过的分离流先暂存，给 ANDROID_VR 的有声
+    // progressive 一次机会；轮到登录档前仍无 progressive 就用暂存的，
+    // 不让登录态先触发 bot 验证，也不标 probeFailed 误转录制。
+    let stashedResult: ShareParseResult | null = null;
+    let stashedProfile: string = '';
     // r751：manifest-only 响应保留首个作最后兜底（:1762）
     let manifestData: Record<string, Object> | null = null;
     let manifestProfile: string = '';
@@ -2709,10 +2808,38 @@ export class ShareParser {
     let firstHttp: number = 0;
     let firstStatus: string = '';
     for (const profile of profiles) {
+      // r1017：登录兜底档才用登录对齐 visitorData，首次落到时懒拉一次；
+      // 匿名档（VISIONOS/TV_DOWNGRADED 等）只用匿名 visitorData。
+      const isAuthProfile: boolean = hasLoginSession &&
+        (profile === 'WEB' || profile === 'MWEB' || profile === 'WEB_EMBEDDED' ||
+          profile.endsWith('_AUTH'));
+      if ((isAuthProfile || profile === 'MWEB') && stashedResult) {
+        logInfo(`ShareParse youtube[${stashedProfile}] 匿名分离流暂存采用，不再试后续档`);
+        return stashedResult;
+      }
+      if (isAuthProfile && !authVisitorTried) {
+        authVisitorTried = true;
+        try {
+          const authHomeHeaders: Record<string, string> = { 'Cookie': sessionCookie };
+          const authHome: string = await ShareParser.fetchText(
+            'https://www.youtube.com/', DESKTOP_UA, authHomeHeaders, true);
+          const authMatch: RegExpExecArray | null = /"visitorData":"([^"]+)"/.exec(authHome);
+          if (authMatch && authMatch[1]) {
+            authVisitorData = authMatch[1];
+            logInfo('ShareParse youtube 已登录首页请求成功 visitorData=ok');
+          } else {
+            logWarn('ShareParse youtube 已登录首页请求成功但未匹配 visitorData，转匿名兜底');
+          }
+        } catch (e) {
+          logWarn(`ShareParse youtube 已登录首页请求失败，转匿名兜底 msg=${redactLogText((e as Error).message ?? '')}`);
+        }
+      }
+      const profileVisitor: string = isAuthProfile && authVisitorData.length > 0
+        ? authVisitorData : visitorData;
       // r752：SAPISIDHASH 与 Origin 同源，MWEB 用按 m.youtube.com 算的那份
       const profileAuth: string = profile === 'MWEB' ? mwebAuthHeader : authHeader;
       const outcome: YoutubePlayerOutcome = await ShareParser.youtubePlayerRequest(
-        profile, videoId, visitorData, sessionCookie, profileAuth);
+        profile, videoId, profileVisitor, sessionCookie, profileAuth);
       if (outcome.httpCode === 0) {
         networkCount++;
         logWarn(`ShareParse youtube[${profile}] player 网络异常 msg=${redactLogText(outcome.errorMsg)}`);
@@ -2795,9 +2922,18 @@ export class ShareParser {
           const probeOk: boolean =
             await ShareParser.youtubeProbeCandidate(built.candidates[0]);
           if (probeOk) {
-            logInfo(`ShareParse youtube[${profile}] 探活通过，采用该客户端候选 ${built.candidates.length} 条`);
             built.youtubeLogin = hasLoginSession;
-            return built;
+            // r1017：头两档只有分离流时先暂存，试完 ANDROID_VR 的
+            // progressive 再决定（见循环顶暂存采用）；有 progressive 立即采用。
+            if (!outcome.hasProgressive &&
+              (profile === 'VISIONOS' || profile === 'TV_DOWNGRADED') && !stashedResult) {
+              stashedResult = built;
+              stashedProfile = profile;
+              logInfo(`ShareParse youtube[${profile}] 分离流探活通过，先暂存试 ANDROID_VR progressive`);
+            } else {
+              logInfo(`ShareParse youtube[${profile}] 探活通过，采用该客户端候选 ${built.candidates.length} 条`);
+              return built;
+            }
           }
           logWarn(`ShareParse youtube[${profile}] 直链探活失败，暂存兜底继续试下一客户端`);
         }
@@ -2806,6 +2942,10 @@ export class ShareParser {
       }
       fallbackDatas.push(data);
       fallbackProfiles.push(profile);
+    }
+    if (stashedResult) {
+      logInfo(`ShareParse youtube[${stashedProfile}] 匿名分离流暂存采用（循环结束）`);
+      return stashedResult;
     }
     // 阶段 2：所有客户端都无 progressive，逐组试分离流（:1780）——
     // 带音频的组优先，组装失败/候选为空继续下一组，全无声才退回首个无声组
@@ -2866,8 +3006,8 @@ export class ShareParser {
       if (hasLoginSession) {
         throw new Error('该视频受年龄限制，当前登录账号未通过年龄验证（需满 18 岁），无法解析');
       }
-      logLoginHint(LOGIN_HINT_YOUTUBE_AGE);
-      throw new Error(LOGIN_HINT_YOUTUBE_AGE);
+      logLoginHint(loginHintText('youtubeAge'));
+      throw new Error(loginHintText('youtubeAge'));
     }
     if (sawBotGate) {
       throw new Error('该视频触发了 YouTube 的登录验证（疑似机器人检测），可尝试更换网络或登录后再解析');
@@ -3081,37 +3221,77 @@ export class ShareParser {
     }
     const cpc: Record<string, Object> = { 'vis': 0, 'splay': false };
     const pbc: Record<string, Object> = { 'contentPlaybackContext': cpc };
+    if (baseProfile === 'TV_DOWNGRADED') {
+      const caps: Record<string, Object> = {
+        'supportsVp9Encoding': true, 'supportXhr': false
+      };
+      pbc['devicePlaybackCapabilities'] = caps;
+      const userRec: Record<string, Object> = {
+        'enableSafetyMode': false, 'lockedSafetyMode': false
+      };
+      contextRec['user'] = userRec;
+    }
+    if (baseProfile === 'VISIONOS') {
+      const reqRec: Record<string, Object> = {
+        'internalExperimentFlags': [] as Object[], 'useSsl': true
+      };
+      contextRec['request'] = reqRec;
+      const userRec: Record<string, Object> = { 'lockedSafetyMode': false };
+      contextRec['user'] = userRec;
+    }
     const payload: Record<string, Object> = {
       'context': contextRec,
       'videoId': videoId,
-      'playbackContext': pbc,
       'racyCheckOk': true,
       'contentCheckOk': true
     };
+    if (baseProfile !== 'VISIONOS') {
+      payload['playbackContext'] = pbc;
+    } else {
+      payload['cpn'] = ShareParser.youtubeCpn();
+    }
+    if (baseProfile === 'TV_DOWNGRADED') {
+      payload['cpn'] = ShareParser.youtubeCpn();
+    }
     // r597：VISIONOS 客户端需带 X-Goog-Visitor-Id（值即 visitorData），
     // tunebox 2026-10 实测这是它返回明文 url 且无 PO-token 门槛的必要条件。
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (baseProfile === 'VISIONOS' && visitorData.length > 0) {
-      headers['X-Goog-Visitor-Id'] = visitorData;
+    if (baseProfile === 'VISIONOS') {
+      headers['X-Goog-Api-Format-Version'] = '2';
+      if (visitorData.length > 0) {
+        headers['X-Goog-Visitor-Id'] = visitorData;
+      }
+    }
+    if (baseProfile === 'TV_DOWNGRADED') {
+      headers['X-YouTube-Client-Name'] = '7';
+      headers['X-YouTube-Client-Version'] =
+        CloudConfig.youtubeProfile('TV_DOWNGRADED')?.clientVersion || '5.20260901';
+      if (visitorData.length > 0) {
+        headers['X-Goog-Visitor-Id'] = visitorData;
+      }
     }
     // r601：ANDROID_VR 需带 X-YouTube-Client-Name=28 / Version，否则被判为非法客户端。
     if (baseProfile === 'ANDROID_VR') {
       headers['X-YouTube-Client-Name'] = '28';
-      headers['X-YouTube-Client-Version'] = '1.65.10';
+      headers['X-YouTube-Client-Version'] =
+        CloudConfig.youtubeProfile('ANDROID_VR')?.clientVersion || '1.65.10';
     }
     // r754：IOS=5 / ANDROID=3 同样带 client 名/版本头（本地对照实测口径）
     if (baseProfile === 'IOS') {
       headers['X-YouTube-Client-Name'] = '5';
-      headers['X-YouTube-Client-Version'] = '21.02.3';
+      headers['X-YouTube-Client-Version'] =
+        CloudConfig.youtubeProfile('IOS')?.clientVersion || '21.02.3';
     }
     if (baseProfile === 'ANDROID') {
       headers['X-YouTube-Client-Name'] = '3';
-      headers['X-YouTube-Client-Version'] = '21.02.35';
+      headers['X-YouTube-Client-Version'] =
+        CloudConfig.youtubeProfile('ANDROID')?.clientVersion || '21.02.35';
     }
     // r610：WEB_EMBEDDED 的 clientName 数字是 56，带对应头避免被判非法客户端
     if (profile === 'WEB_EMBEDDED') {
       headers['X-YouTube-Client-Name'] = '56';
-      headers['X-YouTube-Client-Version'] = '2.20260708.00.00';
+      headers['X-YouTube-Client-Version'] =
+        CloudConfig.youtubeProfile('WEB_EMBEDDED')?.clientVersion || '2.20260708.00.00';
     }
     // r608：带 WebView 登录 Cookie 以账号身份请求 player API，突破年龄门。
     // 同时带 X-Goog-Visitor-Id 让访客上下文与 Cookie 对齐（有 visitorData 时才发）。
@@ -3155,10 +3335,26 @@ export class ShareParser {
     }
     let resp: HttpTextResult;
     try {
+      const cloudProfile: CloudYoutubeProfile | null =
+        CloudConfig.youtubeProfile(baseProfile);
+      let playerUrl: string = cloudProfile !== null &&
+        cloudProfile.endpoint.length > 0 ? cloudProfile.endpoint :
+        (baseProfile === 'VISIONOS'
+          ? `https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false&t=${ShareParser.youtubeTParam()}&id=${videoId}`
+          : `https://www.youtube.com/youtubei/v1/player?key=${YOUTUBE_INNERTUBE_KEY}`);
+      if (cloudProfile !== null && cloudProfile.endpoint.length > 0 &&
+        !playerUrl.includes('key=') && !playerUrl.includes('id=')) {
+        playerUrl += (playerUrl.includes('?') ? '&' : '?') +
+          (baseProfile === 'VISIONOS' ?
+            `prettyPrint=false&t=${ShareParser.youtubeTParam()}&id=${videoId}` :
+            `key=${YOUTUBE_INNERTUBE_KEY}`);
+      }
       resp = await ShareParser.requestText(
-        `https://www.youtube.com/youtubei/v1/player?key=${YOUTUBE_INNERTUBE_KEY}`,
+        playerUrl,
         http.RequestMethod.POST, ua,
-        headers, JSON.stringify(payload), 0, true);
+        headers, JSON.stringify(payload), 0, true,
+        cloudProfile !== null ? cloudProfile.timeoutMs :
+          ((baseProfile === 'VISIONOS' || baseProfile === 'TV_DOWNGRADED') ? 6000 : 10000));
     } catch (e) {
       const out: YoutubePlayerOutcome = {
         data: null, status: '', hasUrl: false, hasProgressive: false, httpCode: 0,
@@ -3212,8 +3408,41 @@ export class ShareParser {
     return out;
   }
 
+  private static youtubeCpn(): string {
+    const chars: string = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+    let out: string = '';
+    for (let i: number = 0; i < 16; i++) {
+      out += chars.charAt(Math.floor(Math.random() * chars.length));
+    }
+    return out;
+  }
+
+  private static youtubeTParam(): string {
+    return ShareParser.youtubeCpn().substring(0, 12);
+  }
+
   /** r595/r597：各客户端 context.client 配方（版本取 yt-dlp/NewPipe 现行值） */
   private static youtubeClientFor(profile: string, visitorData: string): Record<string, Object> {
+    const cloudProfile: CloudYoutubeProfile | null = CloudConfig.youtubeProfile(profile);
+    if (cloudProfile !== null && cloudProfile.clientName.length > 0 &&
+      !ShareParser.youtubeBuiltinOnly) {
+      ShareParser.youtubeBuiltinOnly = true;
+      const c: Record<string, Object> =
+        ShareParser.youtubeClientFor(profile, visitorData);
+      ShareParser.youtubeBuiltinOnly = false;
+      c['clientName'] = cloudProfile.clientName;
+      if (cloudProfile.clientVersion.length > 0) {
+        c['clientVersion'] = cloudProfile.clientVersion;
+      }
+      for (const k of Object.keys(cloudProfile.clientFields)) {
+        if (k === 'visitorData') {
+          continue;
+        }
+        const v: string = cloudProfile.clientFields[k];
+        c[k] = /^[0-9]+$/.test(v) ? parseInt(v) : v;
+      }
+      return c;
+    }
     if (profile === 'ANDROID_VR') {
       // r601：yt-dlp 现行 ANDROID_VR 配方——返回 itag 18/22 progressive（声画同文件），
       // 无 PO token 门槛，是当前拿有声单文件最稳的客户端。
@@ -3248,12 +3477,32 @@ export class ShareParser {
       // 配方实测自 tunebox 2026-10（osVersion 是移动目标，失效需更新版本号）。
       const c: Record<string, Object> = {
         'clientName': 'VISIONOS',
-        'clientVersion': '1.02',
+        'clientVersion': '1.04',
         'deviceMake': 'Apple',
-        'deviceModel': 'RealityDevice14,1',
+        'deviceModel': 'RealityDevice17,1',
         'osName': 'visionOS',
-        'osVersion': '25.6.0.23O471',
+        'osVersion': '26.6.0.23O770',
         'platform': 'MOBILE',
+        'clientScreen': 'WATCH',
+        'utcOffsetMinutes': 0,
+        'hl': 'en', 'gl': 'US'
+      };
+      if (visitorData.length > 0) {
+        c['visitorData'] = visitorData;
+      }
+      return c;
+    }
+    if (profile === 'TV_DOWNGRADED') {
+      const c: Record<string, Object> = {
+        'clientName': 'TVHTML5',
+        'clientVersion': '5.20260901',
+        'clientScreen': 'WATCH',
+        'browserName': 'Cobalt',
+        'browserVersion': '4.13031-qa',
+        'acceptLanguage': 'en',
+        'acceptRegion': 'US',
+        'utcOffsetMinutes': 0,
+        'timeZone': 'UTC',
         'hl': 'en', 'gl': 'US'
       };
       if (visitorData.length > 0) {
@@ -3321,6 +3570,10 @@ export class ShareParser {
 
   /** r595/r597：各客户端请求 UA */
   private static youtubeUaFor(profile: string): string {
+    const cloudProfile: CloudYoutubeProfile | null = CloudConfig.youtubeProfile(profile);
+    if (cloudProfile !== null && cloudProfile.userAgent.length > 0) {
+      return cloudProfile.userAgent;
+    }
     if (profile === 'ANDROID_VR') {
       return 'com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip';
     }
@@ -3328,8 +3581,10 @@ export class ShareParser {
       return 'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36';
     }
     if (profile === 'VISIONOS') {
-      // tunebox 实测：VISIONOS 的 /player 用浏览器 UA 即可，无需 X-YouTube-Client-* 头
-      return DESKTOP_UA;
+      return 'com.google.visionos.youtube/1.04(RealityDevice17,1; U; CPU visionOS 26_6_0 like Mac OS X; US)';
+    }
+    if (profile === 'TV_DOWNGRADED') {
+      return 'Mozilla/5.0 (DirectFB; Linux x86_64) Cobalt/4.13031-qa (unlike Gecko) Starboard/1';
     }
     if (profile === 'IOS') {
       return 'com.google.ios.youtube/21.02.3 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)';
@@ -3544,14 +3799,14 @@ export class ShareParser {
     if (status.length > 0 && status !== 'OK') {
       if (status === 'LOGIN_REQUIRED' && ps) {
         if (ShareParser.isYoutubeAgeGate(ps)) {
-          logLoginHint(LOGIN_HINT_YOUTUBE_AGE);
-          throw new Error(LOGIN_HINT_YOUTUBE_AGE);
+          logLoginHint(loginHintText('youtubeAge'));
+          throw new Error(loginHintText('youtubeAge'));
         }
         if (ShareParser.isYoutubeBotGate(ps)) {
           throw new Error('YouTube 要求确认您不是机器人，请先在浏览器完成验证后再解析');
         }
-        logLoginHint(LOGIN_HINT_YOUTUBE_AGE);
-        throw new Error(LOGIN_HINT_YOUTUBE_AGE);
+        logLoginHint(loginHintText('youtubeAge'));
+        throw new Error(loginHintText('youtubeAge'));
       }
       throw new Error(`YouTube 网页端不可播放（${status}）`);
     }
@@ -4333,7 +4588,8 @@ export class ShareParser {
       outcome.errorMessage = '推特解析失败：无法识别推文 ID';
       return outcome;
     }
-    const apiUrl: string = 'https://cdn.syndication.twimg.com/tweet-result?id=' + tweetId +
+    const apiUrl: string = CloudConfig.endpoint('twitterSyndication',
+      'https://cdn.syndication.twimg.com/tweet-result') + '?id=' + tweetId +
       '&lang=en&token=' + ShareParser.twitterToken(tweetId);
     let resp: HttpTextResult;
     try {
@@ -4750,8 +5006,8 @@ export class ShareParser {
     }
     // 2026-12-19 实测 api.fxtwitter.com/status/<id> 无用户名也可达（/i/web/status 形态不再 miss）
     const apiUrl: string = user.length > 0 ?
-      `https://api.fxtwitter.com/${user}/status/${tweetId}` :
-      `https://api.fxtwitter.com/status/${tweetId}`;
+      `${CloudConfig.endpoint('twitterFx', 'https://api.fxtwitter.com')}/${user}/status/${tweetId}` :
+      `${CloudConfig.endpoint('twitterFx', 'https://api.fxtwitter.com')}/status/${tweetId}`;
     const headers: Record<string, string> = { 'Accept': 'application/json' };
     let resp: HttpTextResult | null = null;
     // 网络抖动 / 限流 / 5xx 重试一次（真机实证：fx 首枪 network miss 后
@@ -4905,8 +5161,8 @@ export class ShareParser {
             // r947：本地无 X 登录态时 fx 404 分不清敏感推与真删除
             // （2026-12-24 真机：敏感推被报「不存在」）；先引导登录，
             // 登录后 GraphQL 能按 TweetUnavailable reason 定性。
-            logLoginHint(LOGIN_HINT_TWITTER);
-            out.terminalMessage = `推特解析失败：${LOGIN_HINT_TWITTER}`;
+            logLoginHint(loginHintText('twitter'));
+            out.terminalMessage = `推特解析失败：${loginHintText('twitter')}`;
           } else if (fxMiss === 'http-404' && gqlMiss !== 'no-media') {
             out.terminalMessage = '推特解析失败：推文不存在、已删除或账号不可见';
           } else if (fxMiss === 'http-429') {
@@ -4979,7 +5235,7 @@ export class ShareParser {
     const ct0: string = ShareParser.cookieValue(cookieHeader, 'ct0');
     if (authToken.length === 0 || ct0.length === 0) {
       logInfo(`ShareParse tw gql session=absent id=${tweetId}`);
-      logLoginHint(LOGIN_HINT_TWITTER);
+      logLoginHint(loginHintText('twitter'));
       outcome.miss = 'session-absent';
       return outcome;
     }
@@ -5014,7 +5270,7 @@ export class ShareParser {
     const fieldToggles: Record<string, boolean> = {
       'withArticleRichContentState': false
     };
-    const apiUrl: string = `https://x.com/i/api/graphql/${TW_GQL_QUERY_ID}/TweetResultByRestId` +
+    const apiUrl: string = `${CloudConfig.endpoint('twitterGraphql', 'https://x.com/i/api/graphql')}/${TW_GQL_QUERY_ID}/TweetResultByRestId` +
       `?variables=${encodeURIComponent(JSON.stringify(variables))}` +
       `&features=${encodeURIComponent(JSON.stringify(features))}` +
       `&fieldToggles=${encodeURIComponent(JSON.stringify(fieldToggles))}`;
@@ -5085,8 +5341,8 @@ export class ShareParser {
       const reason: string = strOf(result['reason']);
       outcome.miss = `unavailable-${reason}`;
       if (reason === 'NsfwLoggedOut') {
-        logLoginHint(LOGIN_HINT_TWITTER_EXPIRED);
-        outcome.terminalMessage = `推特解析失败：${LOGIN_HINT_TWITTER_EXPIRED}`;
+        logLoginHint(loginHintText('twitterExpired'));
+        outcome.terminalMessage = `推特解析失败：${loginHintText('twitterExpired')}`;
       } else if (reason === 'Protected') {
         outcome.terminalMessage = '推特解析失败：发推账号受保护且未关注，无法获取这条推文';
       } else {

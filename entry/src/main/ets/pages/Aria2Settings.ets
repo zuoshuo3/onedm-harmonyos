@@ -263,12 +263,12 @@ export struct Aria2Settings {
             });
           })
           this.valueRow('单服务器最大连接数', `${this.maxConnectionPerServer}`, () => {
-            this.editNumber('单服务器最大连接数', this.maxConnectionPerServer, 1, 16, 16, (v: number) => {
+            this.editNumber('单服务器最大连接数', this.maxConnectionPerServer, 1, 32, 16, (v: number) => {
               this.maxConnectionPerServer = v;
             });
           })
           this.valueRow('单任务最大线程数', `${this.split}`, () => {
-            this.editNumber('单任务最大线程数', this.split, 1, 16, 16, (v: number) => {
+            this.editNumber('单任务最大线程数', this.split, 1, 32, 16, (v: number) => {
               this.split = v;
             });
           })

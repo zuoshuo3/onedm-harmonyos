@@ -23,7 +23,6 @@ import { TabScrollers, TabBarScrollHideTracker } from '../services/TabScrollers'
 import { DownloadEngine } from '../services/DownloadEngine';
 import { StrongSniffStore } from '../services/StrongSniff';
 import { logInfo, logWarn } from '../utils/Logger';
-import { LOGIN_HINT_YUANBAO, logLoginHint } from '../utils/LoginHints';
 import { calcMenuWidth } from '../utils/MenuWidth';
 import { FrameCallback } from '@kit.ArkUI';
 
@@ -93,7 +92,7 @@ export struct Settings {
   // 下载
   @State maxThreads: number = 4;
   @State maxParallelTasks: number = 3;
-  /** r588：门禁接管并发（2/4/8/12，默认 8） */
+  /** r588：门禁接管并发（2/4/8/12/16/24/32，默认 8；普通 HLS 分片并发也跟此值） */
   @State takeoverConcurrency: number = 8;
   /** r253：四个下拉菜单改真 CustomDialog（见 openSettingsMenu），bindPopup 的 show*Menu 状态已删。 */
   private menuController: CustomDialogController | null = null;
@@ -600,7 +599,7 @@ export struct Settings {
               Button(`${this.maxThreads}`).width('100%').height(40).padding({ left: 12, right: 12 }).borderRadius(20)
                 .border({ width: 1, color: Theme.controlBorder() })
                 .fontSize(16)/* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.text()).onClick(() => {
-                  this.openSettingsMenu('threads', ['1', '2', '3', '4', '5', '6', '7', '8'], `${this.maxThreads}`, (item: string) => {
+                  this.openSettingsMenu('threads', ['1', '2', '4', '6', '8', '12', '16', '24', '32'], `${this.maxThreads}`, (item: string) => {
                     this.maxThreads = parseInt(item, 10);
                     this.autoSave();
                   });
@@ -630,7 +629,7 @@ export struct Settings {
               Button(`${this.takeoverConcurrency}`).width('100%').height(40).padding({ left: 12, right: 12 }).borderRadius(20)
                 .border({ width: 1, color: Theme.controlBorder() })
                 .fontSize(16)/* r819 内容区假挂载删，统一玻璃回落 */.backgroundColor(Theme.glass()).fontColor(Theme.text()).onClick(() => {
-                  this.openSettingsMenu('takeover', ['2', '4', '8', '12'], `${this.takeoverConcurrency}`, (item: string) => {
+                  this.openSettingsMenu('takeover', ['2', '4', '8', '12', '16', '24', '32'], `${this.takeoverConcurrency}`, (item: string) => {
                     this.takeoverConcurrency = parseInt(item, 10);
                     this.autoSave();
                   });
@@ -640,7 +639,7 @@ export struct Settings {
                 })
             }.layoutWeight(1).alignItems(HorizontalAlign.Start)
           }.width('100%').alignItems(VerticalAlign.Top)
-          Text('门禁接管并发是被 TLS 指纹门拦的站点走直拉接管时的分片并发（起步与上限，默认 8）；慢速会自动降并发，遇 429/503 降至 4 路退避重试，恢复后逐步升回。普通站点下载不受影响。')
+          Text('接管并发是被 TLS 指纹门拦的站点走直拉接管时的分片并发（起步与上限，默认 8），普通 HLS 分片并发也跟这个值走；慢速会自动降并发，遇 429/503 降至 4 路退避重试，恢复后逐步升回。多任务同时下时每任务会自动收敛防烫。')
             .fontSize(12).fontColor(Theme.muted())
           Text('超出“任务数”的任务会排队，前面的下完自动开始。线程数与任务数越大速度越快，手机也越热；想省电就调到 2 和 1。')
             .fontSize(12).fontColor(Theme.muted())
@@ -871,11 +870,6 @@ export struct Settings {
             })
             this.groupNavRow('域名→App 映射', '', () => {
               NavStore.push('UrlAppMapping');
-            })
-            // r926：复制元宝 Cookie 到剪贴板，供用户粘贴到 Cloudflare Worker
-            // 的 YUANBAO_COOKIE secret；cookie 值不进日志。
-            this.groupNavRow('复制元宝 Cookie', '', () => {
-              this.copyYuanbaoCookie();
             })
         }.padding({ left: 16, right: 16, top: 8, bottom: 8 })
         .backgroundColor(Theme.surface()).borderRadius(12)
@@ -1277,7 +1271,7 @@ export struct Settings {
         Text('搜索引擎').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text())
           .width('100%').textAlign(TextAlign.Center).padding({ top: 20, bottom: 8 })
         Column() {
-          ForEach(SEARCH_ENGINES, (engine: SearchEngine) => {
+          ForEach(SettingsStore.searchEngines(), (engine: SearchEngine) => {
             this.engineRow(engine)
           })
         }.padding(12).backgroundColor(Theme.surface()).borderRadius(8).alignItems(HorizontalAlign.Start)
@@ -1408,35 +1402,6 @@ export struct Settings {
         SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(20).fontColor(['#C7C7CC'])
       }.padding({ top: 6, bottom: 6 }).onClick(onClick)
       Divider().strokeWidth(0.5).color('rgba(128,128,128,0.18)')
-    }
-  }
-
-  /** r926：读浏览器已登录元宝的 cookie 整串复制到剪贴板（用户自己粘贴到
-   * Cloudflare Worker secret）。须含 hy_token/hy_user（登录后随便发一条
-   * 消息才下发），没有则提示先登录。cookie 值绝不进日志。 */
-  private async copyYuanbaoCookie(): Promise<void> {
-    let cookie: string = '';
-    try {
-      cookie = webview.WebCookieManager.fetchCookieSync('https://yuanbao.tencent.com/') || '';
-    } catch (e) {
-      cookie = '';
-    }
-    const hasHy: boolean = cookie.indexOf('hy_token=') >= 0 ||
-      cookie.indexOf('hy_user=') >= 0;
-    if (!hasHy) {
-      logLoginHint(LOGIN_HINT_YUANBAO);
-      promptAction.showToast({
-        message: LOGIN_HINT_YUANBAO
-      });
-      return;
-    }
-    try {
-      const data: pasteboard.PasteData =
-        pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, cookie);
-      await pasteboard.getSystemPasteboard().setData(data);
-      promptAction.showToast({ message: '元宝 Cookie 已复制，去 Cloudflare 粘贴' });
-    } catch (e) {
-      promptAction.showToast({ message: '复制失败，请重试' });
     }
   }
 

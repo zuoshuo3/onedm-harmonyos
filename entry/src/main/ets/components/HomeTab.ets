@@ -31,7 +31,7 @@ import { SettingsStore } from '../services/SettingsStore';
 import { Scheduler } from '../services/Scheduler';
 import { Theme } from '../services/Theme';
 import { TabScrollers, HOME_BAR_BOTTOM_HEIGHT, TabBarScrollHideTracker } from '../services/TabScrollers';
-import { DownloadTaskInfo, ProgressEvent, TaskStatus, audioStageText, stageHlsPercent } from '../models/DownloadTask';
+import { DownloadTaskInfo, DisplayTotal, ProgressEvent, TaskStatus, audioStageText, displayTotalOf, stageHlsPercent } from '../models/DownloadTask';
 import { ShareParser, ShareParseResult, ShareCandidate } from '../services/ShareParser';
 import { ShareParseSession, registerHostYtExtractor } from '../services/ShareParseSession';
 import { GenericSiteParser } from '../services/GenericSiteParser';
@@ -45,6 +45,7 @@ import { OneDriveShare } from '../services/OneDriveShare';
 import { PikPakShare } from '../services/PikPakShare';
 import { QuarkShare } from '../services/QuarkShare';
 import { BaiduShare } from '../services/BaiduShare';
+import { AliShare } from '../services/AliShare';
 import { WeixinChannelsShare } from '../services/WeixinChannelsShare';
 import { extOfFile } from '../services/FilePostProcess';
 import { formatSize, guessFileName, maskUrlPassword } from '../utils/UrlUtils';
@@ -54,7 +55,7 @@ import { CdpFetcher, CapturedPlaylist } from '../services/CdpFetcher';
 import { CdpPassiveSniffer } from '../services/CdpPassiveSniffer';
 import { buildMsBarContent, MsBarParams, MultiSelectBarHost, MS_BAR_SWAP_DELAY_MS } from '../components/MultiSelectBarDialog';
 import { logInfo, logWarn, redactUrlForLog } from '../utils/Logger';
-import { LOGIN_HINT_BAIDU, LOGIN_HINT_YOUTUBE_AGE, logLoginHint } from '../utils/LoginHints';
+import { logLoginHint, loginHintText } from '../utils/LoginHints';
 import { UiActivity } from '../utils/UiActivity';
 import { ClipboardReader } from '../services/ClipboardReader';
 import { calcMenuWidth } from '../utils/MenuWidth';
@@ -1182,6 +1183,30 @@ export struct HomeTab {
     EntryAbility.pendingSharedUrl = '';
     AppStorage.setOrCreate<string>('sharedInUrl', '');
     this.routeIncomingUrl(url);
+    this.drainSharedQueue(0);
+  }
+
+  /** r1048：批量网页链接逐条通用解析——当前条候选窗/解析忙完再放下一条 */
+  private drainSharedQueue(attempt: number): void {
+    if (EntryAbility.pendingSharedQueue.length === 0 || attempt > 90) {
+      return;
+    }
+    setTimeout(() => {
+      if (EntryAbility.pendingSharedQueue.length === 0) {
+        return;
+      }
+      if (this.qualityBusy || this.shareResultController !== null ||
+        this.qualityController !== null || this.showEditor) {
+        this.drainSharedQueue(attempt + 1);
+        return;
+      }
+      const next: string = EntryAbility.pendingSharedQueue.shift() ?? '';
+      if (next.length > 0) {
+        logInfo(`[r1048] 排队网页链接下一条通用解析 left=${EntryAbility.pendingSharedQueue.length}`);
+        this.routeIncomingUrl(next);
+      }
+      this.drainSharedQueue(0);
+    }, 2000);
   }
 
   /** 外部批量下载清单到达（热启动 Watch） */
@@ -1239,7 +1264,7 @@ export struct HomeTab {
    * r491：外部链接入口分流——与 + 号粘贴相同的入口流：
    * 平台链接（抖音/小红书/YouTube）→ 解析弹窗（预填原文，点「解析」走既有流）；
    * FTP → FTP 新建编辑器（预填地址）；直链文件 → 新建编辑器确认（m3u8 走 HLS 模式）；
-   * 普通网页 → 直接建任务，addTask 内部走 r432 嗅探（无媒体落 FAILED 并写明原因）；
+   * 普通网页 → 与剪贴板/+号一致走通用解析（ready/cloady yt-dlp+gallery-dl/cobalt 备胎），失败落页面解析+嗅探，候选确认后才建任务；
    * 磁力 → 明确不支持（与编辑器口径一致）。
    */
   private routeIncomingUrl(rawUrl: string): void {
@@ -1289,7 +1314,8 @@ export struct HomeTab {
     const incomingHost: string = incomingHostMatch !== null ?
       incomingHostMatch[1].toLowerCase() : '';
     if (WeixinChannelsShare.isShareUrl(url) || QuarkShare.isShareHost(incomingHost) ||
-      BaiduShare.isShareHost(incomingHost) || PikPakShare.isShareHost(incomingHost)) {
+      BaiduShare.isShareHost(incomingHost) || AliShare.isShareHost(incomingHost) ||
+      PikPakShare.isShareHost(incomingHost)) {
       logInfo('[r963] 外部分享专用链接转编辑器解析');
       this.openEditor('url', url);
       return;
@@ -1299,15 +1325,14 @@ export struct HomeTab {
       this.openEditor(isHls ? 'm3u8' : 'url', url);
       return;
     }
-    // 普通网页：建任务走嗅探（与剪贴板链接下载同一条尾巴）
-    this.engine.addTask(url, undefined, undefined, undefined, undefined, undefined,
-      undefined, undefined, getContext(this) as common.UIAbilityContext).then((task: DownloadTaskInfo) => {
-      promptAction.showToast({ message: '已开始下载' });
-      this.switchToDownloading(); // r851 源头对齐分段
-      return this.engine.startTask(task.id);
-    }).catch((e: Error) => {
-      logWarn(`外部分享链接新建下载失败: ${e.message}`);
-      promptAction.showToast({ message: `新建下载失败: ${e.message}` });
+    // r1047：普通网页/未知站与剪贴板、+号一致走通用解析
+    // （ready/cloady yt-dlp，失败 gallery-dl/cobalt 备胎，再落页面
+    // 解析+通用嗅探），候选确认后才建任务；此前直接建任务只嗅探，
+    // E-Hentai 等图集站分享进来拿不到图片候选。
+    logInfo(`[r1047] 外部分享未知站转通用解析 host=${incomingHost}`);
+    this.startClipboardDownload(url, '网页链接').catch((e: Error) => {
+      logWarn(`[r1047] 外部分享通用解析失败: ${e.message}`);
+      promptAction.showToast({ message: `解析失败: ${e.message}` });
     });
   }
 
@@ -1643,39 +1668,25 @@ export struct HomeTab {
     return formatSize(bytes).replace(' ', '');
   }
 
-  private formatProgressCompact(downloaded: number, total: number): string {
-    if (total > 0) {
-      return `${this.formatSizeCompact(downloaded)}/${this.formatSizeCompact(total)}`;
-    }
-    return this.formatSizeCompact(downloaded);
-  }
-
-  /** r1001：卡面总大小（只显示不动引擎）：可信 totalSize 用之；HLS 无可信值时
-   * 按落盘字节/已写片数外推并标约；都无回 0 只显已下载 */
-  private displayTotalBytes(task: DownloadTaskInfo): number {
-    const downloaded: number = this.displayDownloadedBytes(task);
-    if (task.isM3u8 && !task.isLiveRecording) {
-      const prog = HlsDownloader.getInstance().getSegmentProgress(task.id);
-      const totalSegs: number = prog && prog.total > 0 ? prog.total : task.hlsTotalSegments;
-      if (totalSegs > 0 && task.hlsDoneSegments > 0 && task.hlsBytesDone > 0) {
-        const est: number = Math.floor(task.hlsBytesDone / task.hlsDoneSegments * totalSegs);
-        // 未下完估算不大于已下载视为失效，只显已下载不造完成感
-        return est > downloaded || task.hlsDoneSegments >= totalSegs ? Math.max(downloaded, est) : 0;
-      }
-      // 无分片信息时才用 totalSize，且须严格大于已下载（防临时值冒充总大小）
-      return task.totalSize > downloaded ? task.totalSize : 0;
-    }
-    return task.totalSize > 0 && task.totalSize >= downloaded ? task.totalSize : 0;
+  /** r1041：卡面总大小走 displayTotalOf 统一口径（HLS 清单估算/
+   * 落盘外推标约；探不到回 0 显示待确认，不空白不闪虚高） */
+  private displayTotal(task: DownloadTaskInfo): DisplayTotal {
+    const prog = HlsDownloader.getInstance().getSegmentProgress(task.id);
+    const totalSegs: number = prog && prog.total > 0
+      ? prog.total : task.hlsTotalSegments;
+    return displayTotalOf(task, this.displayDownloadedBytes(task), totalSegs);
   }
 
   private cardProgressBase(task: DownloadTaskInfo): string {
     const downloaded: number = this.displayDownloadedBytes(task);
-    const total: number = this.displayTotalBytes(task);
-    if (total > 0) {
-      const approx: string = task.isM3u8 && total !== task.totalSize ? '约' : '';
-      return `已下载${this.formatSizeCompact(downloaded)}/${approx}${this.formatSizeCompact(total)}`;
+    const total: DisplayTotal = this.displayTotal(task);
+    if (total.bytes > 0) {
+      const approx: string = total.estimated ? '约' : '';
+      return `已下载${this.formatSizeCompact(downloaded)}/${approx}${this.formatSizeCompact(total.bytes)}`;
     }
-    return `已下载${this.formatSizeCompact(downloaded)}`;
+    return task.status === TaskStatus.COMPLETED
+      ? `已下载${this.formatSizeCompact(downloaded)}`
+      : `已下载${this.formatSizeCompact(downloaded)}/待确认`;
   }
 
   private progressText(taskIn: DownloadTaskInfo): string {
@@ -1946,10 +1957,13 @@ export struct HomeTab {
       }
       return this.cardProgressBase(task);
     }
-    if (task.status === TaskStatus.DOWNLOADING && task.totalSize > 0) {
-      // 统一口径：已下载/总大小（速度行尾单挂）；原先只报总大小，
-      // 已下载多少看不见（真机截图）。紧凑格式防截断
-      return `已下载${this.formatProgressCompact(task.downloadedSize, task.totalSize)}`;
+    if (task.status === TaskStatus.DOWNLOADING ||
+      task.status === TaskStatus.PAUSED ||
+      task.status === TaskStatus.QUEUED ||
+      task.status === TaskStatus.FAILED) {
+      // r1041 统一口径：已下载/总大小（估算标约、未知待确认，
+      // 速度行尾单挂）；紧凑格式防截断
+      return this.cardProgressBase(task);
     }
     return this.progressText(task);
   }
@@ -2909,9 +2923,14 @@ export struct HomeTab {
     }
   }
 
-  /** r886：剪贴板提示避让——已有本页弹窗/多选/外部分享待处理时不叠窗 */
+  /** r886：剪贴板提示避让——已有本页弹窗/多选/外部分享待处理时不叠窗。
+   * 弹窗与导航互斥：压栈页（设置二级页等，栈深>1）上不弹嗅探提示——弹窗
+   * 宿主在隐藏的 HomeTab、照样盖在设置页上，关窗与页面滑出重叠时双重返回
+   * 曾弹掉栈底白屏。blocked 走既有 defer 重试（1.5s×20），回栈底后照常弹，
+   * 不记指纹不丢提示。 */
   private clipboardPromptBlocked(): boolean {
-    return this.clipboardPromptOpen || this.showEditor || this.qualityBusy ||
+    return NavStore.stack.size() > 1 ||
+      this.clipboardPromptOpen || this.showEditor || this.qualityBusy ||
       this.shareDialogOpen || this.multiSelect || this.showDeleteConfirm ||
       this.showExit || EntryAbility.pendingSharedUrl.length > 0 ||
       EntryAbility.pendingNotifyAction.length > 0 ||
@@ -2939,7 +2958,7 @@ export struct HomeTab {
       return null;
     }
     const platform: string = ShareParser.detectPlatform(url);
-    let platformName: string = '';
+    let platformName: string = ShareParser.platformLabel(platform);
     if (platform === 'douyin') {
       platformName = '抖音';
     } else if (platform === 'xhs') {
@@ -2971,6 +2990,9 @@ export struct HomeTab {
     }
     if (QuarkShare.isShareHost(host) && /^\/s\/[A-Za-z0-9_-]+/.test(path)) {
       return { url: url, label: '夸克网盘', host: host };
+    }
+    if (AliShare.isShareHost(host) && /^\/(t|s)\/[A-Za-z0-9_-]+/.test(path)) {
+      return { url: url, label: '阿里云盘', host: host };
     }
     if (WeixinChannelsShare.isShareUrl(url)) {
       return { url: url, label: '微信视频号', host: host };
@@ -3345,6 +3367,7 @@ export struct HomeTab {
     if (hostMatch2 !== null && (PikPakShare.isShareHost(hostMatch2[1].toLowerCase()) ||
       QuarkShare.isShareHost(hostMatch2[1].toLowerCase()) ||
       BaiduShare.isShareHost(hostMatch2[1].toLowerCase()) ||
+      AliShare.isShareHost(hostMatch2[1].toLowerCase()) ||
       WeixinChannelsShare.isShareUrl(url))) {
       await this.probePageQualityAndAdd(url, fileName);
       return '';
@@ -3367,7 +3390,7 @@ export struct HomeTab {
       (resolve: (value: null) => void) => {
         timerId = setTimeout(() => {
           resolve(null);
-        }, 6000);
+        }, 2500);
       });
     try {
       const probe = await Promise.race([
@@ -3580,7 +3603,9 @@ export struct HomeTab {
         undefined, getContext(this) as common.UIAbilityContext, undefined,
         option.key.length > 0 ? option.key : undefined,
         option.bandwidth > 0 ? option.bandwidth : undefined,
-        option.height > 0 ? option.height : undefined);
+        option.height > 0 ? option.height : undefined, undefined,
+        !isDash && option.estimatedBytes > 0
+          ? option.estimatedBytes : undefined);
       promptAction.showToast({ message: '已开始下载' });
       this.switchToDownloading(); // r851 源头对齐分段
       this.engine.startTask(task.id).catch((e: Error) => {
@@ -3672,7 +3697,10 @@ export struct HomeTab {
         candidate.bandwidth > 0 ? candidate.bandwidth : undefined,
         candidate.height > 0 ? candidate.height : undefined,
         candidate.sizeExact && candidate.estimatedBytes > 0 ?
-          candidate.estimatedBytes : undefined);
+          candidate.estimatedBytes : undefined,
+        candidate.isHls && !candidate.sizeExact &&
+          candidate.estimatedBytes > 0
+          ? candidate.estimatedBytes : undefined);
       this.engine.startTask(task.id).catch((e: Error) => {
         logWarn(`下载失败: ${e.message}`);
       });
@@ -3688,7 +3716,37 @@ export struct HomeTab {
     title: string): Promise<void> {
     let added: number = 0;
     let lazyFailed: number = 0;
-    for (const candidate of candidates) {
+    const work: PageMediaCandidate[] = candidates.slice();
+    for (let wi: number = 0; wi < work.length; wi++) {
+      const candidate: PageMediaCandidate = work[wi];
+      // 阿里快传文件夹候选：勾选后本地登录转存展开成真实文件再逐个建任务
+      if (AliShare.isLazyUrl(candidate.url) && candidate.format.length === 0 &&
+        candidate.qualityKey !== 'ali-file') {
+        const expanded: PageMediaCandidate[] | null =
+          await AliShare.expandFolder(candidate);
+        if (expanded !== null && expanded.length > 0) {
+          work.splice(wi, 1);
+          for (let ei: number = expanded.length - 1; ei >= 0; ei--) {
+            work.splice(wi, 0, expanded[ei]);
+          }
+          wi--;
+          continue;
+        }
+        if (AliShare.lastLazyNeedLogin) {
+          lazyFailed++;
+          continue;
+        }
+      }
+      // 阿里签名链约 15 分钟过期：懒链接落 qualityKey，引擎分段
+      // 403 时据此刷新直链续传（同 PikPak r813 口径）
+      if (AliShare.isLazyUrl(candidate.url)) {
+        candidate.qualityKey = candidate.url;
+      }
+      if (AliShare.isLazyUrl(candidate.url) &&
+        !await AliShare.fetchDirectLink(candidate)) {
+        lazyFailed++;
+        continue;
+      }
       // r812：PikPak 懒取直链，勾选后才取 file_info
       if (PikPakShare.isLazyUrl(candidate.url)) {
         // r813：share/file id 落 qualityKey，引擎据此单连接+416刷新直链
@@ -3719,11 +3777,19 @@ export struct HomeTab {
         ? `已开始下载 ${added} 个，${lazyFailed} 个取直链失败（可能需登录或提取码）`
         : `已开始下载 ${added} 个` });
     } else {
-      if (lazyFailed > 0) {
-        logLoginHint(LOGIN_HINT_BAIDU);
+      if (lazyFailed > 0 && BaiduShare.lastLazyNeedLogin) {
+        logLoginHint(loginHintText('baidu'));
+      }
+      if (lazyFailed > 0 && AliShare.lastLazyNeedLogin) {
+        logLoginHint(loginHintText('ali'));
       }
       promptAction.showToast({ message: lazyFailed > 0
-        ? `取直链失败：${LOGIN_HINT_BAIDU}（其他网盘可能需登录或提取码）`
+        ? (AliShare.lastLazyNeedLogin
+          ? `取直链失败：${loginHintText('ali')}`
+          : (AliShare.lastLazyError.length > 0 ? AliShare.lastLazyError
+          : (BaiduShare.lastLazyNeedLogin
+          ? `取直链失败：${loginHintText('baidu')}（其他网盘可能需登录或提取码）`
+          : `取直链失败（errno=${BaiduShare.lastLazyErrno}），已自动重试/转存仍失败，请稍后再试`)))
         : '新建下载失败，请重试' });
     }
   }
@@ -4072,6 +4138,28 @@ export struct HomeTab {
         this.openFallbackDialog(url);
         return;
       }
+      if (AliShare.isShareHost(host)) {
+        promptAction.showToast({ message: '正在解析阿里云盘分享链接…' });
+        const resolved: PageMediaResult | null =
+          await ServerParseFallback.resolveNetdiskRace(url, 'ali',
+            (): Promise<PageMediaResult | null> => AliShare.resolve(url,
+              (): boolean => generation !== this.qualityGeneration || !this.showEditor));
+        if (generation !== this.qualityGeneration || !this.showEditor) {
+          return;
+        }
+        if (resolved !== null && resolved.candidates.length > 0) {
+          this.releaseQualityBusy(generation);
+          await this.openPageQualityOptions(resolved, generation);
+          return;
+        }
+        logWarn('[ali] resolve failed, fallback dialog');
+        this.releaseQualityBusy(generation);
+        if (resolved !== null && resolved.noteText.length > 0) {
+          promptAction.showToast({ message: resolved.noteText });
+        }
+        this.openFallbackDialog(url);
+        return;
+      }
       if (PikPakShare.isShareHost(host)) {
         promptAction.showToast({ message: '正在解析 PikPak 分享链接…' });
         const resolved: PageMediaResult | null = await PikPakShare.resolve(url,
@@ -4109,6 +4197,78 @@ export struct HomeTab {
           this.openFallbackDialog(url);
         }
         return;
+      }
+      // r1039：未知/通用视频站先送 ready+cloady yt-dlp 通用解析
+      // （Dailymotion 等无专用规则站此前只走本地嗅探超时）；胜出
+      // 走分享结果窗（分离音频合并口径完整），失败/超时再落下面
+      // 原页面解析+通用嗅探。已知平台在 confirmAddDownload 已转
+      // 分享解析竞速，不进这里，口径不变。
+      const genericEps = ServerParseFallback.endpointsFor('generic')
+        .filter((ep) => ep.name === 'ready' || ep.name === 'cloady');
+      if (genericEps.length > 0) {
+        promptAction.showToast({ message: '正在通用解析…' });
+        logInfo(`[r1039] generic-first lanes=` +
+          `${genericEps.map((ep) => ep.name).join('+')} host=${host}`);
+        const genericWin: ShareParseResult | null =
+          await new Promise<ShareParseResult | null>((resolve) => {
+            let settled: boolean = false;
+            let done: number = 0;
+            const timer: number = setTimeout(() => {
+              if (!settled) {
+                settled = true;
+                logWarn('[r1039] generic-first timeout, fallback sniff');
+                resolve(null);
+              }
+            }, 300000); // r1049 图集抓完一次性全出
+            for (const ep of genericEps) {
+              ServerParseFallback.tryResolve(url, 'generic', ep)
+                .then((r: ShareParseResult | null) => {
+                  if (settled) {
+                    return;
+                  }
+                  if (r !== null && r.candidates.length > 0) {
+                    settled = true;
+                    clearTimeout(timer);
+                    logInfo(`[r1039] generic-first win lane=${ep.name} ` +
+                      `candidates=${r.candidates.length}`);
+                    resolve(r);
+                    return;
+                  }
+                  done++;
+                  if (done >= genericEps.length) {
+                    settled = true;
+                    clearTimeout(timer);
+                    logWarn('[r1039] generic-first all failed, fallback sniff');
+                    resolve(null);
+                  }
+                }, () => {
+                  if (settled) {
+                    return;
+                  }
+                  done++;
+                  if (done >= genericEps.length) {
+                    settled = true;
+                    clearTimeout(timer);
+                    resolve(null);
+                  }
+                });
+            }
+          });
+        if (generation !== this.qualityGeneration || !this.showEditor) {
+          return;
+        }
+        if (genericWin !== null) {
+          genericWin.sourceUrl = url;
+          this.shareResult = genericWin;
+          this.releaseQualityBusy(generation);
+          if (this.showEditor) {
+            this.closeEditor();
+            setTimeout(() => { this.openShareResult(); }, 350);
+          } else {
+            this.openShareResult();
+          }
+          return;
+        }
       }
       promptAction.showToast({ message: '正在解析页面画质…' });
       let result: PageMediaResult | null = null;
@@ -4508,8 +4668,8 @@ export struct HomeTab {
         return false;
       }
       if (!ShareParser.youtubeLoginPresent()) {
-        logLoginHint(LOGIN_HINT_YOUTUBE_AGE);
-        promptAction.showToast({ message: LOGIN_HINT_YOUTUBE_AGE });
+        logLoginHint(loginHintText('youtubeAge'));
+        promptAction.showToast({ message: loginHintText('youtubeAge') });
         return false;
       }
       if (this.ytRecordStarting) {
@@ -4538,7 +4698,7 @@ export struct HomeTab {
     return ShareCandidateDispatcher.shareDownloadAllIndices(r);
   }
 
-  /** r751：同步派发全部默认候选（快照去重+三态汇总在派发器） */
+  /** r751：同步派发全部默认候选（三态汇总在派发器） */
   private dispatchAllShareCandidates(r: ShareParseResult): boolean[] {
     // r759：录制选档「全部下载」只录最高档（默认选中档）
     if (r.candidates.length > 0 && r.candidates[0].recordQuality > 0) {
@@ -5542,6 +5702,7 @@ export struct HomeTab {
               .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
           }
         }.layoutWeight(1).justifyContent(FlexAlign.Center)
+          .alignItems(HorizontalAlign.Start)
         // 右侧：多选模式为选择圆圈（选中蓝 ✓ / 未选空心圆），点卡片即切换；
         // 普通模式下未完成任务保留暂停/继续按钮，已完成不显示任何徽标
         if (this.multiSelect) {

@@ -19,6 +19,7 @@ import { parseFilterSourcesTask } from './FilterSourceWorker';
 import { yieldToFrame } from '../utils/YieldFrame';
 import { logInfo, logWarn } from '../utils/Logger';
 import { UiActivity } from '../utils/UiActivity';
+import { CloudConfig } from './CloudConfig';
 
 const PREFS_NAME = 'onedm_lite_filter_sources';
 
@@ -301,7 +302,10 @@ export class FilterSourceStore {
         // 593修复第3批C：sources 与 seeded 必须同批落盘——旧口径只写
         // seeded，重启后预置源全丢且不再初始化；sources 键缺失的存量
         // （旧版已中招）同样在此补种，用户主动删空（键为 '[]'）不重种。
-        sources = SEED_FILTER_SOURCES.map((x: FilterSource): FilterSource => new FilterSource(x.url, x.name));
+        const cloudFilters = CloudConfig.get().filterSources;
+        sources = cloudFilters.length > 0 ?
+          cloudFilters.map((x): FilterSource => new FilterSource(x.url, x.title)) :
+          SEED_FILTER_SOURCES.map((x: FilterSource): FilterSource => new FilterSource(x.url, x.name));
         await prefs.put('sources', JSON.stringify(sources));
         await prefs.put('seeded', true);
         await prefs.flush();

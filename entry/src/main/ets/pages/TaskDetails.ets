@@ -16,7 +16,7 @@ import { MediaHelper, PublicExportResult } from '../services/MediaHelper';
 import { MediaConverter } from '../services/MediaConverter';
 import { TempDirs } from '../services/TempDirs';
 import { Theme } from '../services/Theme';
-import { DownloadTaskInfo, ProgressEvent, TaskStatus, audioStageText, stageHlsPercent } from '../models/DownloadTask';
+import { DownloadTaskInfo, DisplayTotal, ProgressEvent, TaskStatus, audioStageText, displayTotalOf, stageHlsPercent } from '../models/DownloadTask';
 import { formatSize, maskUrlPassword } from '../utils/UrlUtils';
 import { logInfo, logWarn } from '../utils/Logger';
 import { RegrabHost, RegrabResult, RegrabFn } from '../components/RegrabHost';
@@ -447,12 +447,41 @@ export struct TaskDetails {
     return `${s}秒`;
   }
 
+  /** r1041：详情总大小与卡面/通知同口径 */
+  private displayTotal(): DisplayTotal {
+    const task: DownloadTaskInfo | null = this.task;
+    if (!task) {
+      return new DisplayTotal();
+    }
+    const prog = HlsDownloader.getInstance().getSegmentProgress(task.id);
+    const totalSegs: number = prog && prog.total > 0
+      ? prog.total : task.hlsTotalSegments;
+    return displayTotalOf(task, this.displayDownloadedBytes(), totalSegs);
+  }
+
+  private fileSizeText(): string {
+    const task: DownloadTaskInfo | null = this.task;
+    if (!task) {
+      return '待确认';
+    }
+    if (task.isLiveRecording) {
+      return '录制中';
+    }
+    const total: DisplayTotal = this.displayTotal();
+    if (total.bytes > 0) {
+      return `${total.estimated ? '约 ' : ''}${formatSize(total.bytes)}`;
+    }
+    return task.status === TaskStatus.COMPLETED ? '未知' : '待确认';
+  }
+
   private etaText(): string {
     const task: DownloadTaskInfo | null = this.task;
-    if (!task || task.status !== TaskStatus.DOWNLOADING || task.speed <= 0 || task.totalSize <= 0) {
+    const total: DisplayTotal = this.displayTotal();
+    if (!task || task.status !== TaskStatus.DOWNLOADING || task.speed <= 0 ||
+      total.bytes <= 0) {
       return '—';
     }
-    const remain: number = task.totalSize - task.downloadedSize;
+    const remain: number = total.bytes - this.displayDownloadedBytes();
     return remain > 0 ? this.formatEta(remain / task.speed) : '—';
   }
 
@@ -1349,7 +1378,7 @@ export struct TaskDetails {
               }.width('100%').padding({ top: 13, bottom: 13 })
               Row({ space: 8 }) {
                 Text('文件大小').fontSize(16).fontColor(Theme.text()).layoutWeight(1)
-                Text(this.task!.totalSize > 0 ? formatSize(this.task!.totalSize) : '未知').fontSize(16).fontColor(Theme.muted())
+                Text(this.fileSizeText()).fontSize(16).fontColor(Theme.muted())
               }.width('100%').padding({ top: 13, bottom: 13 })
               Row({ space: 8 }) {
                 Text('已下载').fontSize(16).fontColor(Theme.text()).layoutWeight(1)

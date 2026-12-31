@@ -9,33 +9,27 @@
  * - dispatchAllShareCandidates：同步派发（弹窗立即关窗），返回每个
  *   候选是否已派发的标记数组；后台汇总 toast 按 added / skipped /
  *   failed 三态计数，失败个数也带出（不再只报成功数）。
- * - runAllShareCandidates：一批候选共用一份去重快照并发建任务
- *   （快照只取一次，避免逐个候选重复扫任务表与公共目录）。
+ * - runAllShareCandidates：一批候选并发建任务。
  * - downloadShareCandidate：单个候选建任务，返回三态
  *   'added' | 'skipped' | 'failed'。
  *
- * 去重口径（r334）：已完成任务里若有一条与候选「同一个文件」——同
- * 目录、主名相同（两边都去掉引擎唯一化的 " (n)" 后缀再比）、扩展名
- * 相同，或图片候选 .webp 已被转码成同主名 .jpg——且文件还在磁盘
- * 上，就跳过建任务，不再堆重复条目与 " (n)" 副本。只认已完成任务；
- * 判定本身出错不拦下载，照常建任务（引擎唯一化兜底不会写坏）。
+ * 去重口径（r1023 改定，推翻 r334）：已完成同名历史不再挡新建——
+ * 同名文件更新版本后重新下载须能下，不必先清历史；同名落盘由引擎
+ * uniquePathFor 自动加 " (n)" 序号。同址进行中/排队/暂停任务仍由
+ * 引擎入队去重返回既有任务，防双击/同批重复建。
  *
  * 抖音背景音乐 / 纯音频候选直接跳过（不建任务）：解析侧偶尔把 BGM
  * 混进候选，下载它只会多一个没用的音频文件；跳过计入 skipped，
- * 汇总 toast 里以「已存在跳过」带出，日志单独一行可查。
+ * 汇总 toast 里以「已跳过」带出，日志单独一行可查。
  *
- * 实况照片（liveVideoUrl 非空）：图片建任务后把同名 .mp4 一并派发
- * （同样去重），视频派发独立兜底，失败只记日志，返回值与计数始终
- * 只认图片候选。
+ * 实况照片（liveVideoUrl 非空）：图片建任务后把同名 .mp4 一并派发，
+ * 视频派发独立兜底，失败只记日志，返回值与计数始终只认图片候选。
  */
 import promptAction from '@ohos.promptAction';
-import fs from '@ohos.file.fs';
 import common from '@ohos.app.ability.common';
 import { DownloadEngine } from './DownloadEngine';
-import { MediaHelper } from './MediaHelper';
-import { PublicDownloadDir } from './PublicDownloadDir';
 import { ShareParser, ShareCandidate, ShareParseResult } from './ShareParser';
-import { TaskStatus, DownloadTaskInfo } from '../models/DownloadTask';
+import { DownloadTaskInfo } from '../models/DownloadTask';
 import { sanitizeFileName, hostnameOf } from '../utils/UrlUtils';
 import { logInfo, logWarn } from '../utils/Logger';
 import { ServerParseFallback } from './ServerParseFallback';
@@ -49,80 +43,12 @@ function spNameStemExt(name: string): string[] {
   return [name, ''];
 }
 
-/** 字符串是否全为数字（且非空） */
-function spAllDigits(s: string): boolean {
-  if (s.length === 0) {
-    return false;
-  }
-  for (let i: number = 0; i < s.length; i++) {
-    const ch: string = s.charAt(i);
-    if (ch < '0' || ch > '9') {
-      return false;
-    }
-  }
-  return true;
-}
-
-/** 去掉引擎同名唯一化加在主名结尾的 " (n)"，让重复解析能与上一代任务对上号 */
-function spStripDupSuffix(stem: string): string {
-  if (!stem.endsWith(')')) {
-    return stem;
-  }
-  const open: number = stem.lastIndexOf(' (');
-  if (open <= 0) {
-    return stem;
-  }
-  const digits: string = stem.substring(open + 2, stem.length - 1);
-  return spAllDigits(digits) ? stem.substring(0, open) : stem;
-}
-
 /**
- * 去重判定（纯函数，任务表与磁盘存在性由调用方注入）：命中已完成
- * 且文件还在的同文件任务时返回其路径，否则返回 ''。
- */
-function spShareDupPath(dir: string, candName: string, candKind: string,
-  taskPaths: string[], taskDone: boolean[], exists: (p: string) => boolean): string {
-  if (dir.length === 0 || candName.length === 0) {
-    return '';
-  }
-  const candParts: string[] = spNameStemExt(candName);
-  const candStem: string = spStripDupSuffix(candParts[0]);
-  const candExt: string = candParts[1];
-  for (let i: number = 0; i < taskPaths.length && i < taskDone.length; i++) {
-    if (!taskDone[i]) {
-      continue;
-    }
-    const p: string = taskPaths[i];
-    const slash: number = p.lastIndexOf('/');
-    if (slash < 0 || p.substring(0, slash) !== dir) {
-      continue;
-    }
-    const haveParts: string[] = spNameStemExt(p.substring(slash + 1));
-    if (spStripDupSuffix(haveParts[0]) !== candStem) {
-      continue;
-    }
-    const extOk: boolean = haveParts[1] === candExt ||
-      (candKind === 'image' && candExt === '.webp' && haveParts[1] === '.jpg');
-    if (!extOk) {
-      continue;
-    }
-    if (exists(p)) {
-      return p;
-    }
-  }
-  return '';
-}
-
-/**
- * 一批候选共用的去重快照：解析结果 + 候选落点目录 + 任务表的文件
- * 路径 / 是否已完成（同序同长）。dir 为空表示快照获取失败，去重
- * 判定恒不命中、照常建任务。
+ * 派发上下文（r1023 起不再带去重快照：已完成同名历史不挡新建，
+ * 见文件头；保留类型与创建入口，调用方口径不变）。
  */
 export interface ShareDownloadSnapshot {
   result: ShareParseResult;
-  dir: string;
-  paths: string[];
-  dones: boolean[];
 }
 
 export class ShareCandidateDispatcher {
@@ -194,32 +120,11 @@ export class ShareCandidateDispatcher {
     return picked;
   }
 
-  /**
-   * 取一批候选共用的去重快照：与 addTask 同序先确立公共目录（静默
-   * 无弹窗），再按引擎同源的目录口径算候选落点目录，并抄一份任务
-   * 表路径 / 完成标记。获取失败不抛错：dir 置空、落一行日志，调用
-   * 方照常建任务（只是不去重）。
-   */
+  /** 建派发上下文（r1023：不再扫任务表查重，见文件头） */
   static async createShareDownloadSnapshot(r: ShareParseResult,
     ctx: common.UIAbilityContext): Promise<ShareDownloadSnapshot> {
-    const snapshot: ShareDownloadSnapshot = {
-      result: r,
-      dir: '',
-      paths: [],
-      dones: []
-    };
-    try {
-      await PublicDownloadDir.ensurePublicDirPath(ctx);
-      snapshot.dir = MediaHelper.downloadDirForDownload(ctx);
-      for (const t of DownloadEngine.getInstance().getAllTasks()) {
-        snapshot.paths.push(t.filePath);
-        snapshot.dones.push(t.status === TaskStatus.COMPLETED);
-      }
-    } catch (e) {
-      snapshot.dir = '';
-      logWarn(`分享候选去重快照获取失败，继续建任务: ${(e as Error).message}`);
-    }
-    return snapshot;
+    void ctx;
+    return { result: r };
   }
 
   /**
@@ -259,12 +164,12 @@ export class ShareCandidateDispatcher {
           }
         }
         if (skipCount > 0) {
-          logInfo(`ShareParse 已存在跳过 n=${skipCount} total=${indices.length}`);
+          logInfo(`ShareParse 已跳过 n=${skipCount} total=${indices.length}`);
         }
         if (failCount > 0) {
           if (okCount > 0 && skipCount > 0) {
             promptAction.showToast({
-              message: `已添加 ${okCount} 个下载，${skipCount} 个已存在跳过，${failCount} 个失败`
+              message: `已添加 ${okCount} 个下载，${skipCount} 个已跳过，${failCount} 个失败`
             });
           } else if (okCount > 0) {
             promptAction.showToast({
@@ -272,19 +177,19 @@ export class ShareCandidateDispatcher {
             });
           } else if (skipCount > 0) {
             promptAction.showToast({
-              message: `${skipCount} 个已存在跳过，${failCount} 个失败`
+              message: `${skipCount} 个已跳过，${failCount} 个失败`
             });
           } else {
             promptAction.showToast({ message: `${failCount} 个下载添加失败` });
           }
         } else if (okCount > 0 && skipCount > 0) {
           promptAction.showToast({
-            message: `已添加 ${okCount} 个下载，${skipCount} 个已存在跳过`
+            message: `已添加 ${okCount} 个下载，${skipCount} 个已跳过`
           });
         } else if (okCount > 0) {
           promptAction.showToast({ message: `已添加 ${okCount} 个下载` });
         } else if (skipCount > 0) {
-          promptAction.showToast({ message: '全部已存在，未重复下载' });
+          promptAction.showToast({ message: '全部已跳过' });
         }
       }).catch(() => {
         // runAllShareCandidates 内部已兜底成败，不会走到这里
@@ -293,8 +198,8 @@ export class ShareCandidateDispatcher {
   }
 
   /**
-   * 一批候选并发建任务：共用一份去重快照，每个候选 quiet 派发，
-   * 返回与 indices 同序的三态结果。快照初始化本身抛错时整批记
+   * 一批候选并发建任务：每个候选 quiet 派发，
+   * 返回与 indices 同序的三态结果。上下文初始化本身抛错时整批记
    * failed（不逐项弹 toast，汇总在 dispatch 层）。
    */
   static async runAllShareCandidates(r: ShareParseResult, indices: number[],
@@ -333,6 +238,7 @@ export class ShareCandidateDispatcher {
     if (index < 0 || index >= r.candidates.length) {
       return 'failed';
     }
+    void snapshot;
     const c: ShareCandidate = r.candidates[index];
     // r759：录制选档候选不走直链下载（派发层拦截开录），误入直接跳过防建空任务
     if (c.recordQuality > 0) {
@@ -355,65 +261,79 @@ export class ShareCandidateDispatcher {
         `headers=${c.headers.indexOf('Windows') >= 0 ? 'desktop-ua' : (c.headers.length > 0 ? 'custom' : 'none')} ` +
         `refererHost=${hostnameOf(c.referer)} size=${c.sizeBytes}${c.sizeEstimated ? '~' : ''}`);
     }
-    const fileExists = (p: string): boolean => {
-      try {
-        return fs.accessSync(p);
-      } catch (e) {
-        logWarn(`分享候选查重文件访问异常: ${(e as Error).message}`);
-        return false;
-      }
-    };
-    const dir: string = snapshot.dir;
-    const paths: string[] = snapshot.paths;
-    const dones: boolean[] = snapshot.dones;
     let outcome: string = 'failed';
     let failMsg: string = '';
-    let imageDup: boolean = false;
     try {
-      imageDup = spShareDupPath(dir, sanitizeFileName(c.fileName), c.kind,
-        paths, dones, fileExists).length > 0;
-    } catch (e) {
-      // 去重判定出错不拦下载，照常建任务
-      logWarn(`分享候选查重异常，继续建任务 file=${c.fileName}: ${(e as Error).message}`);
-    }
-    if (imageDup) {
-      outcome = 'skipped';
-    } else {
-      try {
-        // r753：透传解析已知大小（扣掉分离音频轨）——googlevideo 探测被
-        // 403 时引擎靠它切 Range 分段，不再整段 GET 撞 403。
-        // r787：估算大小不冒充任务总大小透传（推特/YouTube 码率估算
-        // 等，GPT 审 P1：估算不得决定 Range 切段边界）；弹窗实测写回/
-        // 解析精确 contentLength 正常透传，引擎探测失败时兜底总大小。
-        // googlevideo 无 clen/精确值时引擎改 Range 探测取真实总长。
-        const knownSize: number = !c.sizeEstimated
-          ? Math.max(0, c.sizeBytes - c.audioSizeBytes) : 0;
-        // r958：下载中转（设置开启+200MB 内才走，默认直连）
-        const relayUrl: string = c.liveStream ? '' :
-          ServerParseFallback.relayUrlFor(c.url, c.sizeBytes, c.referer);
-        if (relayUrl.length > 0) {
-          logInfo(`[r958] relay download file=${c.fileName} size=${c.sizeBytes}`);
-        }
-        const task: DownloadTaskInfo = await DownloadEngine.getInstance().addTask(
-          relayUrl.length > 0 ? relayUrl : c.url, c.fileName,
-          c.referer, c.cookies,
-          relayUrl.length > 0 ? ServerParseFallback.relayHeaders(c.headers) :
-            (c.headers.length > 0 ? c.headers : undefined),
-          undefined, undefined, undefined, ctx, c.audioUrl,
-          undefined, undefined, undefined, knownSize > 0 ? knownSize : undefined);
-        task.traceId = r.traceId; // r925 观测串联（运行时字段）
-        if (r.traceId.length > 0) {
-          logInfo(`[r925] douyin trace=${r.traceId} stage=task-created idx=${index} task=${task.id}`);
-        }
-        DownloadEngine.getInstance().startTask(task.id).catch((e: Error) => {
-          logWarn(`下载失败: ${e.message}`);
-        });
-        outcome = 'added';
-      } catch (e) {
-        failMsg = (e as Error).message;
-        logWarn(`新建下载失败: ${failMsg}`);
-        outcome = 'failed';
+      // r753：透传解析已知大小（扣掉分离音频轨）——googlevideo 探测被
+      // 403 时引擎靠它切 Range 分段，不再整段 GET 撞 403。
+      // r787：估算大小不冒充任务总大小透传（推特/YouTube 码率估算
+      // 等，GPT 审 P1：估算不得决定 Range 切段边界）；弹窗实测写回/
+      // 解析精确 contentLength 正常透传，引擎探测失败时兜底总大小。
+      // googlevideo 无 clen/精确值时引擎改 Range 探测取真实总长。
+      const knownSize: number = !c.sizeEstimated
+        ? Math.max(0, c.sizeBytes - c.audioSizeBytes) : 0;
+      // r1041：HLS 估算大小透传标约（引擎仅 HLS 写入 totalSize，
+      // 不进直链切段）；通用站 HLS 标记透传走香港机分片中转
+      const estimatedSize: number = c.sizeEstimated
+        ? Math.max(0, c.sizeBytes - c.audioSizeBytes) : 0;
+      // r958：下载中转（设置开启+200MB 内才走，默认直连）
+      const relayUrl: string = c.liveStream ? '' :
+        ServerParseFallback.relayUrlFor(c.url, c.sizeBytes, c.referer);
+      if (relayUrl.length > 0) {
+        logInfo(`[r958] relay download file=${c.fileName} size=${c.sizeBytes}`);
       }
+      // r1044 云端合并优先：分离流 mp4 走 Ready /merge（服务器下
+      // 两轨合并好传手机）；失败由引擎自动切本地合并回落。
+      const mergeUrl: string = (!c.liveStream && c.kind === 'video' &&
+        c.fileName.toLowerCase().endsWith('.mp4')) ?
+        ServerParseFallback.cloudMergeUrl(c.url, c.audioUrl, c.referer,
+          c.sizeBytes) : '';
+      if (mergeUrl.length > 0) {
+        logInfo(`[r1044] 云端合并优先 file=${c.fileName} size=${c.sizeBytes}`);
+      }
+      // r1046：cobalt 备胎隧道候选（Ready /cobalt/ 代理）须带令牌头；
+      // r1050：红果单集候选（Ready /hongguo-ep 解密缓存）同口径
+      const cobaltTunnel: boolean =
+        c.url.startsWith('https://38-225-101-59.sslip.io/cobalt/') ||
+        c.url.startsWith('https://38-225-101-59.sslip.io/hongguo-ep?');
+      if (cobaltTunnel) {
+        logInfo(`[r1046] cobalt备胎隧道 file=${c.fileName}`);
+      }
+      const task: DownloadTaskInfo = await DownloadEngine.getInstance().addTask(
+        mergeUrl.length > 0 ? mergeUrl :
+          (relayUrl.length > 0 ? relayUrl : c.url), c.fileName,
+        c.referer, c.cookies,
+        (mergeUrl.length > 0 || relayUrl.length > 0 || cobaltTunnel) ?
+          ServerParseFallback.relayHeaders(c.headers) :
+          (c.headers.length > 0 ? c.headers : undefined),
+        undefined, undefined, undefined, ctx,
+        mergeUrl.length > 0 ? '' : c.audioUrl,
+        undefined, undefined, undefined,
+        mergeUrl.length > 0 ? undefined :
+          (knownSize > 0 ? knownSize : undefined),
+        mergeUrl.length > 0 ?
+          (c.sizeBytes > 0 ? c.sizeBytes : undefined) :
+          (estimatedSize > 0 ? estimatedSize : undefined),
+        c.genericHlsRelay ? true : undefined);
+      task.traceId = r.traceId; // r925 观测串联（运行时字段）
+      // r1037：YouTube 中转任务把源链接落库（webPageSourceUrl 列），
+      // 中转断流换台时靠它重新解析拿新台直链，从已落盘偏移续传
+      if (c.url.indexOf('/relay?u=') >= 0 && r.sourceUrl.length > 0 &&
+        (hostnameOf(r.sourceUrl).endsWith('youtube.com') ||
+          hostnameOf(r.sourceUrl) === 'youtu.be')) {
+        task.webPageSourceUrl = r.sourceUrl;
+      }
+      if (r.traceId.length > 0) {
+        logInfo(`[r925] douyin trace=${r.traceId} stage=task-created idx=${index} task=${task.id}`);
+      }
+      DownloadEngine.getInstance().startTask(task.id).catch((e: Error) => {
+        logWarn(`下载失败: ${e.message}`);
+      });
+      outcome = 'added';
+    } catch (e) {
+      failMsg = (e as Error).message;
+      logWarn(`新建下载失败: ${failMsg}`);
+      outcome = 'failed';
     }
     // 实况照片的视频一并派发（与图片同主名、扩展名换 .mp4）；独立
     // 兜底，失败只记日志，绝不改变图片候选的结果与返回值
@@ -422,35 +342,25 @@ export class ShareCandidateDispatcher {
       try {
         const videoFileName: string =
           `${spNameStemExt(sanitizeFileName(c.fileName))[0]}.mp4`;
-        let videoDup: boolean = false;
-        try {
-          videoDup = spShareDupPath(dir, videoFileName, 'video',
-            paths, dones, fileExists).length > 0;
-        } catch (e) {
-          logWarn(`实况视频查重异常，继续建任务 file=${videoFileName}: ` +
-            `${(e as Error).message}`);
+        const vtask: DownloadTaskInfo = await DownloadEngine.getInstance().addTask(c.liveVideoUrl,
+          videoFileName, c.referer, undefined,
+          c.headers.length > 0 ? c.headers : undefined,
+          undefined, undefined, undefined, ctx);
+        vtask.traceId = r.traceId; // r925
+        logInfo(`实况视频一并下载: ${videoFileName}`);
+        if (r.traceId.length > 0) {
+          logInfo(`[r925] douyin trace=${r.traceId} stage=task-created idx=${index} live=1 task=${vtask.id} host=${hostnameOf(c.liveVideoUrl)}`);
         }
-        if (!videoDup) {
-          const vtask: DownloadTaskInfo = await DownloadEngine.getInstance().addTask(c.liveVideoUrl,
-            videoFileName, c.referer, undefined,
-            c.headers.length > 0 ? c.headers : undefined,
-            undefined, undefined, undefined, ctx);
-          vtask.traceId = r.traceId; // r925
-          logInfo(`实况视频一并下载: ${videoFileName}`);
-          if (r.traceId.length > 0) {
-            logInfo(`[r925] douyin trace=${r.traceId} stage=task-created idx=${index} live=1 task=${vtask.id} host=${hostnameOf(c.liveVideoUrl)}`);
-          }
-          DownloadEngine.getInstance().startTask(vtask.id).catch((e: Error) => {
-            logWarn(`下载失败: ${e.message}`);
-          });
-          videoAdded = true;
-        }
+        DownloadEngine.getInstance().startTask(vtask.id).catch((e: Error) => {
+          logWarn(`下载失败: ${e.message}`);
+        });
+        videoAdded = true;
       } catch (e) {
         logWarn(`实况视频一并下载失败: ${(e as Error).message}`);
       }
     }
     // toast 汇总：失败沿原路径口径（不受 quiet 影响）；其余仅单项
-    // 派发时弹——图片已添加、或图片已存在但实况视频新加了，都报
+    // 派发时弹——图片已添加、或实况视频新加了，都报
     // 「已添加下载」
     if (outcome === 'failed') {
       promptAction.showToast({ message: `新建下载失败: ${failMsg}` });
@@ -458,7 +368,7 @@ export class ShareCandidateDispatcher {
       if (outcome === 'added' || videoAdded) {
         promptAction.showToast({ message: '已添加下载' });
       } else {
-        promptAction.showToast({ message: '已存在，未重复下载' });
+        promptAction.showToast({ message: '已跳过' });
       }
     }
     if (r.traceId.length > 0) {

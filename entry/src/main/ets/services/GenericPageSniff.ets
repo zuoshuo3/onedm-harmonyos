@@ -14,6 +14,7 @@ import { hostnameOf } from '../utils/UrlUtils';
 import { SettingsStore } from './SettingsStore';
 import { SiteSettings, SiteSettingsStore } from './SiteSettingsStore';
 import { SniffHost } from './SniffHost';
+import { CloudConfig } from './CloudConfig';
 
 /** 播放请求钩子收集到的一条流候选（宽度/高度/码率未知为 0）。 */
 export class GenericPageSniffCandidate {
@@ -2591,7 +2592,8 @@ export class GenericPageSniff {
         const rawUrls: Object[] = obj['urls'] as Object[];
         for (let i: number = 0; i < rawUrls.length; i++) {
           const item: Object = rawUrls[i];
-          if (typeof item === 'string' && (item as string).length > 0) {
+          if (typeof item === 'string' && (item as string).length > 0 &&
+              !CloudConfig.candidateRejected(item as string)) {
             urls.push(item as string);
           }
         }

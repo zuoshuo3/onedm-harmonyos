@@ -27,6 +27,7 @@ import { logInfo, logWarn } from '../utils/Logger';
 import { hostnameOf, hostMatchesSuffix, isSensitiveHeaderName } from '../utils/UrlUtils';
 import { writeTextFully } from '../utils/FsIo';
 import { SettingsStore } from './SettingsStore';
+import { CloudConfig, CloudConfigData, cloudToJson, emptyCloudConfig, parseCloudConfig } from './CloudConfig';
 
 /** 站点覆盖规则：按域名匹配，stripCsp 开主文档 CSP 剥离，extraHeaders 合并入
  * 下载请求头快照（不覆盖已有头、永不覆盖 Cookie），customJs 页面加载后 IIFE 执行 */
@@ -76,6 +77,46 @@ export interface SniffSiteParser {
 }
 
 /** 嗅探规则表（与 sniff-rules.json 一一对应） */
+/** r1019：下载请求头云端规则——按目标域名对齐身份头，改图床规则
+ * 只改云端递增 version，不用更新软件。stripHeaders 支持 sec-fetch-* 前缀；
+ * image/videoHeaders 按 videoHostContains/videoUrlRegex 判视频后叠加；
+ * defaultReferer 仅在原请求无 Referer 时补；sameSiteHosts 命中时
+ * Sec-Fetch-Site 用 sameSiteValue，否则 secFetchSite。 */
+export interface DownloadHeaderVariant {
+  matchQueryParam: string;
+  matchValues: string[];
+  matchExistingUaContains: string;
+  stripHeaders: string[];
+  headers: Record<string, string>;
+  uaOnlyIfMissing: boolean;
+  forceReferer: string;
+  forceOrigin: string;
+}
+
+export interface DownloadHeaderRule {
+  name: string;
+  hostPatterns: string[];
+  stripHeaders: string[];
+  headers: Record<string, string>;
+  imageHeaders: Record<string, string>;
+  videoHeaders: Record<string, string>;
+  videoHostContains: string[];
+  videoUrlRegex: string;
+  defaultReferer: string;
+  sameSiteHosts: string[];
+  secFetchSite: string;
+  sameSiteValue: string;
+  variants: DownloadHeaderVariant[];
+}
+
+/** r1067：引擎提示——规则明确标 utls 的域名分片直走 uTLS 直拉级，
+ * 跳过 Aria2/原生试探（surrit 类指纹门每任务先锤约 12 秒全 403）。
+ * 只认白名单引擎值，未知值整包校验失败沿用本地规则。 */
+export interface EngineHint {
+  hostPatterns: string[];
+  engine: string;
+}
+
 export interface SniffRules {
   version: number;
   mediaExtensions: string[];
@@ -85,6 +126,14 @@ export interface SniffRules {
   minMainVideoDurationSec: number;
   siteOverrides: SniffSiteOverride[];
   siteParsers: SniffSiteParser[];
+  downloadHeaderRules: DownloadHeaderRule[];
+  engineHints: EngineHint[];
+  // 规则包是否带 downloadHeaderRules 字段（旧 v11 无此字段时 App 用内置兜底；
+  // 带字段但为空数组 = 云端明确停用，不再兜底）
+  hasDownloadHeaderRules: boolean;
+  // r1021：云端配置十项（cloud 字段）；旧包无字段时各处内置兜底
+  cloud: CloudConfigData;
+  hasCloud: boolean;
 }
 
 /** 远程规则源（可改）：主源 GitHub raw，镜像 jsDelivr 国内可达 */
@@ -134,7 +183,13 @@ const FALLBACK_RULES: SniffRules = {
     '/ads/', 'adserver', 'doubleclick', 'googlesyndication'],
   minMainVideoDurationSec: 15,
   siteOverrides: [],
-  siteParsers: []
+  siteParsers: [],
+  downloadHeaderRules: [],
+  // r1067：兜底规则带 surrit 标记，规则未拉到时也不先锤 Aria2/原生
+  engineHints: [{ hostPatterns: ['c.surrit.com', '*.surrit.com'], engine: 'utls' }],
+  hasDownloadHeaderRules: false,
+  cloud: emptyCloudConfig(),
+  hasCloud: false
 };
 
 interface SniffFetchResult {
@@ -191,7 +246,8 @@ export class SniffRuleManager {
     }
     // 后台热更新延迟启动，不抢首帧/启动关键路径；r892 节流：
     // 6 小时内成功检查过直接跳过，不再每次冷启动双源拉取
-    if (this.remoteCheckedRecently()) {
+    CloudConfig.setCurrent(this.rules.cloud);
+    if (this.rules.hasDownloadHeaderRules && this.rules.hasCloud && this.remoteCheckedRecently()) {
       logInfo('嗅探规则 6 小时内已检查，跳过远程拉取');
       return;
     }
@@ -273,6 +329,42 @@ export class SniffRuleManager {
     return out;
   }
 
+  /** r1019：按下载目标 URL 匹配下载请求头规则（首条命中） */
+  matchDownloadHeaderRule(url: string): DownloadHeaderRule | null {
+    const host: string = SniffRuleManager.hostOf(url);
+    if (host.length === 0) {
+      return null;
+    }
+    for (const rule of this.rules.downloadHeaderRules) {
+      for (const pat of rule.hostPatterns) {
+        if (SniffRuleManager.hostMatches(host, pat.toLowerCase())) {
+          return rule;
+        }
+      }
+    }
+    return null;
+  }
+
+  /** r1067：按 URL 域名匹配引擎提示，命中回引擎名（现只 'utls'），未命中回 '' */
+  matchEngineHint(url: string): string {
+    const host: string = SniffRuleManager.hostOf(url);
+    if (host.length === 0) {
+      return '';
+    }
+    for (const hint of this.rules.engineHints) {
+      for (const pat of hint.hostPatterns) {
+        if (SniffRuleManager.hostMatches(host, pat.toLowerCase())) {
+          return hint.engine;
+        }
+      }
+    }
+    return '';
+  }
+
+  get hasDownloadHeaderRules(): boolean {
+    return this.rules.hasDownloadHeaderRules;
+  }
+
   /**
    * r955：解析未命中时强制刷新规则（10 分钟节流）——云端刚加的新站
    * 规则不用等 6 小时冷启动检查，粘贴链接当场拉到就能解析。
@@ -282,13 +374,10 @@ export class SniffRuleManager {
     if (this.remoteCheckedRecently(10 * 60 * 1000)) {
       return;
     }
-    const done: Promise<void> = this.refreshRemote();
-    await Promise.race([
-      done,
-      new Promise<void>((resolve: () => void) => {
-        setTimeout(resolve, 6000);
-      })
-    ]);
+    // r1040：本地已有规则不阻塞解析，后台更新下次生效；
+    // 通用站有 yt-dlp 车道兜底，不等三源拉完（原串行等约5秒）
+    logInfo('[r1040] 规则后台更新，不阻塞解析');
+    this.refreshRemote().catch((): void => {});
   }
 
   /**
@@ -475,11 +564,12 @@ export class SniffRuleManager {
                 (remote.version === this.rules.version &&
                   JSON.stringify(remote) === JSON.stringify(this.rules))) {
                 logInfo(`嗅探规则候选 v${remote.version} 不高于当前 v${this.rules.version}，忽略（源 ${result.source}）`);
-              } else if (!this.writeCacheSync(JSON.stringify(remote))) {
+              } else if (!this.writeCacheSync(SniffRuleManager.serializeForCache(remote))) {
                 // 先落沙箱再热切换：写失败不切换内存
                 logWarn('嗅探规则沙箱写入失败，本次不热切换');
               } else {
                 this.rules = remote;
+                CloudConfig.setCurrent(remote.cloud);
                 adopted = true;
                 logInfo(`嗅探规则热更新成功 v${remote.version}（先到先采用，源 ${result.source}，耗时 ${result.costMs}ms）`);
               }
@@ -755,11 +845,33 @@ export class SniffRuleManager {
       const siteOverrides: SniffSiteOverride[] | null =
         SniffRuleManager.parseOverrides(root['siteOverrides']);
       if (!siteOverrides) {
+        logWarn('嗅探规则校验失败段: siteOverrides');
         return null;
       }
       const siteParsers: SniffSiteParser[] | null =
         SniffRuleManager.parseSiteParsers(root['siteParsers']);
       if (!siteParsers) {
+        logWarn('嗅探规则校验失败段: siteParsers');
+        return null;
+      }
+      const hasDlRules: boolean = root['downloadHeaderRules'] !== undefined &&
+        root['downloadHeaderRules'] !== null;
+      const downloadHeaderRules: DownloadHeaderRule[] | null =
+        SniffRuleManager.parseDownloadHeaderRules(root['downloadHeaderRules']);
+      if (!downloadHeaderRules) {
+        logWarn('嗅探规则校验失败段: downloadHeaderRules');
+        return null;
+      }
+      const engineHints: EngineHint[] | null =
+        SniffRuleManager.parseEngineHints(root['engineHints']);
+      if (!engineHints) {
+        logWarn('嗅探规则校验失败段: engineHints');
+        return null;
+      }
+      const hasCloud: boolean = root['cloud'] !== undefined && root['cloud'] !== null;
+      const cloud: CloudConfigData | null = parseCloudConfig(root['cloud']);
+      if (!cloud) {
+        logWarn('嗅探规则校验失败段: cloud');
         return null;
       }
       const rules: SniffRules = {
@@ -770,7 +882,12 @@ export class SniffRuleManager {
         adBlockPatterns: adBlockPatterns,
         minMainVideoDurationSec: minDur as number,
         siteOverrides: siteOverrides,
-        siteParsers: siteParsers
+        siteParsers: siteParsers,
+        downloadHeaderRules: downloadHeaderRules,
+        engineHints: engineHints,
+        hasDownloadHeaderRules: hasDlRules,
+        cloud: cloud,
+        hasCloud: hasCloud
       };
       return rules;
     } catch (e) {
@@ -808,7 +925,62 @@ export class SniffRuleManager {
       }
       parser.fetchHeaders = kept;
     }
+    for (const rule of rules.downloadHeaderRules) {
+      rule.headers = SniffRuleManager.keepSafeHeaders(rule.headers);
+      rule.imageHeaders = SniffRuleManager.keepSafeHeaders(rule.imageHeaders);
+      rule.videoHeaders = SniffRuleManager.keepSafeHeaders(rule.videoHeaders);
+      for (const variant of rule.variants) {
+        variant.headers = SniffRuleManager.keepSafeHeaders(variant.headers);
+      }
+    }
     return rules;
+  }
+
+  /** 落缓存保持 has 语义：源包无 downloadHeaderRules 字段时写出也不带，
+   * 否则重启读缓存 has 翻转、内置兜底被误关（审查 P1-1） */
+  private static serializeForCache(rules: SniffRules): string {
+    const parsed: Record<string, Object> =
+      JSON.parse(JSON.stringify(rules)) as Record<string, Object>;
+    const copy: Record<string, Object> = {};
+    for (const k of Object.keys(parsed)) {
+      if (!rules.hasDownloadHeaderRules &&
+        (k === 'downloadHeaderRules' || k === 'hasDownloadHeaderRules')) {
+        continue;
+      }
+      if (k === 'hasCloud') {
+        continue;
+      }
+      if (k === 'cloud') {
+        if (rules.hasCloud) {
+          copy[k] = cloudToJson(rules.cloud);
+        }
+        continue;
+      }
+      copy[k] = parsed[k];
+    }
+    return JSON.stringify(copy);
+  }
+
+  private static keepSafeHeaders(src: Record<string, string>): Record<string, string> {
+    const kept: Record<string, string> = {};
+    for (const k of Object.keys(src)) {
+      const lower: string = k.trim().toLowerCase();
+      // 下载头规则允许 Referer/Origin/Sec-Fetch/Accept/UA 对齐，但永不下发凭据类
+      if (isSensitiveHeaderName(lower) || lower === 'host' || lower === 'range' ||
+        lower === 'if-range' || lower === 'content-length' ||
+        lower === 'connection' || lower === 'accept-encoding' ||
+        lower === 'proxy-connection' || lower === 'te' ||
+        lower === 'trailer' || lower === 'transfer-encoding' ||
+        lower === 'upgrade' || lower === 'cookie' || lower === 'cookie2' ||
+        lower === 'auth' || lower === 'apikey' || lower === 'x-apikey' ||
+        lower === 'api-key' || lower === 'x-api-key' || lower === 'session' ||
+        lower === 'jwt' || lower === 'bearer' || lower === 'set-cookie' ||
+        lower.startsWith('x-forwarded-') || lower === 'x-real-ip') {
+        continue;
+      }
+      kept[k] = src[k];
+    }
+    return kept;
   }
 
   /** extraHeaders 禁止项：凭据类 + 逐跳/长度/来源类头 */
@@ -821,6 +993,33 @@ export class SniffRuleManager {
       name === 'accept-encoding' || name === 'referer' || name === 'origin' ||
       name === 'proxy-connection' || name === 'te' || name === 'trailer' ||
       name === 'transfer-encoding' || name === 'upgrade';
+  }
+
+  /** r1067：引擎提示校验——旧包无字段回空表；引擎只许白名单 'utls'，
+   * hostPatterns 非空且条数/长度走 stringArray 上限，任一不过整包丢弃 */
+  private static parseEngineHints(value: Object): EngineHint[] | null {
+    if (value === undefined || value === null) {
+      return [];
+    }
+    if (!Array.isArray(value) || (value as Object[]).length > 100) {
+      return null;
+    }
+    const out: EngineHint[] = [];
+    for (const item of value as Object[]) {
+      const rec: Record<string, Object> | null = SniffRuleManager.asRecord(item);
+      if (!rec) {
+        return null;
+      }
+      const hostPatterns: string[] | null =
+        SniffRuleManager.stringArray(rec['hostPatterns']);
+      const engine: Object = rec['engine'];
+      if (!hostPatterns || hostPatterns.length === 0 ||
+        typeof engine !== 'string' || (engine as string) !== 'utls') {
+        return null;
+      }
+      out.push({ hostPatterns: hostPatterns, engine: engine as string });
+    }
+    return out;
   }
 
   /**
@@ -979,6 +1178,196 @@ export class SniffRuleManager {
         titleRegex: titleRegex,
         preferLocal: rec['preferLocal'] === true,
         resolveFirst: rec['resolveFirst'] === true, candidates: candidates
+      });
+    }
+    return out;
+  }
+
+  private static parseHeaderRecord(value: Object): Record<string, string> | null {
+    const out: Record<string, string> = {};
+    if (value === undefined || value === null) {
+      return out;
+    }
+    const rec: Record<string, Object> | null = SniffRuleManager.asRecord(value);
+    if (!rec || Object.keys(rec).length > 32) {
+      return null;
+    }
+    for (const k of Object.keys(rec)) {
+      const v: Object = rec[k];
+      if (!/^[A-Za-z0-9-]{1,64}$/.test(k) || typeof v !== 'string' ||
+        (v as string).length > 1024 || /[\r\n]/.test(v as string)) {
+        return null;
+      }
+      out[k] = v as string;
+    }
+    return out;
+  }
+
+  private static parseDownloadHeaderRules(value: Object): DownloadHeaderRule[] | null {
+    if (value === undefined || value === null) {
+      return [];
+    }
+    if (!Array.isArray(value) || (value as Object[]).length > 100) {
+      return null;
+    }
+    const out: DownloadHeaderRule[] = [];
+    for (const item of value as Object[]) {
+      const rec: Record<string, Object> | null = SniffRuleManager.asRecord(item);
+      if (!rec) {
+        return null;
+      }
+      const str = (key: string, maxLen: number): string | null => {
+        const v: Object = rec[key];
+        if (v === undefined || v === null) {
+          return '';
+        }
+        if (typeof v !== 'string' || (v as string).length > maxLen ||
+          /[\r\n]/.test(v as string)) {
+          return null;
+        }
+        return v as string;
+      };
+      const name: string | null = str('name', 64);
+      const videoUrlRegex: string | null = str('videoUrlRegex', MAX_REGEX_LEN);
+      const defaultReferer: string | null = str('defaultReferer', 1024);
+      const secFetchSite: string | null = str('secFetchSite', 32);
+      const sameSiteValue: string | null = str('sameSiteValue', 32);
+      const hostPatterns: string[] | null =
+        SniffRuleManager.stringArray(rec['hostPatterns']);
+      const stripHeaders: string[] | null =
+        rec['stripHeaders'] === undefined ? [] :
+          SniffRuleManager.stringArray(rec['stripHeaders']);
+      const videoHostContains: string[] | null =
+        rec['videoHostContains'] === undefined ? [] :
+          SniffRuleManager.stringArray(rec['videoHostContains']);
+      const sameSiteHosts: string[] | null =
+        rec['sameSiteHosts'] === undefined ? [] :
+          SniffRuleManager.stringArray(rec['sameSiteHosts']);
+      const headers: Record<string, string> | null =
+        SniffRuleManager.parseHeaderRecord(rec['headers']);
+      const imageHeaders: Record<string, string> | null =
+        SniffRuleManager.parseHeaderRecord(rec['imageHeaders']);
+      const videoHeaders: Record<string, string> | null =
+        SniffRuleManager.parseHeaderRecord(rec['videoHeaders']);
+      if (name === null || name.length === 0 || videoUrlRegex === null ||
+        defaultReferer === null || secFetchSite === null ||
+        sameSiteValue === null || !hostPatterns || hostPatterns.length === 0 ||
+        !stripHeaders || !videoHostContains || !sameSiteHosts ||
+        !headers || !imageHeaders || !videoHeaders) {
+        return null;
+      }
+      if (defaultReferer.length > 0 &&
+        !defaultReferer.toLowerCase().startsWith('https://')) {
+        return null;
+      }
+      try {
+        if (videoUrlRegex.length > 0) {
+          new RegExp(videoUrlRegex, 'i');
+        }
+      } catch (e) {
+        return null;
+      }
+      for (const pat of hostPatterns) {
+        const bare: string = pat.startsWith('*.') ? pat.substring(2) : pat;
+        if (bare.indexOf('.') < 0 || bare.length < 4) {
+          return null;
+        }
+      }
+      for (const sh of stripHeaders) {
+        const low: string = sh.trim().toLowerCase();
+        const allowed: boolean = low === 'origin' || low === 'accept' ||
+          low === 'referer' || low === 'user-agent' ||
+          low === 'accept-language' || low.startsWith('sec-fetch-') ||
+          low.startsWith('sec-ch-ua');
+        if (!allowed) {
+          return null;
+        }
+      }
+      const variants: DownloadHeaderVariant[] | null =
+        SniffRuleManager.parseDownloadHeaderVariants(rec['variants']);
+      if (!variants) {
+        return null;
+      }
+      out.push({
+        name: name, hostPatterns: hostPatterns, stripHeaders: stripHeaders,
+        headers: headers, imageHeaders: imageHeaders,
+        videoHeaders: videoHeaders, videoHostContains: videoHostContains,
+        videoUrlRegex: videoUrlRegex, defaultReferer: defaultReferer,
+        sameSiteHosts: sameSiteHosts, secFetchSite: secFetchSite,
+        sameSiteValue: sameSiteValue, variants: variants
+      });
+    }
+    return out;
+  }
+
+  private static parseDownloadHeaderVariants(value: Object):
+    DownloadHeaderVariant[] | null {
+    if (value === undefined || value === null) {
+      return [];
+    }
+    if (!Array.isArray(value) || (value as Object[]).length > 50) {
+      return null;
+    }
+    const out: DownloadHeaderVariant[] = [];
+    for (const item of value as Object[]) {
+      const rec: Record<string, Object> | null = SniffRuleManager.asRecord(item);
+      if (!rec) {
+        return null;
+      }
+      const str = (key: string, maxLen: number): string | null => {
+        const v: Object = rec[key];
+        if (v === undefined || v === null) {
+          return '';
+        }
+        if (typeof v !== 'string' || (v as string).length > maxLen ||
+          /[\r\n]/.test(v as string)) {
+          return null;
+        }
+        return v as string;
+      };
+      const matchQueryParam: string | null = str('matchQueryParam', 64);
+      const matchExistingUaContains: string | null =
+        str('matchExistingUaContains', 128);
+      const forceReferer: string | null = str('forceReferer', 1024);
+      const forceOrigin: string | null = str('forceOrigin', 1024);
+      const matchValues: string[] | null = rec['matchValues'] === undefined ?
+        [] : SniffRuleManager.stringArray(rec['matchValues']);
+      const stripHeaders: string[] | null = rec['stripHeaders'] === undefined ?
+        [] : SniffRuleManager.stringArray(rec['stripHeaders']);
+      const headers: Record<string, string> | null =
+        SniffRuleManager.parseHeaderRecord(rec['headers']);
+      const uaOnly: Object = rec['uaOnlyIfMissing'];
+      if (matchQueryParam === null ||
+        (matchQueryParam.length > 0 &&
+        !/^[A-Za-z0-9_-]{1,64}$/.test(matchQueryParam)) ||
+        matchExistingUaContains === null ||
+        forceReferer === null || forceOrigin === null || !matchValues ||
+        !stripHeaders || !headers ||
+        (uaOnly !== undefined && typeof uaOnly !== 'boolean')) {
+        return null;
+      }
+      if ((forceReferer.length > 0 &&
+        !forceReferer.toLowerCase().startsWith('https://')) ||
+        (forceOrigin.length > 0 &&
+        !forceOrigin.toLowerCase().startsWith('https://'))) {
+        return null;
+      }
+      for (const sh of stripHeaders) {
+        const low: string = sh.trim().toLowerCase();
+        const allowed: boolean = low === 'origin' || low === 'accept' ||
+          low === 'referer' || low === 'user-agent' ||
+          low === 'accept-language' || low.startsWith('sec-fetch-') ||
+          low.startsWith('sec-ch-ua');
+        if (!allowed) {
+          return null;
+        }
+      }
+      out.push({
+        matchQueryParam: matchQueryParam, matchValues: matchValues,
+        matchExistingUaContains: matchExistingUaContains,
+        stripHeaders: stripHeaders, headers: headers,
+        uaOnlyIfMissing: uaOnly === true, forceReferer: forceReferer,
+        forceOrigin: forceOrigin
       });
     }
     return out;

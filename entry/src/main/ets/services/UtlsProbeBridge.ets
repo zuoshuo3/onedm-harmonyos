@@ -33,8 +33,21 @@ export async function utlsFetchText(url: string, referer: string, cookie: string
  * 开头——通道自身失败不 reject，由调用方按文本判读。
  */
 export async function utlsFetchToFileText(url: string, referer: string, cookie: string,
-  ua: string, destPath: string): Promise<string> {
-  return utlsProbe.utlsFetchToFile(url, referer, cookie, ua, destPath);
+  ua: string, destPath: string, cancelKey: string = ''): Promise<string> {
+  return utlsProbe.utlsFetchToFile(url, referer, cookie, ua, destPath, cancelKey);
+}
+
+/**
+ * r1069：真断在途 uTLS 分片请求（暂停/取消/删除时调）——cancelKey 传
+ * 任务 id，只断该任务的在途请求，第二任务不受影响。返回被信号的请求
+ * 数；桥/libfetcher 不可用或旧版无此导出时回 0、不抛（暂停标志仍兜底）。
+ */
+export function utlsCancelFetch(cancelKey: string): number {
+  try {
+    return utlsProbe.utlsCancelFetch(cancelKey);
+  } catch (e) {
+    return 0;
+  }
 }
 
 /**

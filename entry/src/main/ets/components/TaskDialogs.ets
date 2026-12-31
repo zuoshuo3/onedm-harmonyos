@@ -125,7 +125,7 @@
  * 全部 MP4 变体，与 r501 内存探针同理），图片认 pbs.twimg.com/media
  * 走 orig 原图；收集范围优先圈在第一个 article（主推文）内，防回
  * 复区媒体混入。组装在 ShareParser.twitterWebResult。兜底也失败时
- * 用 TW_WEB_FAIL_MESSAGE 收尾（说明网页端也取不到），不退回泛化
+ * 用 tw_web_fail_message() 收尾（说明网页端也取不到），不退回泛化
  * 解析失败。抖音 / 小红书轨与 HTTP 首试逐字未动。
  * r507：修推特 Web 兜底的敏感拦截层处理（r506 真机定性）——gate=
  * sensitive 被探到，但全程没有 reveal clicked 行、poll#7 在 gate 还盖
@@ -201,9 +201,10 @@ import { SettingsStore, DEFAULT_USER_AGENT } from '../services/SettingsStore';
 import { PublicDownloadDir } from '../services/PublicDownloadDir';
 import { MediaHelper } from '../services/MediaHelper';
 import { logInfo, logWarn } from '../utils/Logger';
-import { LOGIN_HINT_TWITTER, LOGIN_HINT_YOUTUBE_AGE, logLoginHint } from '../utils/LoginHints';
+import { logLoginHint, loginHintText } from '../utils/LoginHints';
 import { buildFtpUri, formatSize, hostOf, sanitizeFileName } from '../utils/UrlUtils';
 import { ServerParseFallback } from '../services/ServerParseFallback';
+import { ParseProgress } from '../services/ParseProgress';
 import { PageMediaCandidate, PageMediaProbe } from '../services/PageMediaProbe';
 import { readFully, writeTextFully } from '../utils/FsIo';
 import { QualityOption, QualityProbe } from '../services/QualityProbe';
@@ -240,17 +241,17 @@ const XHS_WEB_FAIL_MESSAGE: string = '小红书解析失败：页面未给出可
  * 匿名通道不发数据的那类，网页端再取不到，原因只剩已删 / 上锁 / 需登录，
  * 如实写明，不退回泛化的「推特解析失败」。
  */
-const TW_WEB_FAIL_MESSAGE: string = `推特解析失败：该推文在网页端也取不到（可能已删除、账号受保护，或需要登录后查看）。${LOGIN_HINT_TWITTER}`;
+function tw_web_fail_message(): string { return `推特解析失败：该推文在网页端也取不到（可能已删除、账号受保护，或需要登录后查看）。${loginHintText('twitter')}`; }
 /** r507：12 秒上限时敏感拦截层还盖着的专用失败文案（gate 在场不交付占位图，按拦截层定性收尾） */
-const TW_WEB_GATE_SENSITIVE_MESSAGE: string = `推特解析失败：该推文为敏感/年龄限制内容，未能提取到有效媒体。${LOGIN_HINT_TWITTER}（已登录请确认账号已开启敏感内容显示）`;
+function tw_web_gate_sensitive_message(): string { return `推特解析失败：该推文为敏感/年龄限制内容，未能提取到有效媒体。${loginHintText('twitter')}（已登录请确认账号已开启敏感内容显示）`; }
 /** r507：12 秒上限时登录墙还挡着的专用失败文案 */
-const TW_WEB_GATE_LOGIN_MESSAGE: string = `推特解析失败：该推文需要登录 X 后查看，网页端被登录墙挡住。${LOGIN_HINT_TWITTER}`;
+function tw_web_gate_login_message(): string { return `推特解析失败：该推文需要登录 X 后查看，网页端被登录墙挡住。${loginHintText('twitter')}`; }
 /**
  * r509：auth=logged-out 连 3 轮的登录引导文案——未登录视角的敏感警告
  * 根本没有「显示」钮（r508 真机定性：reveal probe 恒 btn=-），再等满
  * 12 秒也是空转，提前收尾把话说到登录这一步：没登录 + 去哪登 + 重试。
  */
-const TW_WEB_LOGIN_WALL_MESSAGE: string = `推特解析失败：内置浏览器尚未登录 X，这类推文登录后才能查看。${LOGIN_HINT_TWITTER}`;
+function tw_web_login_wall_message(): string { return `推特解析失败：内置浏览器尚未登录 X，这类推文登录后才能查看。${loginHintText('twitter')}`; }
 /**
  * r605：YouTube 年龄门 Web 轨——加载播放页时账号 cookie 由 WebView 全局 cookie 池带上；
  * 页面能播说明 ytInitialPlayerResponse 含完整 streamingData，脚本把它 JSON 化回传。
@@ -258,7 +259,7 @@ const TW_WEB_LOGIN_WALL_MESSAGE: string = `推特解析失败：内置浏览器�
  */
 const YT_WEB_UA: string =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
-const YT_WEB_FAIL_MESSAGE: string = `YouTube 网页端未给出可下载地址。${LOGIN_HINT_YOUTUBE_AGE}`;
+function yt_web_fail_message(): string { return `YouTube 网页端未给出可下载地址。${loginHintText('youtubeAge')}`; }
 /** r762：合成失败保留的原始双轨清单（filesDir/sabr-pending-merge.json），
  * 下次同链接解析先补合成，免整片重录。 */
 interface SabrPendingMerge {
@@ -1087,7 +1088,7 @@ return fire(target)?('clicked:'+pick.t):'none';
 /**
  * r506：X 页面自渲染的错误文案（删帖 / 上锁 / 冻结 / 不存在等在网页端
  * 的说法，中英各备一份）——命中且连着两轮没提取到媒体时按页错收尾，
- * 定性日志与最终文案都用 TW_WEB_FAIL_MESSAGE（原因口径与任务一致：
+ * 定性日志与最终文案都用 tw_web_fail_message()（原因口径与任务一致：
  * 已删 / 上锁 / 需登录）。
  */
 const TW_ERROR_MARKERS: string[] = [
@@ -2307,6 +2308,10 @@ export struct NewDownloadDialog {
   @State localPass: string = '';
   /** r751：提交后忙碌文案（防重复点开始下载） */
   @State busyText: string = '';
+  /** r1049 解析进度刷新 tick（忙碌时每秒+1 触发重绘读 ParseProgress） */
+  @State progressTick: number = 0;
+  private progressTimer: number = -1;
+  private startAt: number = 0;
   /** 同弹窗三段：edit 编辑 / parse 解析 / result 候选，链接输入框恒挂载 */
   @State stage: string = 'edit';
   @State parseUrl: string = '';
@@ -2329,7 +2334,6 @@ export struct NewDownloadDialog {
   }
   /** 开始嗅探自动收键盘（官方 TextInputController.stopEditing） */
   private urlInputController: TextInputController = new TextInputController();
-  private fileNameInputController: TextInputController = new TextInputController();
 
   aboutToAppear(): void {
     this.localUrl = this.url;
@@ -2353,6 +2357,12 @@ export struct NewDownloadDialog {
    * 校验与 onConfirm 回调不变） */
   private async confirmStart(): Promise<void> {
     if (this.busyText.length > 0) {
+      // r1049 点开始后窗口偶发消失：开始钮原地变取消钮，连点/误触
+      // 第二下就把窗口关了。开始后 1 秒内取消点按忽略。
+      if (Date.now() - this.startAt < 1000) {
+        logInfo('新建下载开始后1秒内取消点按忽略（防连点关窗）');
+        return;
+      }
       // 创建中再点 = 取消本轮：复位按钮可改链接重试，调用方作废探测代次
       this.createToken++;
       if (this.createTimer >= 0) {
@@ -2377,12 +2387,17 @@ export struct NewDownloadDialog {
     // 开始嗅探/解析：自动收起输入法；弹窗 keyboardAvoidMode NONE
     // 位置固定，键盘收起前后不跳变。失败改链接手动点输入框再弹。
     this.urlInputController.stopEditing();
-    this.fileNameInputController.stopEditing();
+    ParseProgress.begin('解析中');
+    this.startAt = Date.now();
+    if (this.progressTimer >= 0) { clearInterval(this.progressTimer); }
+    this.progressTimer = setInterval(() => { this.progressTick++; }, 1000);
     const token: number = ++this.createToken;
     this.busyText = 'busy'; // r771：仅作忙碌标记，界面只显示取消按钮
     logInfo(`新建下载提交 mode=${this.mode}`);
-    // 全链路总超时 30 秒：探测/解析任一环挂起都不再无限转圈，
-    // 超时复位按钮并作废本轮代次，迟到结果被调用方丢弃
+    // 全链路总超时 330 秒（r1049 图集抓完一次性全出，通用解析
+    // 最长等 300 秒）：探测/解析任一环挂起都不再无限转圈，
+    // 超时复位按钮并作废本轮代次，迟到结果被调用方丢弃；
+    // 等待中点按取消照旧立即复位
     this.createTimer = setTimeout(() => {
       if (token !== this.createToken) {
         return;
@@ -2390,10 +2405,10 @@ export struct NewDownloadDialog {
       this.createToken++;
       this.createTimer = -1;
       this.busyText = '';
-      logWarn('新建下载超时（30秒未完成，已复位可重试）');
+      logWarn('新建下载超时（330秒未完成，已复位可重试）');
       this.onCancelCreate();
       promptAction.showToast({ message: '创建超时，请检查网络后重试' });
-    }, 30000);
+    }, 330000);
     try {
       const toParseUrl: string = await this.onConfirm(submitUrl, this.localFileName);
       if (token === this.createToken && toParseUrl.length > 0) {
@@ -2469,15 +2484,13 @@ export struct NewDownloadDialog {
       // 链接输入框在上方恒挂载，键盘口径不变）
       if (this.stage === 'edit') {
       Column({ space: 8 }) {
-      TextInput({ placeholder: '文件名（空 = 自动）', text: this.localFileName, controller: this.fileNameInputController }).height(44).borderRadius(22).padding({ left: 16, right: 16 })
-        .height(40)
-        .backgroundColor(Theme.inputBg()).border({ width: 1, color: Theme.controlBorder() }) /* r1002 输入框描边 */
-        .borderRadius(20)
-        .placeholderColor('#8E8E93')
-        .fontColor($r('sys.color.font_primary'))
-        .onChange((v: string) => {
-          this.localFileName = v;
-        })
+      // r1049 用户定：文件名输入框删，位置改解析进度；
+      // 未开始嗅探隐藏，开始才显示（阶段/已抓张数/已等秒数）
+      if (this.busyText.length > 0) {
+        Text(this.progressTick >= 0 ? ParseProgress.text() : '')
+          .height(40).width('100%').textAlign(TextAlign.Center)
+          .fontSize(14).fontColor(Theme.muted())
+      }
       // r436：「开始下载」改回布局流末尾的普通钮（撤 r434 的材质栏，
       // 见结构体头注），走内容区玻璃配方（与结果弹窗行内钮同款：
       // systemMaterial + glass + BlurStyle.Thin + 描边）；全宽、高 56、
@@ -2494,6 +2507,9 @@ export struct NewDownloadDialog {
           .fontColor(Theme.text())
           .focusable(false)
           .onClick(() => {
+            if (Date.now() - this.startAt < 1000) {
+              return; // r1049 防连点关窗
+            }
             this.confirmStart();
             this.controller?.close();
           })
@@ -3154,6 +3170,9 @@ export struct ShareParsePanel {
   private clipboardPrefillTimer: number = -1;
   private clipboardPrefillDisposed: boolean = false;
   @State parsing: boolean = false;
+  @State progressTick: number = 0;
+  private progressTimer: number = -1;
+  private parseStartAt: number = 0;
   /** 开始解析自动收键盘（官方 TextInputController.stopEditing） */
   private parseInputController: TextInputController = new TextInputController();
   /** r313：抖音提取中才为 true（r315 起 Web 常驻挂载，此标志只表提取状态） */
@@ -3580,6 +3599,10 @@ export struct ShareParsePanel {
    * 解析中再点 = 取消；全链路 45 秒总超时，各源串行等待不再无限挂起） */
   private async submitParse(): Promise<void> {
     if (this.parsing) {
+      if (Date.now() - this.parseStartAt < 1000) {
+        logInfo('分享解析开始后1秒内取消点按忽略（防连点关窗）');
+        return;
+      }
       this.parseToken++;
       this.parsing = false;
       logInfo('分享解析已取消（用户点按取消）');
@@ -3596,6 +3619,10 @@ export struct ShareParsePanel {
     this.parseInputController.stopEditing();
     const token: number = ++this.parseToken;
     this.parsing = true;
+    this.parseStartAt = Date.now();
+    ParseProgress.begin('解析中');
+    if (this.progressTimer >= 0) { clearInterval(this.progressTimer); }
+    this.progressTimer = setInterval(() => { this.progressTick++; }, 1000);
     logInfo('分享解析提交（键盘已自动收起）');
     let timerId: number = -1;
     const parseStartAt: number = Date.now();
@@ -4919,7 +4946,7 @@ export struct ShareParsePanel {
               `blocked-gate-${this.twGateLogged}`);
           } else {
             this.logTwRenderHit('timeout', 0, this.twSawRender ? 'no-media' : 'no-render');
-            this.settleTwWeb(null, new Error(TW_WEB_FAIL_MESSAGE), 'timeout');
+            this.settleTwWeb(null, new Error(tw_web_fail_message()), 'timeout');
           }
         }
       }, 15000);
@@ -4942,7 +4969,7 @@ export struct ShareParsePanel {
 
   /** r507：gate 类别 → 专用失败文案（sensitive 走拦截层文案，其余（login）走登录墙文案） */
   private twGateFailMessage(gate: string): string {
-    return gate === 'login' ? TW_WEB_GATE_LOGIN_MESSAGE : TW_WEB_GATE_SENSITIVE_MESSAGE;
+    return gate === 'login' ? tw_web_gate_login_message() : tw_web_gate_sensitive_message();
   }
 
   /** r506：定性行——每次提取只落一行（hit=video / images / mixed / error / timeout，timeout 带 stage 分清没渲染还是没提取到） */
@@ -4983,7 +5010,7 @@ export struct ShareParsePanel {
     if (result !== null && res !== null) {
       res(result);
     } else if (rej !== null) {
-      rej(error !== null ? error : new Error(TW_WEB_FAIL_MESSAGE));
+      rej(error !== null ? error : new Error(tw_web_fail_message()));
     }
   }
 
@@ -5159,7 +5186,7 @@ export struct ShareParsePanel {
         return;
       }
       this.logYtHit(this.ytSawData ? 'no-url' : 'no-render');
-      this.settleYtWeb(null, new Error(YT_WEB_FAIL_MESSAGE), 'timeout');
+      this.settleYtWeb(null, new Error(yt_web_fail_message()), 'timeout');
     }, 20000);
   }
 
@@ -5280,7 +5307,7 @@ export struct ShareParsePanel {
       }
       res(result);
     } else if (rej !== null) {
-      rej(error !== null ? error : new Error(YT_WEB_FAIL_MESSAGE));
+      rej(error !== null ? error : new Error(yt_web_fail_message()));
     }
   }
 
@@ -5511,8 +5538,8 @@ export struct ShareParsePanel {
         // status 明确是年龄门/登录墙且长时间无数据：提前给引导文案（连 5 轮）
         if ((status === 'LOGIN_REQUIRED' || status === 'UNPLAYABLE') && this.ytPollCount >= 8) {
           this.logYtHit('login-required');
-          logLoginHint(LOGIN_HINT_YOUTUBE_AGE);
-          this.settleYtWeb(null, new Error(LOGIN_HINT_YOUTUBE_AGE), 'blocked-login');
+          logLoginHint(loginHintText('youtubeAge'));
+          this.settleYtWeb(null, new Error(loginHintText('youtubeAge')), 'blocked-login');
         }
       }).catch((e: Error) => {
         // 轮询脚本执行失败（页面导航中）忽略，等下一轮或截止
@@ -7227,7 +7254,7 @@ export struct ShareParsePanel {
    * 场才算数、不会误杀正常渲染。
    * r509：auth=logged-out 连 3 轮且（gate 在场或本轮毫无媒体信号）
    * → 登录墙提前收尾（reason=blocked-login-wall，文案
-   * TW_WEB_LOGIN_WALL_MESSAGE 引导去浏览页签登录）：r508 真机定性
+   * tw_web_login_wall_message() 引导去浏览页签登录）：r508 真机定性
    * 未登录视角的敏感警告根本没有可点的「显示」钮，等满 12 秒纯空转。
    */
   private pollTwWeb(): void {
@@ -7400,7 +7427,7 @@ export struct ShareParsePanel {
             if (this.twErrorStreak >= 2) {
               logInfo(`ShareParseWeb tw pageText=${spTrunc(this.twPageTextLast.replace(/[\r\n]+/g, ' '), 160)}`);
               this.logTwRenderHit('error', 0);
-              this.settleTwWeb(null, new Error(TW_WEB_FAIL_MESSAGE), 'page-error');
+              this.settleTwWeb(null, new Error(tw_web_fail_message()), 'page-error');
               return;
             }
           } else {
@@ -7422,7 +7449,7 @@ export struct ShareParsePanel {
             logInfo(`ShareParseWeb tw web login wall streak=${this.twLoggedOutStreak} poll=${this.twPollCount} ` +
               `gate=${data.gate.length > 0 ? data.gate : '-'}`);
             this.logTwRenderHit('error', 0, 'login-wall');
-            this.settleTwWeb(null, new Error(TW_WEB_LOGIN_WALL_MESSAGE), 'blocked-login-wall');
+            this.settleTwWeb(null, new Error(tw_web_login_wall_message()), 'blocked-login-wall');
             return;
           }
         }
@@ -7445,7 +7472,7 @@ export struct ShareParsePanel {
             this.settleTwWeb(null, new Error(this.twGateFailMessage(data.gate)), `blocked-gate-${data.gate}`);
           } else {
             this.logTwRenderHit('timeout', 0, this.twSawRender ? 'no-media' : 'no-render');
-            this.settleTwWeb(null, new Error(TW_WEB_FAIL_MESSAGE), 'timeout');
+            this.settleTwWeb(null, new Error(tw_web_fail_message()), 'timeout');
           }
         }
       }).catch((e: Error) => {
@@ -8346,7 +8373,7 @@ export struct ShareParsePanel {
               // r605：YouTube 提取进行中时，主文档错误归 YouTube 轨收尾
               if (!this.ytSettled) {
                 logInfo(`ShareParseWeb yt webError code=${errCode} info=${errInfo}`);
-                this.settleYtWeb(null, new Error(YT_WEB_FAIL_MESSAGE), 'web-error');
+                this.settleYtWeb(null, new Error(yt_web_fail_message()), 'web-error');
                 return;
               }
               // 轮询，其余主文档错误按推特失败收尾后返回，不落下面两轨
@@ -8360,7 +8387,7 @@ export struct ShareParsePanel {
                 }
                 logInfo(`ShareParseWeb tw webError code=${errCode} info=${errInfo}`);
                 logWarn(`推特解析 Web 主文档加载出错: ${errInfo}`);
-                this.settleTwWeb(null, new Error(TW_WEB_FAIL_MESSAGE), 'web-error');
+                this.settleTwWeb(null, new Error(tw_web_fail_message()), 'web-error');
                 return;
               }
               // r498：小红书提取进行中时，主文档错误归小红书轨收尾——未知
@@ -8426,6 +8453,9 @@ export struct ShareParsePanel {
         // r771：开始解析后只显示取消按钮（无解析中/录制进度文案钮），
         // 点取消停解析并关窗；未解析时取消+解析双胶囊同款黑字白底
         if (this.parsing) {
+          Text(this.progressTick >= 0 ? ParseProgress.text() : '')
+            .height(40).width('100%').textAlign(TextAlign.Center)
+            .fontSize(14).fontColor(Theme.muted())
           Button('取消')
             .focusable(false)
             .border({ width: 1, color: Theme.controlBorder() })
@@ -8435,6 +8465,9 @@ export struct ShareParsePanel {
             .backgroundColor(Theme.dialogBtnBg()) /* r821 弹窗按钮白底 */
             .fontColor(Theme.text())
             .onClick(() => {
+              if (Date.now() - this.parseStartAt < 1000) {
+                return; // r1049 防连点关窗
+              }
               this.submitParse();
               this.onCancelRequest();
             })

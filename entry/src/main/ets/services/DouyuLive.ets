@@ -14,6 +14,7 @@ import util from '@ohos.util';
 import { HashUtil } from './HashUtil';
 import { HttpClient, RawHttpResponse } from '../utils/HttpClient';
 import { logInfo, logWarn } from '../utils/Logger';
+import { CloudConfig } from './CloudConfig';
 
 /** multirates 里的一档：name 档位名，rate 接口档位号，bit 码率。 */
 export class DouyuRate {
@@ -95,8 +96,8 @@ export class DouyuLive {
     }
     try {
       const resp: RawHttpResponse = await HttpClient.fetchRaw(
-        `https://www.douyu.com/${alias}`, 'GET', {
-          'Referer': 'https://www.douyu.com/',
+        `${CloudConfig.endpoint('douyuHome', 'https://www.douyu.com')}/${alias}`, 'GET', {
+          'Referer': CloudConfig.endpoint('douyuHome', 'https://www.douyu.com') + '/',
           'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) ' +
             'AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36'
         }, '', 0);
@@ -122,7 +123,7 @@ export class DouyuLive {
 
   /** 房间页地址（候选/任务 referer 口径，与服务器一致）。 */
   static roomUrl(roomId: string): string {
-    return `https://www.douyu.com/${roomId}`;
+    return `${CloudConfig.endpoint('douyuHome', 'https://www.douyu.com')}/${roomId}`;
   }
 
   /**
@@ -134,7 +135,7 @@ export class DouyuLive {
     const out: DouyuLiveInfo = new DouyuLiveInfo();
     try {
       const text: string = await HttpClient.fetchText(
-        `https://open.douyucdn.cn/api/RoomApi/room/${roomId}`, {
+        `${CloudConfig.endpoint('douyuRoomApi', 'https://open.douyucdn.cn/api/RoomApi/room')}/${roomId}`, {
           'Referer': DouyuLive.roomUrl(roomId),
           'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
             '(KHTML, like Gecko) Chrome/120.0 Safari/537.36'
@@ -177,12 +178,12 @@ export class DouyuLive {
     try {
       const did: string = util.generateRandomUUID(true).split('-').join('');
       const headers: Record<string, string> = {
-        'Referer': `https://www.douyu.com/${roomId}`,
+        'Referer': `${CloudConfig.endpoint('douyuHome', 'https://www.douyu.com')}/${roomId}`,
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
           '(KHTML, like Gecko) Chrome/120.0 Safari/537.36'
       };
       const encText: string = await HttpClient.fetchText(
-        `https://www.douyu.com/wgapi/livenc/liveweb/websec/getEncryption?did=${did}`, headers);
+        `${CloudConfig.endpoint('douyuEncryption', 'https://www.douyu.com/wgapi/livenc/liveweb/websec/getEncryption')}?did=${did}`, headers);
       const encRoot: Record<string, Object> | null =
         asRecord(JSON.parse(encText) as Object);
       const encData: Record<string, Object> | null =
@@ -212,7 +213,7 @@ export class DouyuLive {
           'Content-Type': 'application/x-www-form-urlencoded'
         };
         const resp: RawHttpResponse = await HttpClient.fetchRaw(
-          `https://www.douyu.com/lapi/live/getH5PlayV1/${roomId}`, 'POST', postHeaders, body);
+          `${CloudConfig.endpoint('douyuPlay', 'https://www.douyu.com/lapi/live/getH5PlayV1')}/${roomId}`, 'POST', postHeaders, body);
         if (resp.code !== 200) {
           return null;
         }

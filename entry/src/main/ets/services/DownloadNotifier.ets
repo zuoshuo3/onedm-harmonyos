@@ -30,6 +30,9 @@ class PendingProgress {
   segmentText: string = '';
   stageText: string = '下载中';
   since: number = 0;
+  epoch: number = 0;
+  totalEstimated: boolean = false;
+  pendingTotal: boolean = false;
 }
 
 export class DownloadNotifier {
@@ -63,6 +66,38 @@ export class DownloadNotifier {
    * 不先发自有通知，避免与系统通用条双条并存） */
   private pendingProgress: Map<string, PendingProgress> = new Map<string, PendingProgress>();
   private pendingTimer: number = -1;
+  /** r1018：每任务通知串行队列尾。进度发布是异步的，此前完成/暂停/删除的
+   * cancel 可能抢在在途 publish 落地前执行（撤了个空），随后 publish 落地
+   * 常驻「下载中」复活且 id 已删无人能撤（小红书小图重试秒完成实证）。
+   * 同一 taskId 的进度/完成/失败/暂停/取消全部排队顺序执行，终态必然
+   * 排在在途进度发布之后。 */
+  private taskQueues: Map<string, Promise<void>> = new Map<string, Promise<void>>();
+  /** r1018：系统实况窗当前展示的任务与发布代次，终态时据此撤窗防复活 */
+  private liveViewOwnerTaskId: string = '';
+  private liveViewGeneration: number = 0;
+  /** r1018：进度代次。终态入口同步递增并删暂存进度，排队中/待 flush 的
+   * 旧进度执行时校验不过直接丢弃，不排到终态之后复活「下载中」 */
+  private progressEpochs: Map<string, number> = new Map<string, number>();
+  /** r1018：已排队未执行的进度 op 标记，合并丢弃防队列无界堆积拖住终态 */
+  private queuedProgress: Set<string> = new Set<string>();
+
+  private bumpProgressEpoch(taskId: string): void {
+    this.progressEpochs.set(taskId, (this.progressEpochs.get(taskId) ?? 0) + 1);
+    this.pendingProgress.delete(taskId);
+  }
+
+  private enqueue(taskId: string, op: () => Promise<void>): Promise<void> {
+    const prev: Promise<void> = this.taskQueues.get(taskId) ?? Promise.resolve();
+    const run: Promise<void> = prev.then(op, op);
+    const tail: Promise<void> = run.catch((): void => {});
+    this.taskQueues.set(taskId, tail);
+    tail.then((): void => {
+      if (this.taskQueues.get(taskId) === tail) {
+        this.taskQueues.delete(taskId);
+      }
+    });
+    return run;
+  }
   static getInstance(): DownloadNotifier {
     if (!DownloadNotifier.instance) {
       DownloadNotifier.instance = new DownloadNotifier();
@@ -97,18 +132,18 @@ export class DownloadNotifier {
   async notifyProgress(taskId: string, fileName: string, downloaded: number, total: number,
     speed: number = 0, percentOverride: number = -1, segmentText: string = '',
     stageText: string = '下载中', forceUpdate: boolean = false,
-    allowOwn: boolean = false): Promise<void> {
-    const settings: SettingsStore = SettingsStore.getInstance();
-    if (!settings.notificationsEnabled || !settings.showPersistentNotification) {
-      return;
-    }
-    // r575：进度合并进系统长时任务通知（同 id 实况窗发布原地更新），
-    // 通知中心只留一条；保活未开/系统通知 id 未知时才退回应用自有通知。
-    // r920：长时任务已申请但系统通知 id 还没到手时暂存最新进度等合并，
-    // 不先发自有通知——此前自有进度条与系统「正在运行数据传输任务」
-    // 通用条双条并存约 2 秒。申请失败/超时 3 秒由 flush 退回自有。
+    allowOwn: boolean = false, epochOverride: number = -1,
+    totalEstimated: boolean = false,
+    pendingTotal: boolean = false): Promise<void> {
+    const epoch: number = epochOverride >= 0 ? epochOverride
+      : (this.progressEpochs.get(taskId) ?? 0);
+    // r1018：合并等待暂存不进队列（flush 时再以 forceUpdate 进队列发布）
     if (!allowOwn && BackgroundRunner.notificationId() <= 0 &&
       BackgroundRunner.isDesired()) {
+      const settings0: SettingsStore = SettingsStore.getInstance();
+      if (!settings0.notificationsEnabled || !settings0.showPersistentNotification) {
+        return;
+      }
       const prev: PendingProgress | undefined = this.pendingProgress.get(taskId);
       const pend: PendingProgress = new PendingProgress();
       pend.fileName = fileName;
@@ -119,10 +154,42 @@ export class DownloadNotifier {
       pend.segmentText = segmentText;
       pend.stageText = stageText;
       pend.since = prev !== undefined ? prev.since : Date.now();
+      pend.epoch = epoch;
+      pend.totalEstimated = totalEstimated;
+      pend.pendingTotal = pendingTotal;
       this.pendingProgress.set(taskId, pend);
       this.schedulePendingFlush();
       return;
     }
+    if (this.queuedProgress.has(taskId) && !forceUpdate) {
+      return;
+    }
+    this.queuedProgress.add(taskId);
+    return this.enqueue(taskId, async (): Promise<void> => {
+      this.queuedProgress.delete(taskId);
+      if ((this.progressEpochs.get(taskId) ?? 0) !== epoch) {
+        return;
+      }
+      await this.notifyProgressInner(taskId, fileName, downloaded, total, speed,
+        percentOverride, segmentText, stageText, forceUpdate, allowOwn,
+        totalEstimated, pendingTotal);
+    });
+  }
+
+  private async notifyProgressInner(taskId: string, fileName: string, downloaded: number,
+    total: number, speed: number, percentOverride: number, segmentText: string,
+    stageText: string, forceUpdate: boolean, allowOwn: boolean,
+    totalEstimated: boolean = false,
+    pendingTotal: boolean = false): Promise<void> {
+    const settings: SettingsStore = SettingsStore.getInstance();
+    if (!settings.notificationsEnabled || !settings.showPersistentNotification) {
+      return;
+    }
+    // r575：进度合并进系统长时任务通知（同 id 实况窗发布原地更新），
+    // 通知中心只留一条；保活未开/系统通知 id 未知时才退回应用自有通知。
+    // r920：长时任务已申请但系统通知 id 还没到手时暂存最新进度等合并，
+    // 不先发自有通知——此前自有进度条与系统「正在运行数据传输任务」
+    // 通用条双条并存约 2 秒。申请失败/超时 3 秒由 flush 退回自有。
     const now: number = Date.now();
     const last: number = this.lastUpdate.get(taskId) ?? 0;
     let percent: number = percentOverride >= 0 ? Math.min(99, Math.floor(percentOverride))
@@ -144,17 +211,17 @@ export class DownloadNotifier {
     const segText: string = segmentText.length > 0 ? ` · ${segmentText}` : '';
     const text: string = percent >= 0
       ? (total > 0
-        ? `${stageText} ${percent}% · ${formatSize(downloaded)}/${formatSize(total)}${segText}${speedText}`
-        : `${stageText} ${percent}% · ${formatSize(downloaded)}${segText}${speedText}`)
-      : `${stageText} · ${formatSize(downloaded)}${segText}${speedText}`;
+        ? `${stageText} ${percent}% · ${formatSize(downloaded)}/${totalEstimated ? '约' : ''}${formatSize(total)}${segText}${speedText}`
+        : `${stageText} ${percent}% · ${formatSize(downloaded)}${pendingTotal ? '/待确认' : ''}${segText}${speedText}`)
+      : `${stageText} · ${formatSize(downloaded)}${pendingTotal ? '/待确认' : ''}${segText}${speedText}`;
     const sysId: number = BackgroundRunner.notificationId();
     if (sysId > 0) {
       const liveOk: boolean = await this.publishSystemLiveView(
-        sysId, fileName, text, percent, downloaded, total);
+        taskId, sysId, fileName, text, percent, downloaded, total);
       if (liveOk) {
         // 实况窗成功才撤自有进度通知，避免双条；cancel 清节流，撤后回填
         if (this.notificationIds.has(taskId)) {
-          await this.cancel(taskId);
+          await this.cancelInner(taskId, false);
           this.lastUpdate.set(taskId, now);
           this.lastPercent.set(taskId, percent);
         }
@@ -190,7 +257,8 @@ export class DownloadNotifier {
           this.pendingProgress.delete(taskId);
           this.notifyProgress(taskId, pend.fileName, pend.downloaded, pend.total,
             pend.speed, pend.percentOverride, pend.segmentText, pend.stageText,
-            true, giveUp && !sysReady).catch((): void => {});
+            true, giveUp && !sysReady, pend.epoch,
+            pend.totalEstimated, pend.pendingTotal).catch((): void => {});
         }
       }
       if (this.pendingProgress.size > 0) {
@@ -207,10 +275,17 @@ export class DownloadNotifier {
 
   /** 下载完成通知 */
   async notifyComplete(taskId: string, fileName: string): Promise<void> {
+    this.bumpProgressEpoch(taskId);
+    return this.enqueue(taskId, async (): Promise<void> => {
+      await this.notifyCompleteInner(taskId, fileName);
+    });
+  }
+
+  private async notifyCompleteInner(taskId: string, fileName: string): Promise<void> {
     // Phase 7 防僵尸：先撤常驻进度通知再看开关——此前通知关闭/退订时
     // 直接 return，进度通知永远挂着成僵尸。清理与是否发结果通知解耦。
     this.lastUpdate.delete(taskId);
-    await this.cancel(taskId);
+    await this.cancelInner(taskId);
     const settings: SettingsStore = SettingsStore.getInstance();
     if (!settings.notificationsEnabled) {
       return;
@@ -234,6 +309,12 @@ export class DownloadNotifier {
 
   /** r491：定时任务到点自动开始的提醒（点击进任务详情，口径同失败通知） */
   async notifyScheduledStart(taskId: string, fileName: string): Promise<void> {
+    return this.enqueue(taskId, async (): Promise<void> => {
+      await this.notifyScheduledStartInner(taskId, fileName);
+    });
+  }
+
+  private async notifyScheduledStartInner(taskId: string, fileName: string): Promise<void> {
     const settings: SettingsStore = SettingsStore.getInstance();
     if (!settings.notificationsEnabled) {
       return;
@@ -244,9 +325,16 @@ export class DownloadNotifier {
 
   /** 下载失败通知 */
   async notifyFailed(taskId: string, fileName: string, reason: string): Promise<void> {
+    this.bumpProgressEpoch(taskId);
+    return this.enqueue(taskId, async (): Promise<void> => {
+      await this.notifyFailedInner(taskId, fileName, reason);
+    });
+  }
+
+  private async notifyFailedInner(taskId: string, fileName: string, reason: string): Promise<void> {
     // Phase 7 防僵尸：同 notifyComplete，先撤进度通知再看开关
     this.lastUpdate.delete(taskId);
-    await this.cancel(taskId);
+    await this.cancelInner(taskId);
     const settings: SettingsStore = SettingsStore.getInstance();
     if (!settings.notificationsEnabled) {
       return;
@@ -260,10 +348,20 @@ export class DownloadNotifier {
 
   /** r574：暂停时把常驻进度通知更新为“已暂停”（非 ongoing，可划掉） */
   async notifyPaused(taskId: string, fileName: string, downloaded: number, total: number,
-    percentOverride: number = -1): Promise<void> {
+    percentOverride: number = -1, totalEstimated: boolean = false): Promise<void> {
+    this.bumpProgressEpoch(taskId);
+    return this.enqueue(taskId, async (): Promise<void> => {
+      await this.notifyPausedInner(taskId, fileName, downloaded, total,
+        percentOverride, totalEstimated);
+    });
+  }
+
+  private async notifyPausedInner(taskId: string, fileName: string, downloaded: number,
+    total: number, percentOverride: number,
+    totalEstimated: boolean = false): Promise<void> {
     const settings: SettingsStore = SettingsStore.getInstance();
     if (!settings.notificationsEnabled || !settings.showPersistentNotification) {
-      await this.cancel(taskId);
+      await this.cancelInner(taskId);
       return;
     }
     if (!this.notificationIds.has(taskId)) {
@@ -272,38 +370,66 @@ export class DownloadNotifier {
       // 系统通知继续显示那个任务的进度。
       this.lastUpdate.delete(taskId);
       this.lastPercent.delete(taskId);
+      this.liveViewActiveTasks.delete(taskId);
+      await this.withdrawLiveViewIfOwner(taskId);
       return;
     }
+    await this.withdrawLiveViewIfOwner(taskId);
     this.lastUpdate.delete(taskId);
     this.lastPercent.delete(taskId);
     const percent: number = percentOverride >= 0 ? Math.min(99, Math.floor(percentOverride))
       : (total > 0 ? Math.min(99, Math.floor((downloaded / total) * 100)) : -1);
     const text: string = percent >= 0
       ? (total > 0
-        ? `已暂停 ${percent}% · ${formatSize(downloaded)}/${formatSize(total)}`
-        : `已暂停 ${percent}% · ${formatSize(downloaded)}`)
-      : `已暂停 · ${formatSize(downloaded)}`;
+        ? `已暂停 ${percent}% · ${formatSize(downloaded)}/${totalEstimated ? '约' : ''}${formatSize(total)}`
+        : `已暂停 ${percent}% · ${formatSize(downloaded)}/待确认`)
+      : `已暂停 · ${formatSize(downloaded)}/待确认`;
     await this.publish(taskId, fileName, text, false, false, 'openHome', percent);
   }
 
   /** 取消某任务的通知 */
   async cancel(taskId: string): Promise<void> {
+    this.bumpProgressEpoch(taskId);
+    return this.enqueue(taskId, async (): Promise<void> => {
+      await this.cancelInner(taskId);
+    });
+  }
+
+  private async cancelInner(taskId: string, withdrawLive: boolean = true): Promise<void> {
     const id: number | undefined = this.notificationIds.get(taskId);
     // 先删发布代次：在途 publish 异步返回后校验不过，不会把已取消的通知再发出来
     this.publishGenerations.delete(taskId);
     this.pendingProgress.delete(taskId);
     this.liveViewActiveTasks.delete(taskId);
-    this.notificationIds.delete(taskId);
     this.lastUpdate.delete(taskId);
     this.lastPercent.delete(taskId);
+    if (withdrawLive) {
+      await this.withdrawLiveViewIfOwner(taskId);
+    }
     if (id === undefined) {
       return;
     }
     try {
       await notificationManager.cancel(id);
+      this.notificationIds.delete(taskId);
     } catch (e) {
-      // 忽略：通知可能已被系统清掉
+      // r1018：撤失败保留 id，下次终态/对账还能再撤，不永久失去句柄
+      logWarn(`撤销下载通知失败（保留 id 待重试）: ${(e as Error).message}`);
     }
+  }
+
+  /** r1018：实况窗正展示本任务且已无活动下载需要保活时直接撤窗，
+   * 不等 BackgroundRunner.stop（旁听保活在持时 stop 会暂缓，窗会卡住）；
+   * 仍有其他任务在下时留给那个任务的下轮进度原地覆盖。 */
+  private async withdrawLiveViewIfOwner(taskId: string): Promise<void> {
+    if (this.liveViewOwnerTaskId !== taskId) {
+      return;
+    }
+    this.liveViewOwnerTaskId = '';
+    this.liveViewGeneration++;
+    // 不直接 cancel(sysId)：该 id 与旁听合并长时任务共享，撤窗归
+    // BackgroundRunner.stopLocked（它有旁听在持暂缓保护）；本任务终态后
+    // 其他任务下轮进度原地覆盖，无活动任务时 stop 撤窗。
   }
 
   /**
@@ -337,6 +463,11 @@ export class DownloadNotifier {
     this.notificationIds.clear();
     this.lastUpdate.clear();
     this.lastPercent.clear();
+    this.publishGenerations.clear();
+    this.pendingProgress.clear();
+    this.liveViewActiveTasks.clear();
+    this.liveViewOwnerTaskId = '';
+    this.liveViewGeneration++;
   }
 
   /**
@@ -359,7 +490,7 @@ export class DownloadNotifier {
     return Math.min(99, Math.max(0, Math.floor(raw)));
   }
 
-  private async publishSystemLiveView(sysId: number, title: string, text: string,
+  private async publishSystemLiveView(taskId: string, sysId: number, title: string, text: string,
     percent: number, currentBytes: number = -1, totalBytes: number = -1): Promise<boolean> {
     // r580：真机 Aria2 单文件任务（总量未知 percent=-1、长中文文件名）每轮
     // Invalid parameter 刷屏。参数合法化：标题/文本截断、百分比钳制、
@@ -431,8 +562,23 @@ export class DownloadNotifier {
           }
         };
       }
+      const generation: number = ++this.liveViewGeneration;
       try {
         await notificationManager.publish(request);
+        // r1018：发布在途期间任务已终态撤窗（代次已变/owner 已清）或
+        // 长时任务已释放（sysId 不再是当前系统通知），刚落地的实况窗
+        // 立即自撤，不复活成僵尸「下载中」
+        if (BackgroundRunner.notificationId() !== sysId) {
+          try {
+            await notificationManager.cancel(sysId);
+          } catch (e2) {
+            // 忽略
+          }
+          return false;
+        }
+        if (generation === this.liveViewGeneration) {
+          this.liveViewOwnerTaskId = taskId;
+        }
         if (mode !== this.liveViewMode) {
           logInfo(`系统长时任务通知进度已降级模式 ${mode} 发布成功`);
           this.liveViewMode = mode;
@@ -566,6 +712,17 @@ export class DownloadNotifier {
     }
     try {
       await notificationManager.publish(request);
+      // r1018：publish 在途期间被 cancel（代次/id 已变）时刚落地的通知
+      // 立即自撤；串行队列已保证终态排在本发布之后，此为双保险
+      if (this.publishGenerations.get(taskId) !== generation ||
+        this.notificationIds.get(taskId) !== id) {
+        try {
+          await notificationManager.cancel(id);
+        } catch (e2) {
+          // 忽略
+        }
+        return;
+      }
       this.authorized = true;
     } catch (e) {
       this.authorized = false;

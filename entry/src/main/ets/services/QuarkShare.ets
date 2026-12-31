@@ -12,9 +12,10 @@ import util from '@ohos.util';
 import { HttpClient, RawHttpResponse } from '../utils/HttpClient';
 import { formatSize } from '../utils/UrlUtils';
 import { logInfo, logWarn } from '../utils/Logger';
-import { LOGIN_HINT_QUARK, logLoginHint } from '../utils/LoginHints';
+import { logLoginHint, loginHintText } from '../utils/LoginHints';
 import { PageMediaCandidate, PageMediaResult } from './PageMediaProbe';
 import { QualityOption } from './QualityProbe';
+import { CloudConfig } from './CloudConfig';
 
 function asRecord(v: Object | undefined): Record<string, Object> | null {
   if (v === undefined || v === null || typeof v !== 'object' || Array.isArray(v)) {
@@ -49,8 +50,8 @@ function bodyJson(resp: RawHttpResponse): Record<string, Object> | null {
 
 const UA: string = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
   '(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
-const API_HOST: string = 'https://drive-pc.quark.cn';
-const PREVIEW_HOST: string = 'https://drive.quark.cn';
+function apiHost(): string { return CloudConfig.endpoint('quarkApi', 'https://drive-pc.quark.cn'); }
+function previewHost(): string { return CloudConfig.endpoint('quarkPreview', 'https://drive.quark.cn'); }
 
 interface TokenBody { pwd_id: string; passcode: string; }
 class QueueItem {
@@ -90,7 +91,7 @@ export class QuarkShare {
   private async fetchToken(): Promise<boolean> {
     const body: TokenBody = { pwd_id: this.pwdId, passcode: this.passcode };
     const resp: RawHttpResponse = await HttpClient.fetchRaw(
-      `${API_HOST}/1/clouddrive/share/sharepage/token?pr=ucpro&fr=pc`,
+      `${apiHost()}/1/clouddrive/share/sharepage/token?pr=ucpro&fr=pc`,
       'POST', this.headers(), JSON.stringify(body), 0);
     const data: Record<string, Object> | null = bodyJson(resp);
     const inner: Record<string, Object> | null =
@@ -101,11 +102,11 @@ export class QuarkShare {
       const msg: string = data !== null ? asString(data['message']) : '';
       logWarn(`[r880] quark token failed HTTP ${resp.code} code=${code} msg=${msg}`);
       if (!(/passcode|password|提取码|密码/i.test(msg) || code === 41006)) {
-        logLoginHint(LOGIN_HINT_QUARK);
+        logLoginHint(loginHintText('quark'));
       }
       this.lastError = /passcode|password|提取码|密码/i.test(msg) || code === 41006 ?
         '该分享需要提取码，请把提取码加到链接后重试（如链接后加 ?pwd=提取码）' :
-        `夸克分享解析失败：${LOGIN_HINT_QUARK}`;
+        `夸克分享解析失败：${loginHintText('quark')}`;
       return false;
     }
     this.stoken = stoken;
@@ -120,7 +121,7 @@ export class QuarkShare {
       `&_fetch_banner=0&_fetch_share=0&_fetch_total=1` +
       `&_sort=${encodeURIComponent('file_type:asc,file_name:asc')}`;
     const resp: RawHttpResponse = await HttpClient.fetchRaw(
-      `${API_HOST}/1/clouddrive/share/sharepage/detail?${q}`,
+      `${apiHost()}/1/clouddrive/share/sharepage/detail?${q}`,
       'GET', this.headers(), '', 0);
     const data: Record<string, Object> | null = bodyJson(resp);
     const inner: Record<string, Object> | null =
@@ -215,8 +216,8 @@ export class QuarkShare {
         logWarn(`[r880] quark no candidates scanned=${scanned}`);
         const failed: PageMediaResult = new PageMediaResult();
         failed.pageUrl = shareUrl;
-        logLoginHint(LOGIN_HINT_QUARK);
-        failed.noteText = `夸克分享里没有可下载文件。${LOGIN_HINT_QUARK}`;
+        logLoginHint(loginHintText('quark'));
+        failed.noteText = `夸克分享里没有可下载文件。${loginHintText('quark')}`;
         return failed;
       }
       result.title = '夸克网盘';
@@ -286,7 +287,7 @@ export class QuarkShare {
       `&stoken=${encodeURIComponent(self.stoken)}&fid=${encodeURIComponent(fid)}` +
       `&fid_token=${encodeURIComponent(self.fidTokens.get(fid) as string)}`;
     const resp: RawHttpResponse = await HttpClient.fetchRaw(
-      `${PREVIEW_HOST}/1/clouddrive/share/sharepage/rich_text/preview?${q}`,
+      `${previewHost()}/1/clouddrive/share/sharepage/rich_text/preview?${q}`,
       'GET', self.headers(), '', 0);
     const data: Record<string, Object> | null = bodyJson(resp);
     const inner: Record<string, Object> | null =

@@ -5,6 +5,7 @@
  */
 import preferences from '@ohos.data.preferences';
 import { logInfo, logWarn } from '../utils/Logger';
+import { CloudConfig } from './CloudConfig';
 
 const PREFS_NAME = 'onedm_lite_shortcuts';
 
@@ -115,7 +116,12 @@ export class ShortcutStore {
   }
 
   getAll(): ShortcutItem[] {
-    return this.items.slice();
+    if (this.items.length > 0) {
+      return this.items.slice();
+    }
+    // r1021：用户未自建时用云端默认快捷方式（不落盘、不覆盖用户数据）
+    return CloudConfig.get().shortcuts.map((x): ShortcutItem =>
+      new ShortcutItem(x.title, x.url, '#1A73E8'));
   }
 
   async add(title: string, url: string, color: string): Promise<boolean> {

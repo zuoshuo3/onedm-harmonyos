@@ -32,7 +32,8 @@ const CREATE_TASK_TABLE: string =
   "artifact_paths TEXT DEFAULT '[]', quality_key TEXT DEFAULT '', " +
   'quality_bandwidth INTEGER DEFAULT 0, quality_height INTEGER DEFAULT 0, ' +
   "web_page_source_url TEXT DEFAULT '', gallery_visible INTEGER DEFAULT 1, " +
-  "completed_at INTEGER DEFAULT 0, resume_record TEXT DEFAULT '')";
+  "completed_at INTEGER DEFAULT 0, resume_record TEXT DEFAULT '', " +
+  'total_size_estimated INTEGER DEFAULT 0, hls_relay_generic INTEGER DEFAULT 0)';
 
 const CREATE_SEGMENT_TABLE: string =
   'CREATE TABLE IF NOT EXISTS segments (' +
@@ -60,7 +61,7 @@ const TASK_COLUMNS: string[] = ['id', 'url', 'file_name', 'file_path', 'total_si
   'hls_total_segments', 'speed_limit_kb', 'scheduled_at', 'audio_url',
   'mirror_urls', 'priority', 'artifact_paths', 'quality_key',
   'quality_bandwidth', 'quality_height', 'web_page_source_url', 'gallery_visible',
-  'completed_at', 'resume_record'];
+  'completed_at', 'resume_record', 'total_size_estimated', 'hls_relay_generic'];
 
 const TASK_COLUMNS_LITE: string[] = ['id', 'url', 'file_name', 'file_path', 'total_size',
   'downloaded_size', 'status', 'speed', 'created_at', 'error_message',
@@ -69,7 +70,8 @@ const TASK_COLUMNS_LITE: string[] = ['id', 'url', 'file_name', 'file_path', 'tot
   'hls_done_segments', 'hls_playlist_key', 'hls_bytes_done', 'hls_total_segments',
   'speed_limit_kb', 'scheduled_at', 'audio_url', 'mirror_urls', 'priority',
   'artifact_paths', 'quality_key', 'quality_bandwidth', 'quality_height', 'web_page_source_url',
-  'gallery_visible', 'completed_at', 'resume_record'];
+  'gallery_visible', 'completed_at', 'resume_record', 'total_size_estimated',
+  'hls_relay_generic'];
 
 export class DownloadStore {
   private static instance: DownloadStore | null = null;
@@ -144,7 +146,9 @@ export class DownloadStore {
       "quality_key TEXT DEFAULT ''", 'quality_bandwidth INTEGER DEFAULT 0',
       'quality_height INTEGER DEFAULT 0',
       "web_page_source_url TEXT DEFAULT ''", 'gallery_visible INTEGER DEFAULT 1',
-      'completed_at INTEGER DEFAULT 0', "resume_record TEXT DEFAULT ''"];
+      'completed_at INTEGER DEFAULT 0', "resume_record TEXT DEFAULT ''",
+      'total_size_estimated INTEGER DEFAULT 0',
+      'hls_relay_generic INTEGER DEFAULT 0'];
     const existingColumns: Set<string> = new Set<string>();
     const pragmaSet: relationalStore.ResultSet =
       await store.querySql('PRAGMA table_info(downloads)');
@@ -225,7 +229,9 @@ export class DownloadStore {
       web_page_source_url: task.webPageSourceUrl,
       gallery_visible: 1,
       completed_at: task.completedAt,
-      resume_record: resumeRecordJson(task)
+      resume_record: resumeRecordJson(task),
+      total_size_estimated: task.totalSizeEstimated ? 1 : 0,
+      hls_relay_generic: task.hlsRelayGeneric ? 1 : 0
     };
     // 清单正文只在确实持有它时才写，避免用空串覆盖库里已有的值
     if (includePlaylist) {
@@ -403,6 +409,36 @@ export class DownloadStore {
     });
   }
 
+  /** 偷段落库：原段 end_pos 缩短 + 新段插入同一事务，崩溃恢复
+   * 分段区间仍无缝覆盖，不出现空洞/重叠。 */
+  async splitSegment(taskId: string, victim: SegmentInfo,
+    stolen: SegmentInfo): Promise<void> {
+    await this.enqueueTaskWrite(taskId, async () => {
+      const store: relationalStore.RdbStore = this.checkInit();
+      store.beginTransaction();
+      try {
+        const predicates: relationalStore.RdbPredicates =
+          new relationalStore.RdbPredicates(TABLE_SEGMENT);
+        predicates.equalTo('task_id', taskId);
+        predicates.equalTo('seg_index', victim.index);
+        await store.update({ end_pos: victim.end }, predicates);
+        await store.insert(TABLE_SEGMENT, {
+          task_id: taskId,
+          seg_index: stolen.index,
+          start_pos: stolen.start,
+          end_pos: stolen.end,
+          downloaded: stolen.downloaded,
+          status: stolen.status,
+          fail_count: stolen.failCount
+        });
+        store.commit();
+      } catch (e) {
+        store.rollBack();
+        throw e instanceof Error ? e : new Error('偷段落库失败');
+      }
+    });
+  }
+
   /** 整任务的分段重置（远端文件变化后重下用）：删旧+写新同一事务，
    *  插入失败或进程中断不会把旧分段信息一起丢掉 */
   async resetSegments(taskId: string, segments: SegmentInfo[]): Promise<void> {
@@ -572,6 +608,14 @@ export class DownloadStore {
     const resumeCol: number = resultSet.getColumnIndex('resume_record');
     if (resumeCol >= 0 && !resultSet.isColumnNull(resumeCol)) {
       task.resumeRecordJson = resultSet.getString(resumeCol);
+    }
+    const estCol: number = resultSet.getColumnIndex('total_size_estimated');
+    if (estCol >= 0 && !resultSet.isColumnNull(estCol)) {
+      task.totalSizeEstimated = resultSet.getLong(estCol) === 1;
+    }
+    const relayCol: number = resultSet.getColumnIndex('hls_relay_generic');
+    if (relayCol >= 0 && !resultSet.isColumnNull(relayCol)) {
+      task.hlsRelayGeneric = resultSet.getLong(relayCol) === 1;
     }
     const sourceUrlCol: number = resultSet.getColumnIndex('web_page_source_url');
     if (sourceUrlCol >= 0 && !resultSet.isColumnNull(sourceUrlCol)) {

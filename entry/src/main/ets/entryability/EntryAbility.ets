@@ -56,6 +56,7 @@ import { GenericSiteParser } from '../services/GenericSiteParser';
 import { WeixinChannelsShare } from '../services/WeixinChannelsShare';
 import { QuarkShare } from '../services/QuarkShare';
 import { BaiduShare } from '../services/BaiduShare';
+import { AliShare } from '../services/AliShare';
 import { PikPakShare } from '../services/PikPakShare';
 import { OneDriveShare } from '../services/OneDriveShare';
 
@@ -74,6 +75,8 @@ export default class EntryAbility extends UIAbility {
    * 时设置还没初始化，只能先存静态字段，onWindowStageCreate 里引擎就绪后再
    * 按智能下载开关分流；热启动（onNewWant）当场分流。 */
   static pendingSharedUrl: string = '';
+  /** r1048：批量/智能下载里排队的网页链接，首页逐条通用解析 */
+  static pendingSharedQueue: string[] = [];
   /** tvbox-harmony 批量下载：冷启动暂存的批量请求（url + 可选文件名）与唤起参数 */
   static pendingExternalItems: ExternalDownloadItem[] = [];
   static pendingExternalAutoStart: boolean = false;
@@ -90,6 +93,11 @@ export default class EntryAbility extends UIAbility {
   /** r491：把分享链接暂存给首页消费（静态字段供冷启动兜底、AppStorage 供已
    * 运行的首页 Watch 立即反应，与 r382 通知点击同一套双路暂存） */
   private static stashSharedUrl(url: string): void {
+    if (EntryAbility.pendingSharedUrl.length > 0) {
+      EntryAbility.pendingSharedQueue.push(url);
+      logInfo(`[r1048] 网页链接排队通用解析 queue=${EntryAbility.pendingSharedQueue.length}`);
+      return;
+    }
     EntryAbility.pendingSharedUrl = url;
     AppStorage.setOrCreate<string>('sharedInUrl', url);
     logInfo(`外部分享链接已暂存，待首页处理: ${redactUrlForLog(url)}`);
@@ -230,8 +238,41 @@ export default class EntryAbility extends UIAbility {
     logInfo(`收到批量下载清单，等待用户勾选: ${items.length} 条`);
   }
 
+  /** r1048：外部链接是不是文件直链（已知扩展名/ftp）；网页链接不能直接
+   * addTask 只嗅探，须暂存首页走通用解析（yt-dlp/gallery-dl/cobalt） */
+  private static isDirectExternalUrl(url: string): boolean {
+    if (url.startsWith('ftp://')) { return true; }
+    const path: string = url.split('?')[0].split('#')[0].toLowerCase();
+    const dot: number = path.lastIndexOf('.');
+    const slash: number = path.lastIndexOf('/');
+    if (dot <= slash || dot < 0) { return false; }
+    const ext: string = path.substring(dot + 1);
+    const exts: string[] = ['hap','apk','aab','ipa','exe','msi','dmg','pkg','deb','rpm',
+      'appimage','zip','rar','7z','tar','gz','tgz','bz2','xz','zst','iso','img','bin',
+      'mp4','mkv','mov','webm','m4v','ts','m2ts','avi','wmv','flv','mpg','mpeg','3gp',
+      'rmvb','vob','m3u8','mpd','mp3','m4a','aac','flac','wav','ogg','opus','wma','ape',
+      'jpg','jpeg','png','gif','webp','bmp','svg','heic','heif','avif','tif','tiff','ico',
+      'pdf','doc','docx','xls','xlsx','ppt','pptx','txt','csv','md','epub','mobi','azw3',
+      'chm','srt','ass','vtt','json','xml','ttf','otf','woff','woff2','torrent'];
+    return exts.includes(ext);
+  }
+
   /** 批量 / 单条外部下载入队并启动（addTask 逐个探测，startTask 不阻塞后续入队） */
   static enqueueExternalItems(items: ExternalDownloadItem[], headersJson: string): void {
+    if (items.length === 0) { return; }
+    // r1048：批量清单里的网页/平台链接逐条转通用解析，不直接建任务嗅探；
+    // 文件直链照旧入队。带自定义请求头的直链口径不变（网页项不带头解析）。
+    const directItems: ExternalDownloadItem[] = [];
+    for (const item of items) {
+      if (EntryAbility.isPlatformShareUrl(item.url) ||
+        !EntryAbility.isDirectExternalUrl(item.url)) {
+        logInfo('[r1048] 外部清单网页链接转通用解析');
+        EntryAbility.stashSharedUrl(item.url);
+      } else {
+        directItems.push(item);
+      }
+    }
+    items = directItems;
     if (items.length === 0) { return; }
     const engine: DownloadEngine = DownloadEngine.getInstance();
     const run = async (): Promise<void> => {
@@ -276,7 +317,8 @@ export default class EntryAbility extends UIAbility {
     const m: RegExpExecArray | null = /^https?:\/\/([^/?#]+)/i.exec(url);
     const host: string = m !== null ? m[1].toLowerCase() : '';
     return WeixinChannelsShare.isShareUrl(url) || QuarkShare.isShareHost(host) ||
-      BaiduShare.isShareHost(host) || PikPakShare.isShareHost(host) ||
+      BaiduShare.isShareHost(host) || AliShare.isShareHost(host) ||
+      PikPakShare.isShareHost(host) ||
       OneDriveShare.isShareHost(host) ||
       GenericSiteParser.specificRuleName(url).length > 0;
   }
@@ -289,7 +331,11 @@ export default class EntryAbility extends UIAbility {
       EntryAbility.stashSharedUrl(url);
       return;
     }
-    if (!SettingsStore.getInstance().smartDownload) {
+    if (!SettingsStore.getInstance().smartDownload ||
+      !EntryAbility.isDirectExternalUrl(url)) {
+      // r1048：智能下载开着，网页链接也不能直接 addTask 只嗅探
+      // （E-Hentai 等图集站拿不到 gallery-dl 候选），转首页通用解析
+      logInfo('[r1048] 分享网页链接转通用解析');
       EntryAbility.stashSharedUrl(url);
       return;
     }

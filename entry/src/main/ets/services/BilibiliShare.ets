@@ -25,8 +25,9 @@ import webview from '@ohos.web.webview';
 import { HashUtil } from './HashUtil';
 import { HttpClient, RawHttpResponse } from '../utils/HttpClient';
 import { logInfo } from '../utils/Logger';
-import { LOGIN_HINT_BILIBILI_HD, LOGIN_HINT_BILIBILI_NEED, logLoginHint } from '../utils/LoginHints';
+import { logLoginHint, loginHintText } from '../utils/LoginHints';
 import { hostMatchesAny, hostnameOf } from '../utils/UrlUtils';
+import { CloudConfig } from './CloudConfig';
 
 /** 一条原始候选（ShareParser 据此组装 ShareCandidate） */
 export class BilibiliCandidate {
@@ -91,8 +92,8 @@ const DESKTOP_UA: string =
 const MOBILE_UA: string =
   'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 ' +
   '(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36';
-const API_BASE: string = 'https://api.bilibili.com';
-const HOME_REFERER: string = 'https://www.bilibili.com/';
+function apiBase(): string { return CloudConfig.endpoint('bilibiliApi', 'https://api.bilibili.com'); }
+function homeReferer(): string { return CloudConfig.endpoint('bilibiliHome', 'https://www.bilibili.com/'); }
 
 function asRecord(v: Object | undefined): Record<string, Object> | null {
   if (v === undefined || v === null || typeof v !== 'object' || Array.isArray(v)) {
@@ -260,7 +261,7 @@ export class BilibiliShare {
     const base: string = safeName(
       author.length > 0 ? `${author}_${fullTitle}` : fullTitle, 'B站视频');
     const referer: string = bvid.length > 0 ?
-      `https://www.bilibili.com/video/${bvid}/` : HOME_REFERER;
+      `https://www.bilibili.com/video/${bvid}/` : homeReferer();
     const rights: Record<string, Object> | null = asRecord(data['rights']);
     const paid: boolean = (rights !== null &&
       (asNumber(rights['pay']) !== 0 || asNumber(rights['ugc_pay']) !== 0 ||
@@ -494,7 +495,7 @@ export class BilibiliShare {
       `login=${login ? 1 : 0} pages=${pages.length} page=${ids.page}`);
     if (!login) {
       // r951：未登录画质上限写清日志，用户看日志就知道去哪登录拿高清
-      logLoginHint(LOGIN_HINT_BILIBILI_HD);
+      logLoginHint(loginHintText('bilibiliHd'));
     }
     out.title = fullTitle;
     out.author = author;
@@ -570,7 +571,7 @@ export class BilibiliShare {
       let cur: string = url;
       for (let i: number = 0; i < 6; i++) {
         const resp: RawHttpResponse | null = await BilibiliShare.getRaw(
-          cur, cookie, HOME_REFERER, 'text/html', uas[round], 0);
+          cur, cookie, homeReferer(), 'text/html', uas[round], 0);
         if (resp === null) {
           logInfo(`[r945] b23 hop round=${round} i=${i} resp=null`);
           break;
@@ -604,7 +605,7 @@ export class BilibiliShare {
     }
     // 自动跟跳兜底：系统跟完重定向后扫最终页正文抠 BV/canonical
     const resp: RawHttpResponse | null = await BilibiliShare.getRaw(
-      url, cookie, HOME_REFERER, 'text/html', MOBILE_UA, -1);
+      url, cookie, homeReferer(), 'text/html', MOBILE_UA, -1);
     if (resp !== null) {
       logInfo(`[r945] b23 auto code=${resp.code} bytes=${resp.body.byteLength}`);
       const fromBody: string = BilibiliShare.urlFromBody(bodyText(resp));
@@ -701,7 +702,7 @@ export class BilibiliShare {
     cookie: string): Promise<ApiOutcome> {
     const out: ApiOutcome = new ApiOutcome();
     const resp: RawHttpResponse | null =
-      await BilibiliShare.getRaw(url, cookie, HOME_REFERER, 'application/json');
+      await BilibiliShare.getRaw(url, cookie, homeReferer(), 'application/json');
     if (resp === null) {
       return out;
     }
@@ -739,7 +740,7 @@ export class BilibiliShare {
         outcome = await BilibiliShare.tryWbi(wbiPath, params, cookie, attempts);
       } else {
         outcome = await BilibiliShare.getJson(
-          `${API_BASE}${plainPath}?${BilibiliShare.queryOf(params)}`, cookie);
+          `${apiBase()}${plainPath}?${BilibiliShare.queryOf(params)}`, cookie);
         attempts.push(`plain ${outcome.status}/` +
           `${outcome.root !== null ? asNumber(outcome.root['code']) : '-'}`);
       }
@@ -779,7 +780,7 @@ export class BilibiliShare {
     const query: string = BilibiliShare.queryOf(signed);
     const wRid: string = await HashUtil.md5Text(query + mixin);
     const outcome: ApiOutcome = await BilibiliShare.getJson(
-      `${API_BASE}${wbiPath}?${query}&w_rid=${wRid}`, cookie);
+      `${apiBase()}${wbiPath}?${query}&w_rid=${wRid}`, cookie);
     attempts.push(`wbi ${outcome.status}/` +
       `${outcome.root !== null ? asNumber(outcome.root['code']) : '-'}`);
     return outcome;
@@ -815,8 +816,8 @@ export class BilibiliShare {
       return 'B站视频不存在、已删除或为私密视频';
     }
     if (code === -101 && !login) {
-      logLoginHint(LOGIN_HINT_BILIBILI_NEED);
-      return `B站解析失败：${LOGIN_HINT_BILIBILI_NEED}`;
+      logLoginHint(loginHintText('bilibiliNeed'));
+      return `B站解析失败：${loginHintText('bilibiliNeed')}`;
     }
     if (code === -403 || code === 62002 || code === 62004 || code === -10403) {
       return (login ? 'B站视频受权限/地区限制，当前账号无法解析' :
@@ -838,7 +839,7 @@ export class BilibiliShare {
       return BilibiliShare.mixinKey;
     }
     const nav: ApiOutcome = await BilibiliShare.getJson(
-      `${API_BASE}/x/web-interface/nav`, cookie);
+      `${apiBase()}/x/web-interface/nav`, cookie);
     const navData: Record<string, Object> | null =
       nav.root !== null ? asRecord(nav.root['data']) : null;
     const wbi: Record<string, Object> | null =
@@ -852,7 +853,7 @@ export class BilibiliShare {
       }
     }
     const resp: RawHttpResponse | null = await BilibiliShare.getRaw(
-      HOME_REFERER, cookie, HOME_REFERER, 'text/html');
+      homeReferer(), cookie, homeReferer(), 'text/html');
     if (resp !== null && resp.code === 200) {
       const html: string = bodyText(resp);
       const img: RegExpExecArray | null =
@@ -897,7 +898,7 @@ export class BilibiliShare {
       `${ids.bvid.length > 0 ? ids.bvid : `av${ids.aid}`}/`;
     for (let i: number = 0; i < 4; i++) {
       const resp: RawHttpResponse | null = await BilibiliShare.getRaw(
-        cur, cookie, HOME_REFERER, 'text/html');
+        cur, cookie, homeReferer(), 'text/html');
       if (resp === null) {
         return null;
       }
@@ -940,7 +941,7 @@ export class BilibiliShare {
     idParams: Record<string, string>,
     cookie: string): Promise<Record<string, Object> | null> {
     const outcome: ApiOutcome = await BilibiliShare.getJson(
-      `${API_BASE}/x/player/pagelist?${BilibiliShare.queryOf(idParams)}`, cookie);
+      `${apiBase()}/x/player/pagelist?${BilibiliShare.queryOf(idParams)}`, cookie);
     const list: Record<string, Object>[] = [];
     if (outcome.root !== null && asNumber(outcome.root['code']) === 0) {
       for (const node of asArray(outcome.root['data'])) {

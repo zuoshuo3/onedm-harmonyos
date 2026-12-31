@@ -70,7 +70,7 @@ export struct History {
       }
       Text(e.url).fontSize(12).fontColor(Theme.muted()).maxLines(1)
       Text(new Date(e.visitedAt).toLocaleString()).fontSize(12).fontColor(Theme.muted())
-    }.padding(12).width('100%')
+    }.padding(12).width('100%').alignItems(HorizontalAlign.Start)
     .backgroundColor(Theme.surface())
     .borderRadius(8)
     .margin({ bottom: 8 })

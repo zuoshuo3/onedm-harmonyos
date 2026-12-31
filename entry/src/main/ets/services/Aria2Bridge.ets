@@ -9,11 +9,14 @@
  * 当第 5 个参数传给 native；默认值 = 用户实测能下通的那套（奇妙下载截图，2026-11-24）：
  * User-Agent Transmission/2.94，16 线程，最小分片 20MB，单服务器 16 连接，
  * 超时 60s，重试 5 次，预分配 none，磁盘缓存 16MB，断点续传开。
+ * split/单服务器连接数可在 Aria2 设置页改，上限 32（SettingsStore
+ * 存值校验与 aria2OptionsString 拼串双夹，本桥不另设上限）。
  */
 import fs from '@ohos.file.fs';
 import util from '@ohos.util';
 import aria2 from 'libentry.so';
 import { SettingsStore } from './SettingsStore';
+import { CloudConfig, CloudDownloadPolicy } from './CloudConfig';
 import { logInfo, logWarn } from '../utils/Logger';
 
 /** 把请求头 Record 转成 "Key: Value\r\n..." 串（native 侧按行拆）。 */
@@ -370,6 +373,12 @@ async function downloadOrThrow(url: string, outPath: string,
     // 不分片 + r603 强制 split=1 → googlevideo 单连接限速 ~32KB/s。
     // 修法：把 min-split-size 降到 1M，让 9.5MB 音频同样切成多片并发下载；
     // split/max-connection/timeout/max-tries 全部恢复并发默认，不再单连接。
+    const dlPolicy: CloudDownloadPolicy | null = CloudConfig.policyForUrl(url);
+    if (dlPolicy !== null && dlPolicy.aria2MinSplitMb > 0) {
+      const minSplit: string = `min-split-size=${Math.max(1, Math.floor(dlPolicy.aria2MinSplitMb))}M`;
+      baseOptions = baseOptions.split('\n').map((line: string): string =>
+        line.startsWith('min-split-size=') ? minSplit : line).join('\n');
+    }
     if (parallelSmallStream) {
       baseOptions = baseOptions.split('\n').map((line: string): string => {
         if (line.startsWith('min-split-size=')) {

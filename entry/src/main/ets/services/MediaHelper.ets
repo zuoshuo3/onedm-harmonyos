@@ -25,6 +25,7 @@ import { PublicDownloadDir } from './PublicDownloadDir';
 import { logInfo, logWarn } from '../utils/Logger';
 import { readFullyExact, writeTextFully } from '../utils/FsIo';
 import { sanitizeFileName } from '../utils/UrlUtils';
+import { CloudConfig } from './CloudConfig';
 
 /**
  * exportToPublicDir 的返回：path 为导出后的原始路径（'' 表示未导出），
@@ -75,6 +76,41 @@ export class MediaHelper {
     new Map<string, Promise<string | boolean>>();
   /** 正在删相册副本的源路径计数，登记与之相撞时排队待补登 */
   private static galleryDeletingPaths: Map<string, number> = new Map<string, number>();
+  /** 同名同大小资产登记在途表（防两任务并发各建一份，第二个等完再认领） */
+  private static galleryAssetInflight: Map<string, Promise<string | boolean>> =
+    new Map<string, Promise<string | boolean>>();
+  /** WebP 待判定/待转 JPEG 的任务与源路径：转换落定前禁止按 .webp 登记，
+   * 否则后处理先登记 .webp、转换完再登记 .jpg，相册双份。标记由
+   * ImageExtensionFixer 在完成监听里同步打、转换链 finally 清。 */
+  private static webpPendingTasks: Set<string> = new Set<string>();
+  private static webpPendingPaths: Set<string> = new Set<string>();
+  /** 本进程刚登记/认领的资产 URI → 时刻：媒体库索引有滞后，刚建的资产
+   * 按大小+显示名立刻查不到，prune 不能据此误判「已被删除」摘映射，
+   * 否则第二个登记入口重登出双份（2026-12-30 小红书真机日志）。 */
+  private static recentGalleryAssets: Map<string, number> =
+    new Map<string, number>();
+
+  static markWebpConvertPending(taskId: string, filePath: string): void {
+    if (taskId.length > 0) {
+      MediaHelper.webpPendingTasks.add(taskId);
+    }
+    if (filePath.length > 0) {
+      MediaHelper.webpPendingPaths.add(filePath);
+    }
+  }
+
+  static clearWebpConvertPending(taskId: string, filePath: string): void {
+    MediaHelper.webpPendingTasks.delete(taskId);
+    MediaHelper.webpPendingPaths.delete(filePath);
+  }
+
+  static isWebpConvertPendingTask(taskId: string): boolean {
+    return MediaHelper.webpPendingTasks.has(taskId);
+  }
+
+  private static isWebpConvertPendingPath(filePath: string): boolean {
+    return MediaHelper.webpPendingPaths.has(filePath);
+  }
   /** 本应用登记过的临时文件（规范化路径）；清理只认登记过的与应用专属命名 */
   private static registeredTempPaths: Set<string> = new Set<string>();
 
@@ -776,17 +812,163 @@ export class MediaHelper {
   }
 
 
-  /** r1003：映射指向的相册资产被用户删掉时摘映射，允许重新登记自愈 */
+  /**
+   * r1003：映射指向的相册资产被用户删掉时摘映射，允许重新登记自愈。
+   * 误摘防护（2026-12-30 小红书双份真机日志）：刚登记的资产媒体库
+   * 索引滞后，按大小+显示名同秒查不到 ≠ 已删除——旧口径据此摘映射，
+   * 第二个登记入口随即重建一份，相册双份。新口径三道门全过才摘：
+   * ① 新登记宽限期（本进程登记/认领 180 秒内、或源文件刚落盘
+   *    180 秒内）不摘；② 按资产 URI 直查（不依赖大小/显示名索引），
+   *    查到不摘、查询失败（未知）不摘；③ 大小+显示名查询也确认
+   *    不在才摘。任一未知都保留映射，宁可晚自愈不可误摘出双份。
+   */
   private static async pruneMissingGalleryAsset(context: common.UIAbilityContext,
     filePath: string, fileName: string): Promise<void> {
     const uri: string = MediaHelper.validGalleryUri(filePath);
     if (uri.length === 0) { return; }
     let size: number = 0;
-    try { size = fs.statSync(filePath).size; } catch (e) { return; }
+    let mtime: number = 0;
+    try {
+      const stat: fs.Stat = fs.statSync(filePath);
+      size = stat.size;
+      mtime = stat.mtime;
+    } catch (e) { return; }
     if (size <= 0) { return; }
-    const q: GalleryAssetQuery = await MediaHelper.queryGalleryAssets(context, size, fileName);
+    const now: number = Date.now();
+    const recentAt: number = MediaHelper.recentGalleryAssets.get(uri) ?? 0;
+    if (recentAt > 0 && now - recentAt < 180000) {
+      return;
+    }
+    if (mtime > 100000000000 && mtime <= now && now - mtime < 180000) {
+      return;
+    }
+    const byUri: GalleryAssetQuery =
+      await MediaHelper.queryGalleryAssetByUri(context, uri);
+    if (!byUri.ok || byUri.uris.includes(uri)) {
+      return;
+    }
+    const q: GalleryAssetQuery =
+      await MediaHelper.queryGalleryAssets(context, size, fileName);
     if (q.ok && !q.uris.includes(uri)) {
+      logInfo(`相册资产确认不在（URI直查+大小显示名双查均无）: ${fileName}`);
       MediaHelper.pruneGalleryMapEntry(filePath, '相册资产已被删除');
+      MediaHelper.recentGalleryAssets.delete(uri);
+    }
+  }
+
+  /** 按资产 URI 直查相册（ok=false 未知）；不依赖大小/显示名索引 */
+  private static async queryGalleryAssetByUri(context: common.UIAbilityContext,
+    assetUri: string): Promise<GalleryAssetQuery> {
+    MediaHelper.stashGalleryContext(context);
+    try {
+      const helper: photoAccessHelper.PhotoAccessHelper =
+        photoAccessHelper.getPhotoAccessHelper(context);
+      const predicates: dataSharePredicates.DataSharePredicates =
+        new dataSharePredicates.DataSharePredicates();
+      predicates.equalTo(photoAccessHelper.PhotoKeys.URI, assetUri);
+      const fetchResult: photoAccessHelper.FetchResult<photoAccessHelper.PhotoAsset> =
+        await helper.getAssets({
+          fetchColumns: [photoAccessHelper.PhotoKeys.URI],
+          predicates: predicates
+        });
+      const uris: string[] = [];
+      try {
+        const assets: Array<photoAccessHelper.PhotoAsset> =
+          await fetchResult.getAllObjects();
+        for (const asset of assets) {
+          uris.push(`${asset.get(photoAccessHelper.PhotoKeys.URI)}`);
+        }
+      } finally {
+        fetchResult.close();
+      }
+      return { ok: true, uris: uris };
+    } catch (e) {
+      logWarn(`相册资产URI直查失败（未知，不摘映射）: ${(e as Error).message}`);
+      return { ok: false, uris: [] };
+    }
+  }
+
+  /**
+   * 登记前相册侧去重：映射查不到（路径变了/映射丢失/旧包遗留）时，
+   * 按大小+显示名查相册，已有同名同大小资产就认领映射、不再新建，
+   * 兜住所有路径变化类双份。只认领「无映射」或「映射源文件已不存在」
+   * 的资产；映射源文件还在的是另一个任务的正本（同内容下两次），
+   * 不抢，照常新建。查询失败（ok=false）返回 '' 走原登记流程。
+   */
+  private static async adoptExistingGalleryAsset(context: common.UIAbilityContext,
+    filePath: string, fileName: string): Promise<string> {
+    let size: number = 0;
+    try {
+      size = fs.statSync(filePath).size;
+    } catch (e) {
+      return '';
+    }
+    if (size <= 0) {
+      return '';
+    }
+    const q: GalleryAssetQuery =
+      await MediaHelper.queryGalleryAssets(context, size, fileName);
+    if (!q.ok || q.uris.length === 0) {
+      return '';
+    }
+    const mappedSource: Map<string, string> = new Map<string, string>();
+    MediaHelper.loadGalleryMap().forEach((value: string, key: string): void => {
+      const uri: string = MediaHelper.galleryUriOf(value);
+      if (uri.length > 0 && !mappedSource.has(uri)) {
+        mappedSource.set(uri, key);
+      }
+    });
+    for (const uri of q.uris) {
+      const source: string = mappedSource.get(uri) ?? '';
+      if (source.length === 0 || source === filePath) {
+        MediaHelper.adoptGalleryCopy(context, filePath, uri);
+        logInfo(`相册登记去重（已有同名同大小资产，认领不新建）: ${fileName}`);
+        return uri;
+      }
+      let sourceExists: boolean = true;
+      try {
+        sourceExists = fs.accessSync(source);
+      } catch (e) {
+        // 状态未知不抢别人的资产
+        sourceExists = true;
+      }
+      if (!sourceExists) {
+        MediaHelper.adoptGalleryCopy(context, filePath, uri);
+        logInfo(`相册登记去重（旧映射源已不存在，认领不新建）: ${fileName}`);
+        return uri;
+      }
+    }
+    return '';
+  }
+
+  /** 同名同大小资产键（读不到大小返回 ''，不参与并发去重） */
+  private static galleryAssetKey(filePath: string, fileName: string): string {
+    try {
+      const size: number = fs.statSync(filePath).size;
+      return size > 0 ? `asset:${fileName}:${size}` : '';
+    } catch (e) {
+      return '';
+    }
+  }
+
+  /** 等同名同大小的在途登记落定，之后本方登记走认领去重不再新建 */
+  private static async waitGalleryAssetInflight(assetKey: string): Promise<void> {
+    if (assetKey.length === 0) {
+      return;
+    }
+    let guard: number = 0;
+    while (guard < 10) {
+      const inflight: Promise<string | boolean> | undefined =
+        MediaHelper.galleryAssetInflight.get(assetKey);
+      if (inflight === undefined) {
+        return;
+      }
+      guard++;
+      try {
+        await inflight;
+      } catch (e) {
+        // 对方失败本方照常登记
+      }
     }
   }
 
@@ -809,14 +991,26 @@ export class MediaHelper {
       const result: string | boolean = await inflight;
       return typeof result === 'string' ? result : '';
     }
+    const assetKey: string = MediaHelper.galleryAssetKey(filePath, fileName);
+    while (assetKey.length > 0 &&
+      MediaHelper.galleryAssetInflight.has(assetKey)) {
+      await MediaHelper.waitGalleryAssetInflight(assetKey);
+    }
     const task: Promise<string> =
       MediaHelper.registerVideoInGalleryOnce(context, filePath, fileName);
     MediaHelper.galleryInflight.set(key, task);
+    if (assetKey.length > 0) {
+      MediaHelper.galleryAssetInflight.set(assetKey, task);
+    }
     try {
       return await task;
     } finally {
       if (MediaHelper.galleryInflight.get(key) === task) {
         MediaHelper.galleryInflight.delete(key);
+      }
+      if (assetKey.length > 0 &&
+        MediaHelper.galleryAssetInflight.get(assetKey) === task) {
+        MediaHelper.galleryAssetInflight.delete(assetKey);
       }
     }
   }
@@ -843,10 +1037,22 @@ export class MediaHelper {
     if (MediaHelper.shouldSkipGalleryCopy(filePath, fileName)) {
       return MediaHelper.validGalleryUri(filePath);
     }
+    const adoptedUri: string =
+      await MediaHelper.adoptExistingGalleryAsset(context, filePath, fileName);
+    if (adoptedUri.length > 0) {
+      return adoptedUri;
+    }
     // 后台不申请权限（鸿蒙禁止后台拉起授权弹窗）：未授权排队等回前台补登
     if (!MediaHelper.hasGalleryWritePermission()) {
       MediaHelper.enqueuePendingGallery(filePath, fileName, 'video');
       logInfo(`相册写入权限未授权，已排队待回前台补登: ${fileName}`);
+      return '';
+    }
+    // 建资产前复验源文件：上面 prune 是异步的，期间文件可能已被
+    // 分类归位/移动搬走；源已不在就不建空资产，免得写失败后清理
+    // 残缺资产弹系统删除确认（真机日志实证）。新路径那次登记会补上。
+    if (!MediaHelper.pathReadable(filePath)) {
+      logWarn(`相册登记跳过（源文件已移动）: ${filePath}`);
       return '';
     }
     let assetUri: string = '';
@@ -895,14 +1101,26 @@ export class MediaHelper {
       const result: string | boolean = await inflight;
       return result === true;
     }
+    const assetKey: string = MediaHelper.galleryAssetKey(filePath, fileName);
+    while (assetKey.length > 0 &&
+      MediaHelper.galleryAssetInflight.has(assetKey)) {
+      await MediaHelper.waitGalleryAssetInflight(assetKey);
+    }
     const task: Promise<boolean> =
       MediaHelper.registerImageInGalleryOnce(context, filePath, fileName);
     MediaHelper.galleryInflight.set(key, task);
+    if (assetKey.length > 0) {
+      MediaHelper.galleryAssetInflight.set(assetKey, task);
+    }
     try {
       return await task;
     } finally {
       if (MediaHelper.galleryInflight.get(key) === task) {
         MediaHelper.galleryInflight.delete(key);
+      }
+      if (assetKey.length > 0 &&
+        MediaHelper.galleryAssetInflight.get(assetKey) === task) {
+        MediaHelper.galleryAssetInflight.delete(assetKey);
       }
     }
   }
@@ -929,13 +1147,30 @@ export class MediaHelper {
     if (!exists) {
       return false;
     }
+    // WebP 待判定/待转 JPEG：转换落定前不按 .webp 登记，免 .webp+.jpg 双份；
+    // 转换链收尾会登记最终文件，补登队列里的条目保留下次再试
+    if (MediaHelper.isWebpConvertPendingPath(filePath)) {
+      logInfo(`相册登记暂缓（WebP 待转 JPEG）: ${fileName}`);
+      return false;
+    }
     await MediaHelper.pruneMissingGalleryAsset(context, filePath, fileName);
     if (MediaHelper.shouldSkipGalleryCopy(filePath, fileName)) {
+      return true;
+    }
+    const adoptedUri: string =
+      await MediaHelper.adoptExistingGalleryAsset(context, filePath, fileName);
+    if (adoptedUri.length > 0) {
       return true;
     }
     if (!MediaHelper.hasGalleryWritePermission()) {
       MediaHelper.enqueuePendingGallery(filePath, fileName, 'image');
       logInfo(`相册写入权限未授权，图片已排队待回前台补登: ${fileName}`);
+      return false;
+    }
+    // 建资产前复验源文件（同视频口径）：已搬走就不建空资产，
+    // 免写失败清理弹系统删除确认；新路径那次登记会补上
+    if (!MediaHelper.pathReadable(filePath)) {
+      logWarn(`相册登记跳过（源文件已移动）: ${filePath}`);
       return false;
     }
     let assetUri: string = '';
@@ -1006,7 +1241,17 @@ export class MediaHelper {
       logInfo(`[r894] savebutton already in gallery: ${fileName}`);
       return 'exists';
     }
+    const adoptedUri: string =
+      await MediaHelper.adoptExistingGalleryAsset(context, filePath, fileName);
+    if (adoptedUri.length > 0) {
+      logInfo(`[r894] savebutton already in gallery (adopted): ${fileName}`);
+      return 'exists';
+    }
     const ext: string = extRaw === 'jpeg' ? 'jpg' : extRaw;
+    if (!MediaHelper.pathReadable(filePath)) {
+      logWarn(`[r894] savebutton source moved: ${fileName}`);
+      return '';
+    }
     let assetUri: string = '';
     try {
       const helper: photoAccessHelper.PhotoAccessHelper =
@@ -1541,6 +1786,7 @@ export class MediaHelper {
       }
       map.set(sourcePath, MediaHelper.galleryMapValue(sourcePath, assetUri) +
         (explicit ? '|explicit' : ''));
+      MediaHelper.recentGalleryAssets.set(assetUri, Date.now());
       MediaHelper.saveGalleryMap();
     } catch (e) {
       logWarn(`相册副本映射记录失败: ${(e as Error).message}`);
@@ -1642,10 +1888,35 @@ export class MediaHelper {
         const sanitized: string =
           rawTitle.replace(/[.\\/\\\\:*?"'`<>|{}\[\]]/g, '_');
         const ext: string = dot > 0 ? fileName.substring(dot) : '';
+        // 登记时 .jpeg 落成 .jpg、系统也可能给同名资产加「 (n)」编号，
+        // 这些显示名都算同一份，免 prune 误摘映射后重登出双份
+        const exts: string[] = [ext];
+        if (ext.toLowerCase() === '.jpeg') {
+          exts.push('.jpg');
+        } else if (ext.toLowerCase() === '.jpg') {
+          exts.push('.jpeg');
+        }
         for (const asset of assets) {
           const displayName: string =
             `${asset.get(photoAccessHelper.PhotoKeys.DISPLAY_NAME)}`;
-          if (displayName === fileName || displayName === `${sanitized}${ext}`) {
+          let matched: boolean = displayName === fileName;
+          for (const e of exts) {
+            if (matched) {
+              break;
+            }
+            if (displayName === `${sanitized}${e}`) {
+              matched = true;
+              break;
+            }
+            const prefix: string = `${sanitized} (`;
+            const suffix: string = `)${e}`;
+            if (displayName.startsWith(prefix) && displayName.endsWith(suffix)) {
+              const mid: string = displayName.substring(prefix.length,
+                displayName.length - suffix.length);
+              matched = mid.length > 0 && /^[0-9]+$/.test(mid);
+            }
+          }
+          if (matched) {
             uris.push(`${asset.get(photoAccessHelper.PhotoKeys.URI)}`);
           }
         }
@@ -1668,6 +1939,7 @@ export class MediaHelper {
       return;
     }
     map.set(sourcePath, `${MediaHelper.galleryMapValue(sourcePath, assetUri)}|adopted`);
+    MediaHelper.recentGalleryAssets.set(assetUri, Date.now());
     MediaHelper.saveGalleryMap();
     logInfo(`相册映射已重建: ${sourcePath}`);
   }
@@ -3172,6 +3444,11 @@ export class MediaHelper {
     if (lower.endsWith('.xml')) {
       return 'text/xml';
     }
+    const cloudMime: string | undefined =
+      CloudConfig.get().fileMime[MediaHelper.extOfName(fileName)];
+    if (cloudMime !== undefined && cloudMime.length > 0) {
+      return cloudMime;
+    }
     // .hap/.app/.hsp/.har 无 MIME（预置 UTD openharmony.*），打开走
     // openTypeOf 的 UTD；此处回退 */* 仅供 PreviewKit 判定，不进 Want.type。
     return '*/*';
@@ -3179,6 +3456,9 @@ export class MediaHelper {
 
   /** 是否为视频文件（内置播放器分流用） */
   static isVideoFile(fileName: string): boolean {
+    if (CloudConfig.fileCategoryHas('video', MediaHelper.extOfName(fileName))) {
+      return true;
+    }
     if (MediaHelper.mimeOf(fileName).startsWith('video/')) {
       return true;
     }
@@ -3195,6 +3475,9 @@ export class MediaHelper {
 
   /** 是否为音频文件（内置播放器分流用） */
   static isAudioFile(fileName: string): boolean {
+    if (CloudConfig.fileCategoryHas('audio', MediaHelper.extOfName(fileName))) {
+      return true;
+    }
     const lower: string = fileName.toLowerCase();
     const exts: string[] = ['.mp3', '.m4a', '.aac', '.flac', '.wav', '.ogg', '.opus',
       '.weba', '.wma', '.ape', '.mid', '.midi', '.amr', '.m4b', '.oga', '.aiff',
@@ -3216,7 +3499,8 @@ export class MediaHelper {
   static isInstallFile(fileName: string): boolean {
     const install: string[] = ['hap', 'app', 'hsp', 'har', 'apk', 'apks', 'aab', 'xapk',
       'apkm', 'ipa', 'exe', 'msi', 'dmg', 'pkg', 'deb', 'rpm', 'appimage'];
-    return install.includes(MediaHelper.extOfName(fileName));
+    return install.includes(MediaHelper.extOfName(fileName)) ||
+      CloudConfig.fileCategoryHas('install', MediaHelper.extOfName(fileName));
   }
 
   /**
@@ -3292,19 +3576,21 @@ export class MediaHelper {
       'json', 'xml', 'yaml', 'yml', 'toml', 'ini', 'sql', 'cfg', 'conf', 'bat', 'cmd', 'ps1', 'lua', 'pl', 'r', 'scala', 'vue', 'tsx', 'jsx', 'scss', 'less'];
     const font: string[] = ['ttf', 'otf', 'woff', 'woff2'];
     const disk: string[] = ['iso', 'img', 'bin', 'cue', 'nrg'];
-    if (audio.includes(ext) || (ext.length === 0 && hint === 'audio')) {
+    if (CloudConfig.fileCategoryHas('audio', ext) ||
+      audio.includes(ext) || (ext.length === 0 && hint === 'audio')) {
       return $r('app.media.file_audio');
     }
-    if (video.includes(ext) || (ext.length === 0 && hint === 'video')) {
+    if (CloudConfig.fileCategoryHas('video', ext) ||
+      video.includes(ext) || (ext.length === 0 && hint === 'video')) {
       return $r('app.media.file_video');
     }
-    if (image.includes(ext)) {
+    if (CloudConfig.fileCategoryHas('image', ext) || image.includes(ext)) {
       return $r('app.media.file_image');
     }
-    if (archive.includes(ext)) {
+    if (CloudConfig.fileCategoryHas('archive', ext) || archive.includes(ext)) {
       return $r('app.media.file_zip');
     }
-    if (install.includes(ext)) {
+    if (CloudConfig.fileCategoryHas('install', ext) || install.includes(ext)) {
       // 官方 install（应用包样式）；此前 square_and_arrow_down 像下载图标
       return $r('app.media.file_hap'); // r799 install真机渲染像倒拇指，改方框下箭头安装包
     }
@@ -3353,6 +3639,9 @@ export class MediaHelper {
 
   /** 是否为图片文件（内置图片查看器分流用） */
   static isImageFile(fileName: string): boolean {
+    if (CloudConfig.fileCategoryHas('image', MediaHelper.extOfName(fileName))) {
+      return true;
+    }
     const lower: string = fileName.toLowerCase();
     const exts: string[] = ['.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp', '.heic', '.heif', '.avif'];
     for (const ext of exts) {

@@ -5,6 +5,7 @@
  * 用户在日志页一眼能找到。
  */
 import { logWarn } from './Logger';
+import { CloudConfig } from '../services/CloudConfig';
 
 export const LOGIN_HINT_TWITTER: string =
   '推特/X 未登录：敏感/受限推文看不到也解析不了。' +
@@ -36,6 +37,9 @@ export const LOGIN_HINT_YOUTUBE_AGE: string =
 export const LOGIN_HINT_PIKPAK: string =
   'PikPak 非视频文件需要登录转存后才能下载。' +
   '登录方法：到浏览页签打开 pikpak.com 登录你的 PikPak 账号并转存该文件，再回来下载';
+export const LOGIN_HINT_ALI: string =
+  '阿里云盘未登录：快传只能看顶层、分享能列目录，但展开文件夹和取下载直链必须登录。' +
+  '登录方法：到浏览页签打开 www.alipan.com 登录你的阿里云盘账号，再回来重新解析/下载';
 export const LOGIN_HINT_GENERIC: string =
   '这个站点可能需要登录后才能下载。' +
   '登录方法：到浏览页签打开该站点登录你的账号，再回来重新解析/下载';
@@ -43,4 +47,16 @@ export const LOGIN_HINT_GENERIC: string =
 /** 日志里写一行明确的登录提示（统一前缀，方便用户在日志页找） */
 export function logLoginHint(hint: string): void {
   logWarn(`[登录提示] ${hint}`);
+}
+
+/** r1021：云端文案优先，缺失回退内置 */
+export function loginHintText(key: string): string {
+  const defaults: Record<string, string> = {
+    'twitter': LOGIN_HINT_TWITTER, 'twitterExpired': LOGIN_HINT_TWITTER_EXPIRED,
+    'bilibiliHd': LOGIN_HINT_BILIBILI_HD, 'bilibiliNeed': LOGIN_HINT_BILIBILI_NEED,
+    'yuanbao': LOGIN_HINT_YUANBAO, 'baidu': LOGIN_HINT_BAIDU,
+    'quark': LOGIN_HINT_QUARK, 'ali': LOGIN_HINT_ALI, 'youtubeAge': LOGIN_HINT_YOUTUBE_AGE,
+    'pikpak': LOGIN_HINT_PIKPAK, 'generic': LOGIN_HINT_GENERIC
+  };
+  return CloudConfig.loginHint(key, defaults[key] ?? LOGIN_HINT_GENERIC);
 }

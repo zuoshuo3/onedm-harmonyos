@@ -91,6 +91,19 @@ export class DownloadTaskInfo {
   filePath: string = '';
   /** 文件总大小（字节），-1 表示未知 */
   totalSize: number = -1;
+  /**
+   * r1041：totalSize 是否为估算值（落库 total_size_estimated）。
+   * HLS 清单不带总字节数，解析后按码率×时长/分片采样估算写入
+   * totalSize 并置 true，卡面/详情/通知统一标「约」；完成收尾覆写
+   * 真实大小时清 false。估算值不得进完成证据门（HLS 分片计数为准）。
+   */
+  totalSizeEstimated: boolean = false;
+  /**
+   * r1041：通用站（ready 台 yt-dlp 解析）HLS 任务标记（落库
+   * hls_relay_generic）。仅此类任务分片走 Ready 香港机 /relay
+   * 边下边传中转加速，失败熔断回直连；其他平台/嗅探 HLS 不走。
+   */
+  hlsRelayGeneric: boolean = false;
   /** 已下载字节数 */
   downloadedSize: number = 0;
   status: TaskStatus = TaskStatus.QUEUED;
@@ -269,6 +282,8 @@ export class DownloadTaskInfo {
     c.fileName = this.fileName;
     c.filePath = this.filePath;
     c.totalSize = this.totalSize;
+    c.totalSizeEstimated = this.totalSizeEstimated;
+    c.hlsRelayGeneric = this.hlsRelayGeneric;
     c.downloadedSize = this.downloadedSize;
     c.status = this.status;
     c.speed = this.speed;
@@ -324,6 +339,60 @@ export class DownloadTaskInfo {
     c.failCount = this.failCount;
     return c;
   }
+}
+
+/** r1041：显示总大小（卡面/详情/通知统一口径） */
+export class DisplayTotal {
+  bytes: number = 0;
+  estimated: boolean = false;
+}
+
+/**
+ * r1041：任务显示总大小唯一口径。HLS（非直播）：已写盘分片 >=4 时
+ * 按落盘字节/已写片数外推（实测均值，比码率估算准，标约）；否则用
+ * totalSize（清单解析估算或候选精确值，estimated 标记决定标约）。
+ * 外推不大于已下载视为失效回落 totalSize，都无回 0（显示待确认，
+ * 不空白、不闪虚高）。非 HLS 只认 totalSize。
+ * totalSegs 由调用方传实时分片总数（无则传 task.hlsTotalSegments）。
+ */
+export function displayTotalOf(task: DownloadTaskInfo, downloaded: number,
+  totalSegs: number): DisplayTotal {
+  const out: DisplayTotal = new DisplayTotal();
+  if (task.isM3u8 && !task.isLiveRecording) {
+    const segs: number = totalSegs > 0 ? totalSegs : task.hlsTotalSegments;
+    if (segs > 0 && task.hlsDoneSegments >= 4 && task.hlsBytesDone > 0 &&
+      task.hlsDoneSegments < segs) {
+      const est: number = Math.floor(
+        task.hlsBytesDone / task.hlsDoneSegments * segs);
+      if (est > downloaded) {
+        out.bytes = est;
+        out.estimated = true;
+        return out;
+      }
+    }
+    if (task.totalSize > 0 && task.totalSize >= downloaded) {
+      out.bytes = task.totalSize;
+      out.estimated = task.totalSizeEstimated &&
+        task.status !== TaskStatus.COMPLETED;
+      return out;
+    }
+    if (segs > 0 && task.hlsDoneSegments > 0 && task.hlsBytesDone > 0) {
+      const est: number = Math.floor(
+        task.hlsBytesDone / task.hlsDoneSegments * segs);
+      if (est > downloaded || task.hlsDoneSegments >= segs) {
+        out.bytes = Math.max(downloaded, est);
+        out.estimated = task.hlsDoneSegments < segs;
+        return out;
+      }
+    }
+    return out;
+  }
+  if (task.totalSize > 0 && task.totalSize >= downloaded) {
+    out.bytes = task.totalSize;
+    out.estimated = task.totalSizeEstimated &&
+      task.status !== TaskStatus.COMPLETED;
+  }
+  return out;
 }
 
 /** r616：独立音轨阶段文案（卡面副标题/通知阶段共用）；非音轨阶段回空串 */

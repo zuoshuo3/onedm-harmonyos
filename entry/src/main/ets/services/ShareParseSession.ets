@@ -34,13 +34,14 @@
  *
  * 日志里的分享地址一律过 redactUrlForLog（分享链常带签名参数）。
  */
-import { ShareParser, ShareParseResult, ShareCaptionTrack, DouyinShareTarget, TwHttpOutcome, TwGqlOutcome } from './ShareParser';
+import { ShareParser, ShareCandidate, ShareParseResult, ShareCaptionTrack, DouyinShareTarget, TwHttpOutcome, TwGqlOutcome } from './ShareParser';
 import { ServerParseFallback, ParseServerEndpoint } from './ServerParseFallback';
 import { DouyinLive } from './DouyinLive';
 import { GenericSiteParser } from './GenericSiteParser';
 import { SniffRuleManager } from './SniffRuleManager';
 import { logInfo, redactUrlForLog } from '../utils/Logger';
 import { hostnameOf } from '../utils/UrlUtils';
+import { CloudConfig } from './CloudConfig';
 
 /** 隐藏 Web 提取函数签名：给落点地址，返回组装好的解析结果 */
 export type ShareWebExtractor = (url: string, quality?: number, estSize?: number,
@@ -210,6 +211,10 @@ export class ShareParseSession {
   async parse(text: string): Promise<ShareParseResult> {
     let url: string = ShareParser.extractShareUrl(text);
     const platform: string = url.length > 0 ? ShareParser.detectPlatform(url) : '';
+    // r1021：云端熔断开关 parse.<platform>=false 整平台停用止血
+    if (platform.length > 0 && !CloudConfig.flag(`parse.${platform}`, true)) {
+      throw new Error(`${ShareParseSession.displayName(platform)}解析临时维护中，请稍后再试`);
+    }
     // r952：抖音 modal_id 形态先归一成 /video/<id>，服务器与本地
     // 竞速同口径（服务器只认路径形态，此前这类链接被当网页嗅探）
     if (platform === 'douyin') {
@@ -221,7 +226,8 @@ export class ShareParseSession {
       }
     }
     if (platform !== 'douyin' && platform !== 'xhs' && platform !== 'twitter' &&
-      platform !== 'bilibili' && platform !== 'douyu' && platform !== 'huya') {
+      platform !== 'bilibili' && platform !== 'douyu' && platform !== 'huya' &&
+      platform !== 'youtube') {
       // r955：网页解析规则云端下发——未知站点先走声明式规则本地执行；
       // 无规则命中时当场刷新云端规则（10 分钟节流）再试，云端刚适配
       // 的新站不用更新软件、不用等 6 小时检查。规则失败落原通用流程。
@@ -235,7 +241,8 @@ export class ShareParseSession {
         }
         if (ruleName.length > 0) {
           const endpoints: ParseServerEndpoint[] =
-            ServerParseFallback.endpointsFor('generic');
+            CloudConfig.flag('server.generic', true) ?
+              ServerParseFallback.endpointsFor('generic') : [];
           const lanes: Promise<ShareParseResult | null>[] = [];
           for (const ep of endpoints) {
             lanes.push(ServerParseFallback.tryResolve(url, 'generic', ep));
@@ -257,10 +264,34 @@ export class ShareParseSession {
           throw new Error(`${ruleName}解析失败：没有可下载的媒体` +
             '（可能需登录、私有视频或受 DRM 保护）');
         }
-        const ruled: ShareParseResult | null =
-          await GenericSiteParser.tryParse(url);
-        if (ruled !== null) {
-          return ruled;
+        // r1038：无专用规则的未知站也走通用竞速——ready 台 yt-dlp
+        // 全站解析 + 其余服务器规则 + 本地通用解析并行，谁先出
+        // 候选谁赢；直链文件不进竞速（下载入口另行处理）。
+        const directFile: boolean =
+          /\.(mp4|m4v|webm|mkv|mov|avi|flv|mp3|m4a|aac|flac|ogg|wav|opus|zip|rar|7z|apk|hap|exe|msi|dmg|pkg|deb|rpm|iso|pdf)(\?|#|$)/i
+            .test(url);
+        if (!directFile && url.startsWith('http')) {
+          const endpoints: ParseServerEndpoint[] =
+            CloudConfig.flag('server.generic', true) ?
+              ServerParseFallback.endpointsFor('generic') : [];
+          const lanes: Promise<ShareParseResult | null>[] = [];
+          for (const ep of endpoints) {
+            lanes.push(ServerParseFallback.tryResolve(url, 'generic', ep));
+          }
+          const genericResult: ShareParseResult | null =
+            await ShareParseSession.firstCandidate(
+              [...lanes, GenericSiteParser.tryParse(url)]);
+          if (genericResult !== null) {
+            logInfo(`[r1038] generic race win ` +
+              `candidates=${genericResult.candidates.length}`);
+            return genericResult;
+          }
+        } else {
+          const ruled: ShareParseResult | null =
+            await GenericSiteParser.tryParse(url);
+          if (ruled !== null) {
+            return ruled;
+          }
         }
       }
       return await this.parseLocal(text);
@@ -278,7 +309,8 @@ export class ShareParseSession {
     // r948：竞速车道 = 平台分工的服务器列表 + 本地；服务器未配置
     // （清空地址/令牌）列表为空，只走本地（口径不变）
     const endpoints: ParseServerEndpoint[] =
-      ServerParseFallback.endpointsFor(platform);
+      CloudConfig.flag(`server.${platform}`, true) ?
+        ServerParseFallback.endpointsFor(platform) : [];
     if (endpoints.length === 0) {
       if (platform === 'douyin') {
         logInfo(`[r925] douyin trace=${douyinTraceId} stage=local-only`);
@@ -286,6 +318,7 @@ export class ShareParseSession {
       const localOnly: ShareParseResult =
         await this.parseLocal(text, douyinTraceId);
       if (localOnly.candidates.length > 0) {
+        localOnly.sourceUrl = url;
         return localOnly;
       }
       throw new Error(`${ShareParseSession.displayName(platform)}解析失败：没有可下载的媒体`);
@@ -323,12 +356,50 @@ export class ShareParseSession {
         // 结果不扣、照旧先到先赢，不给正常解析加延迟。
         let held: RaceOutcome | null = null;
         let heldScore: number = -1;
+        // r1045：B站低档扣住时的已扣最高档（升级比较用）
+        let heldMaxH: number = 0;
+        // r1041：YouTube 中转优先 Ready 香港（实测中转最快），
+        // Wispbyte 备胎。直链绑解析出口 IP、中转须同台，故优先
+        // Ready 解析结果：非 Ready 服务器先到先扣住等 Ready，
+        // Ready 成功用 Ready、Ready 失败/到期无响应立即放行
+        // 备胎（Wispbyte 优先于其余台），扣住上限 12 秒防
+        // Ready 慢响应拖住候选窗（普通解析实测约 6 秒）。
+        const ytPreferReady: boolean = platform === 'youtube' &&
+          laneNames.includes('ready');
+        let readyDone: boolean = false;
+        let ytHeld: RaceOutcome | null = null;
+        let ytHeldRank: number = -1;
+        let ytHoldTimer: number = -1;
+        const ytRank = (source: string): number => {
+          return source === 'server-wisp' ? 3 :
+            (source === 'server-cloady' ? 2 :
+              (source === 'server-altare' ? 1 : 0));
+        };
         const scoreOf = (result: ShareParseResult): number => {
           let video: number = 0;
           for (const c of result.candidates) {
             if (c.kind === 'video') { video++; }
           }
           return result.candidates.length * 100 + video;
+        };
+        // r1045：B站最高视频档。本地未登录封顶 720P、服务器带
+        // 存量 cookie 可出 1080P，本地先到直接赢会把 1080 丢掉
+        // （真机实证 local 1.68s 赢、ready 2.87s 带 1080 迟到丢弃）。
+        const maxHeightOf = (result: ShareParseResult): number => {
+          let maxH: number = 0;
+          for (const c of result.candidates) {
+            if (c.kind === 'video' && c.height > maxH) {
+              maxH = c.height;
+            }
+          }
+          return maxH;
+        };
+        const biliLowTier = (result: ShareParseResult): boolean => {
+          if (platform !== 'bilibili') {
+            return false;
+          }
+          const maxH: number = maxHeightOf(result);
+          return maxH > 0 && maxH <= 720;
         };
         const suspicious = (result: ShareParseResult): boolean => {
           let video: number = 0;
@@ -339,13 +410,28 @@ export class ShareParseSession {
           }
           return image >= 2 && video < image;
         };
+        // r1024：YouTube 本地录制候选不是直链，不能抢赢服务器直链——
+        // 扣住等服务器车道全结束（或超时），服务器直链到即换它；
+        // 本地直链照旧先到先赢，服务器全失败才交付录制选档。
+        const isRecordResult = (result: ShareParseResult): boolean => {
+          // 录制候选与探活失败候选（下载大概率 403）同口径扣住
+          return platform === 'youtube' && result.candidates.length > 0 &&
+            (result.youtubeProbeFailed ||
+              result.candidates.every((c: ShareCandidate): boolean =>
+                c.recordQuality > 0 || c.recordWatchUrl.length > 0));
+        };
         const settleWin = (outcome: RaceOutcome): void => {
           settled = true;
+          if (ytHoldTimer !== -1) {
+            clearTimeout(ytHoldTimer);
+            ytHoldTimer = -1;
+          }
           const result: ShareParseResult =
             outcome.result as ShareParseResult;
           if (platform === 'douyin') {
             result.traceId = douyinTraceId;
           }
+          result.sourceUrl = url;
           logInfo(`[r948] race platform=${platform}${traceTag} ` +
             `stage=race-win-${outcome.source} ` +
             `candidates=${result.candidates.length} ` +
@@ -362,12 +448,76 @@ export class ShareParseSession {
             return;
           }
           doneCount++;
+          if (ytPreferReady && outcome.source === 'server-ready') {
+            readyDone = true;
+            if (ok) {
+              settleWin(outcome);
+              return;
+            }
+            // Ready 失败/到期：立即放行已扣住的备胎，不等扣住上限
+            if (ytHeld !== null) {
+              logInfo(`[r1041] youtube ready 失败，放行备胎 ` +
+                `source=${(ytHeld as RaceOutcome).source}`);
+              settleWin(ytHeld as RaceOutcome);
+              return;
+            }
+          }
+          if (ok && ytPreferReady && !readyDone &&
+            outcome.source.startsWith('server-') &&
+            outcome.source !== 'server-ready') {
+            const rank: number = ytRank(outcome.source);
+            if (ytHeld === null || rank > ytHeldRank) {
+              ytHeld = outcome;
+              ytHeldRank = rank;
+            }
+            if (ytHoldTimer === -1) {
+              const holdMs: number = Math.max(0,
+                raceStart + 12000 - Date.now());
+              logInfo(`[r1041] youtube 扣住 ${outcome.source} ` +
+                `等 ready 中转优先 holdMs=${holdMs}`);
+              ytHoldTimer = setTimeout((): void => {
+                ytHoldTimer = -1;
+                if (!settled && ytHeld !== null) {
+                  logInfo('[r1041] youtube ready 等待超时，放行备胎 ' +
+                    `source=${(ytHeld as RaceOutcome).source}`);
+                  settleWin(ytHeld as RaceOutcome);
+                }
+              }, holdMs);
+            }
+            if (doneCount >= laneTotal && ytHeld !== null) {
+              settleWin(ytHeld as RaceOutcome);
+            }
+            return;
+          }
           if (ok) {
             const result: ShareParseResult =
               outcome.result as ShareParseResult;
             if (held !== null) {
               const score: number = scoreOf(result);
-              if (score > heldScore) {
+              const heldResult: ShareParseResult =
+                (held as RaceOutcome).result as ShareParseResult;
+              if (isRecordResult(heldResult) && !isRecordResult(result)) {
+                // 服务器/本地直链到即交付，不等其余车道与扣住定时器
+                settleWin(outcome);
+                return;
+              }
+              const maxH: number = maxHeightOf(result);
+              if (platform === 'bilibili' && heldMaxH > 0 &&
+                maxH > heldMaxH) {
+                // r1045：B站更高档到即换它，1080 起直接交付不等
+                // 其余车道；仍 ≤720 继续扣住等更高档/超时
+                logInfo(`[r1045] race platform=bilibili ` +
+                  `stage=race-quality-upgrade source=${outcome.source} ` +
+                  `maxH=${heldMaxH}->${maxH} costMs=${outcome.costMs}`);
+                held = outcome;
+                heldScore = score;
+                heldMaxH = maxH;
+                if (maxH >= 1080) {
+                  settleWin(outcome);
+                  return;
+                }
+              } else if (score > heldScore &&
+                !(platform === 'bilibili' && heldMaxH > 0)) {
                 logInfo(`[r952] race platform=${platform}${traceTag} ` +
                   `stage=race-quality-upgrade source=${outcome.source} ` +
                   `candidates=${result.candidates.length} ` +
@@ -380,9 +530,12 @@ export class ShareParseSession {
               }
               return;
             }
-            if (suspicious(result) && doneCount < laneTotal) {
+            if ((suspicious(result) || isRecordResult(result) ||
+              biliLowTier(result)) &&
+              doneCount < laneTotal) {
               held = outcome;
               heldScore = scoreOf(result);
+              heldMaxH = platform === 'bilibili' ? maxHeightOf(result) : 0;
               // r955：多图少视频（图>=5 且视频<=1，分享页剥实况形态）
               // 扣 3.5 秒——实证更全车道 1.5-5 秒才到，900ms 扣不住；
               // 其余疑似残缺仍扣 900ms。全部车道先结束则立即交付。
@@ -392,11 +545,26 @@ export class ShareParseSession {
                 if (c.kind === 'video') { vN++; }
                 else if (c.kind === 'image') { iN++; }
               }
-              const holdMs: number = (iN >= 5 && vN <= 1) ? 3500 : 900;
+              // r1036：ready 台 yt-dlp 年龄门两轮约 10-15 秒，录制候选
+              // 扣住上限随 ready 车道放宽到 31.5 秒，否则录制先交付；
+              // r1037 cloady 备胎车道同口径（超时封顶 30 秒）
+              // r1045：B站低档扣到竞速开始后 4.5 秒（实证 ready
+              // 2.87s 带 1080 到、wisp 4.77s；源视频本身最高 720
+              // 时最多多等到 4.5s，全部车道先结束立即交付）
+              const holdMs: number = biliLowTier(result) ?
+                Math.max(0, raceStart + 4500 - Date.now()) :
+                (isRecordResult(result) ?
+                  Math.max(1000, raceStart +
+                    ((laneNames.includes('ready') ||
+                      laneNames.includes('cloady')) ? 31500 : 15500) -
+                    Date.now()) :
+                  ((iN >= 5 && vN <= 1) ?
+                    CloudConfig.get().qualityHoldManyImagesMs :
+                    CloudConfig.get().qualityHoldMs));
               logInfo(`[r952] race platform=${platform}${traceTag} ` +
                 `stage=race-quality-hold source=${outcome.source} ` +
                 `candidates=${result.candidates.length} holdMs=${holdMs} ` +
-                `costMs=${outcome.costMs}`);
+                `maxH=${heldMaxH} costMs=${outcome.costMs}`);
               setTimeout((): void => {
                 if (!settled && held !== null) {
                   settleWin(held as RaceOutcome);
@@ -411,6 +579,10 @@ export class ShareParseSession {
             localError = outcome.error;
           }
           if (doneCount >= laneTotal) {
+            if (ytHeld !== null) {
+              settleWin(ytHeld as RaceOutcome);
+              return;
+            }
             if (held !== null) {
               settleWin(held as RaceOutcome);
               return;
@@ -493,6 +665,12 @@ export class ShareParseSession {
    * 阶段已生成的 trace，本地兜底续用同一条，不另起新 trace */
   private async parseLocal(text: string, presetTraceId: string = ''): Promise<ShareParseResult> {
     const url: string = ShareParser.extractShareUrl(text);
+    const localPlatform: string = url.length > 0 ?
+      ShareParser.detectPlatform(url) : '';
+    if (localPlatform.length > 0 &&
+      !CloudConfig.flag(`local.${localPlatform}`, true)) {
+      throw new Error('本地解析临时停用，请稍后再试');
+    }
     if (url.length > 0 && ShareParser.detectPlatform(url) === 'douyin') {
       // r925：观测 traceId 串解析→候选→入队→下载，纯日志零行为变更；
       // 只记落点 host/路径形态与作品 id，不打完整 URL/Cookie。
