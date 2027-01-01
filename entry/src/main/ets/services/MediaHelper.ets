@@ -2901,6 +2901,19 @@ export class MediaHelper {
         dirs.push(d);
       }
     }
+    // r1071：分类归位把文件移入 downloads/图片 等子目录，存量任务
+    // filePath 仍指归位前路径时只搜根目录必然找不到，首页点已完成
+    // 图片落详情（文件页按目录扫描故直开，两边不一致）。每个根目录
+    // 补六个分类子目录同搜，大小证据口径不变防认错同名文件。
+    const baseDirs: string[] = dirs.slice();
+    for (const base of baseDirs) {
+      for (const cat of ['视频', '图片', '音频', '文档', '压缩包', '其他']) {
+        const sub: string = `${base}/${cat}`;
+        if (!dirs.includes(sub)) {
+          dirs.push(sub);
+        }
+      }
+    }
     const evidenceOk = (cand: string, candName: string): boolean => {
       if (expectedSize <= 0) {
         return true;

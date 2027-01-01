@@ -232,6 +232,10 @@ export class SettingsStore {
   /** r958/r959：下载中转默认开（界面已隐藏；200MB 内走服务器中转） */
   relayDownload: boolean = true;
   wxsphServerToken: string = '';
+  /** 阿里平台账号已保存标记（只记状态，token 本身不落盘） */
+  platformAliLoginSaved: boolean = false;
+  /** localStorage 型平台已保存标记（telegram/discord 逗号分隔，只记状态） */
+  platformLocalLoginSaved: string = '';
 
   /**
    * 解析服务器根地址（r929 统一口径，供 /parse-any 服务器优先解析、/rules 规则源、
@@ -511,7 +515,9 @@ export class SettingsStore {
       p.get('wxsph_server_url', this.wxsphServerUrl),
       p.get('wxsph_server_token', this.wxsphServerToken),
       p.get('relay_download', true),
-      p.get('aria2_min_split_migrated_958', false)
+      p.get('aria2_min_split_migrated_958', false),
+      p.get('platform_ali_login_saved', false),
+      p.get('platform_local_login_saved', '')
     ]);
     const storedUa: string = values[104] as string;
     this.customUserAgent = storedUa.length > 0 ? storedUa : DEFAULT_USER_AGENT;
@@ -698,6 +704,8 @@ export class SettingsStore {
     this.wxsphServerUrl = values[105] as string;
     this.wxsphServerToken = values[106] as string;
     this.relayDownload = values[107] as boolean;
+    this.platformAliLoginSaved = values[109] as boolean;
+    this.platformLocalLoginSaved = values[110] as string;
     // r958：aria2 主流提速 -x16 -s16 -k1M；存值恰为旧默认 4MB 时迁到 1MB
     if (!(values[108] as boolean)) {
       if (this.aria2MinSplitSizeMB === 4) {
@@ -868,6 +876,8 @@ export class SettingsStore {
     await this.putChanged(p, pending, 'wxsph_server_url', this.wxsphServerUrl);
     await this.putChanged(p, pending, 'wxsph_server_token', this.wxsphServerToken);
     await this.putChanged(p, pending, 'relay_download', this.relayDownload);
+    await this.putChanged(p, pending, 'platform_ali_login_saved', this.platformAliLoginSaved);
+    await this.putChanged(p, pending, 'platform_local_login_saved', this.platformLocalLoginSaved);
     await p.flush();
     pending.forEach((encoded: string, key: string) => {
       this.savedSnapshot.set(key, encoded);

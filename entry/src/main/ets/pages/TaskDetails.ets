@@ -73,6 +73,12 @@ export struct TaskDetails {
   @Prop taskIdParam: string = '';
   @State task: DownloadTaskInfo | null = null;
   @State taskId: string = '';
+  /** r1071：重活延后挂载——隐藏 Web（RegrabHost）首帧建 WebView 与
+   * 速度图 Canvas 绘制都压在导航转场同一帧，打开详情动画卡顿。
+   * 转场后（400ms）再挂，内容/布局终态不变；重试若抢在挂载前点，
+   * 立即挂载并提示再点一次，不误报失败。 */
+  @State heavyReady: boolean = false;
+  private heavyTimer: number = -1;
   /** 最近的速度样本（MB/s），最多 40 个；r342：打开时先用引擎记录的历史播种，
    * 本页打开期间再续接实时采样（此前只有本页采样、完成任务打开恒为空图） */
   @State speedSamples: number[] = [];
@@ -240,6 +246,10 @@ export struct TaskDetails {
     this.engine.addStatusListener(this.statusListener);
     this.engine.addRemoveListener(this.removeListener);
     this.syncLiveTick();
+    // r1071：转场动画走完再挂隐藏 Web 与速度图，首帧只建基本信息
+    this.heavyTimer = setTimeout((): void => {
+      this.heavyReady = true;
+    }, 400);
   }
 
   /** Batch 优化第一轮：1 秒活同步节拍只在 DOWNLOADING 时转。
@@ -297,6 +307,10 @@ export struct TaskDetails {
   }
 
   aboutToDisappear(): void {
+    if (this.heavyTimer >= 0) {
+      clearTimeout(this.heavyTimer);
+      this.heavyTimer = -1;
+    }
     this.stopLiveTick();
     this.engine.removeProgressListener(this.progressListener);
     this.engine.removeStatusListener(this.statusListener);
@@ -760,6 +774,12 @@ export struct TaskDetails {
       return;
     }
     const fn: RegrabFn | null = this.regrabFn;
+    if (!fn && !this.heavyReady) {
+      // r1071：延后挂载还没到点就点了重试——立即挂载，不按失败处理
+      this.heavyReady = true;
+      promptAction.showToast({ message: '正在准备刷新，请再点一次重试' });
+      return;
+    }
     if (!fn) {
       // r628：组件未就绪则本次重试无路可走，按最终失败对齐：清恢复态、
       // 红字同步原因、发失败通知（与扑空同口径）。
@@ -1540,6 +1560,7 @@ export struct TaskDetails {
                 Text('下载速度').fontSize(16).fontWeight(FontWeight.Bold).fontColor(Theme.text())
                   .layoutWeight(1)
               }.width('100%')
+              if (this.heavyReady) {
               Canvas(this.chartCtx)
                 .width('100%').height(180)
                 .onReady(() => {
@@ -1556,6 +1577,10 @@ export struct TaskDetails {
                     this.drawSpeedChart();
                   }
                 })
+              } else {
+                // r1071：转场期同高占位，挂载后布局不跳
+                Column().width('100%').height(180)
+              }
               Text(`单位： MB/s · 记录数： ${this.speedSamples.length}`).fontSize(12).fontColor(Theme.muted())
                 .alignSelf(ItemAlign.Start).margin({ top: 8 })
             }.padding(16).width('100%')
@@ -1598,11 +1623,13 @@ export struct TaskDetails {
 
       // r401：失败重试重抓直链的隐藏 Web 宿主（常驻挂载，Web 自带 position
       // 绝对定位脱离布局流，透明不接手势，用户看不见）
-      RegrabHost({
-        registerRegrab: (fn: RegrabFn) => {
-          this.regrabFn = fn;
-        }
-      })
+      if (this.heavyReady) {
+        RegrabHost({
+          registerRegrab: (fn: RegrabFn) => {
+            this.regrabFn = fn;
+          }
+        })
+      }
     }.width('100%').height('100%').backgroundColor(Theme.background())
   }
 }

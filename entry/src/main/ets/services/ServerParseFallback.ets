@@ -770,6 +770,16 @@ export class ServerParseFallback {
       const size: number = asNumber(item['size']);
       const candidate: PageMediaCandidate = new PageMediaCandidate();
       candidate.url = url;
+      // 百度懒链接本地注入用户原链接的提取码：服务器胜出时本地
+      // session 可能没建，勾选下载靠它重建。提取码不经服务器
+      // 回传、randsk 不下发；候选只在内存，建任务前换直链不落库
+      if (platformKey === 'baidu' && url.startsWith('baidu://share/') &&
+        url.indexOf('?pwd=') < 0) {
+        const pm: RegExpExecArray | null = /[?&]pwd=([^&#]+)/.exec(pageUrl);
+        if (pm !== null && pm[1].length > 0) {
+          candidate.url = `${url}?pwd=${pm[1]}`;
+        }
+      }
       candidate.fileName = name;
       candidate.title = name;
       candidate.format = ext;

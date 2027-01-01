@@ -33,7 +33,7 @@ const BUILTIN_BLOCKED_DOMAINS: string[] = [
   'adnxs.com', 'adsrvr.org', 'criteo.com', 'criteo.net', 'outbrain.com',
   'taboola.com', 'mgid.com', 'revcontent.com', 'zemanta.com',
   'popads.net', 'popcash.net', 'adcash.com', 'propellerads.com',
-  'exoclick.com', 'trafficjunky.com', 'juicyads.com', 'adsterra.com',
+  'exoclick.com', 'trafficjunky.com', 'trafficjunky.net', 'juicyads.com', 'adsterra.com',
   'a-ads.com', 'coinzilla.com', 'bitmedia.io', 'adbit.co',
   'adskeeper.com', 'advertising.com', 'smartadserver.com', 'pubmatic.com',
   'rubiconproject.com', 'openx.net', 'moatads.com', 'adsafeprotected.com',

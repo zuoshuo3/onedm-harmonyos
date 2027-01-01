@@ -30,4 +30,6 @@ export class PageScrollers {
   static siteSettings: Scroller = new Scroller();
   /** 域名→App 映射页 List 的控制器 */
   static urlAppMapping: Scroller = new Scroller();
+  /** 平台账号页 List 的控制器 */
+  static platformAccounts: Scroller = new Scroller();
 }

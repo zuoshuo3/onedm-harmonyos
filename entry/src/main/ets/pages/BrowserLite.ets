@@ -46,8 +46,9 @@ import { ShareParser, ShareParseResult } from '../services/ShareParser';
 import { ShareParseSession, getHostYtExtractor } from '../services/ShareParseSession';
 import { ShareCandidateDispatcher } from '../services/ShareCandidateDispatcher';
 import { ServerParseFallback, ParseServerEndpoint } from '../services/ServerParseFallback';
+import { GenericSiteParser } from '../services/GenericSiteParser';
 import { ParseProgress } from '../services/ParseProgress';
-import { ShareParseDialog, ShareResultDialog } from '../components/TaskDialogs';
+import { ShareParseDialog, ShareResultDialog, ShareResultPanel } from '../components/TaskDialogs';
 import { GlassConfirmDialog } from '../components/GlassDialog';
 import { StrongSniffStore } from '../services/StrongSniff';
 import { DouyuLive, DouyuRateCandidate } from '../services/DouyuLive';
@@ -1401,6 +1402,7 @@ class JsBridge {
   mseHandler: ((mime: string) => void) | null = null;
   attachmentHandler: ((url: string, fileName: string, headersJson: string, contentType: string, size: number) => void) | null = null;
   workerClueHandler: ((url: string, kind: string) => void) | null = null;
+  siteBottomBarHandler: ((heightVp: number) => void) | null = null;
 
   onMediaFound(url: string, type: string, headersJson?: string, playlistText?: string, contentType?: string): void {
     if (this.handler) {
@@ -1467,6 +1469,12 @@ class JsBridge {
       this.workerClueHandler(url, kind ?? '');
     }
   }
+
+  onSiteBottomBar(heightVp: number): void {
+    if (this.siteBottomBarHandler) {
+      this.siteBottomBarHandler(heightVp);
+    }
+  }
 }
 
 /** 标签页 */
@@ -1504,7 +1512,7 @@ const AD_MEDIA_HOSTS: string[] = [
   'stripchat.mov', 'doppiocdn.com', 'dopiocdn.com', 'doppiostreams.com', 'snaptrckr.fun',
   // 第二轮日志新增（这些也在发 m3u8，之前漏了 → 抓取结果里冒出 21 条“视频”）
   'growcdnssedge.com', 'es344.com', 'rallytrck.website', 'topcams.tv',
-  'exoclick.com', 'juicyads.com', 'trafficjunky.com', 'adsterra.com', 'propellerads.com', 'popads.net',
+  'exoclick.com', 'juicyads.com', 'trafficjunky.com', 'trafficjunky.net', 'adsterra.com', 'propellerads.com', 'popads.net',
   // r221 广告视频 CDN（实机日志里成批的广告 mp4，走这些域；主视频 CDN 不在此列）
   'bkcdn.net', 'bxcdn.net'
 ];
@@ -1938,6 +1946,8 @@ struct MoreMenuDialog {
   tabsCount: number = 0;
   /** r254：当前页是否已收藏（点开菜单时算一次的快照） */
   bookmarked: boolean = false;
+  /** r1075：当前站桌面模式是否开启（打开菜单时快照，与本站设置同一状态源） */
+  desktopMode: boolean = false;
   onTabs: () => void = () => {};
   onHistory: () => void = () => {};
   onSiteSettings: () => void = () => {};
@@ -1948,6 +1958,7 @@ struct MoreMenuDialog {
   onBookmark: () => void = () => {};
   onCopyLink: () => void = () => {};
   onUploadCookie: () => void = () => {};
+  onDesktopMode: () => void = () => {};
   onRefresh: () => void = () => {};
   onDismiss: () => void = () => {};
 
@@ -2020,6 +2031,8 @@ struct MoreMenuDialog {
         this.gridCellImage($r('app.media.ic_settings'), '设置', false, this.onSettings)
         this.gridCellImage($r('app.media.ic_save_page'), '保存网页', false, this.onSavePage)
         this.gridCell($r('sys.symbol.lock_fill'), '上传Cookie', false, this.onUploadCookie)
+        // r1075：桌面模式一键切换，开启时蓝字蓝图标一眼可辨
+        this.gridCellImage($r('app.media.ic_desktop'), this.desktopMode ? '桌面模式·开' : '桌面模式', this.desktopMode, this.onDesktopMode)
       }.width('100%')
 
     }
@@ -2048,6 +2061,17 @@ struct GrabListDialog {
   @Prop hint: string = '';
   @Prop loading: boolean = false;
   @Prop pageTitle: string = '';
+  /** 合并抓取窗：本地规则/通用解析结果同窗填入，不再关嗅探窗换候选窗 */
+  @Prop @Watch('onShareChanged') shareResult: ShareParseResult | null = null;
+  @Prop @Watch('onShareChanged') sharePreset: number[] = [];
+  /** 填入序号：同对象引用重填也强制触发 @Watch 刷新界面 */
+  @Prop @Watch('onShareChanged') shareTick: number = 0;
+  @State localShareResult: ShareParseResult | null = null;
+  @State localSharePreset: number[] = [];
+  onShareDownloadOne: (index: number) => boolean = (index: number): boolean => false;
+  onShareDownloadAll: () => boolean[] = (): boolean[] => [];
+  onShareDownloadSelected: (indices: number[]) => boolean[] =
+    (indices: number[]): boolean[] => [];
   private selectionTouched: boolean = false;
   private knownKeys: Set<string> = new Set<string>();
   /** 确认：回传选中的链接对象（带请求头/清单正文/文件名）。以前只传 URL、页面再按 URL 回查 grabItems，
@@ -2068,7 +2092,14 @@ struct GrabListDialog {
   /** r768：预览钮点击时间戳，整行点击据此防冒泡误切换选中 */
   private previewTapAt: number = 0;
 
+  onShareChanged(): void {
+    this.localShareResult = this.shareResult;
+    this.localSharePreset = this.sharePreset.slice();
+  }
+
   aboutToAppear(): void {
+    this.localShareResult = this.shareResult;
+    this.localSharePreset = this.sharePreset.slice();
     this.localItems = this.items.slice();
     // r1049 解析进度每秒刷新（未抓取时 loading=false 不显示）
     this.progressTimer = setInterval(() => { this.progressTick++; }, 1000);
@@ -2189,6 +2220,19 @@ struct GrabListDialog {
   }
 
   build() {
+    if (this.localShareResult !== null && this.localShareResult.candidates.length > 0) {
+      Column() {
+        ShareResultPanel({
+          embedded: true,
+          result: this.localShareResult,
+          defaultSelectedIndices: this.localSharePreset,
+          onDownloadOne: this.onShareDownloadOne,
+          onDownloadAll: this.onShareDownloadAll,
+          onDownloadSelected: this.onShareDownloadSelected,
+          onRequestClose: () => { this.controller?.close(); }
+        })
+      }.width('100%').padding(16)
+    } else {
     Column() {
       // r768：单标题+副行已选x/y左/全选胶囊右（与候选弹窗图二同款）
       Row({ space: 8 }) {
@@ -2330,6 +2374,7 @@ struct GrabListDialog {
     }
     .width('100%')
     .height(520)
+    }
   }
 }
 
@@ -2974,6 +3019,7 @@ export struct BrowserLite {
   @State addressText: string = 'about:blank';
   @State addressToggleOn: boolean = false; // r825 地址栏 Toggle 真材质宿主
   @State findBarToggleOn: boolean = false;
+  @State bottomBarToggleOn: boolean = false; // r1086 自绘窄底栏 Toggle 真材质宿主
   /** 当前搜索引擎（顶部按钮显示它的图标，点开可切换） */
   @State searchEngineName: string = 'Google';
   /** 当前引擎的本地图标（切换引擎时同步换掉，不用退出重进） */
@@ -3010,6 +3056,18 @@ export struct BrowserLite {
   private probeRunning: number = 0;
   /** 抓取窗口里的提示行（抓取中/没抓到/失败原因） */
   @State grabHint: string = '';
+  /** 合并抓取窗的本地/通用解析结果（同窗填入）；新一轮抓取清零 */
+  @State grabShareResult: ShareParseResult | null = null;
+  @State grabSharePreset: number[] = [];
+  @State grabShareTick: number = 0;
+  /** preferLocal 站预取：进视频页后台按本地规则取链缓存，点抓取直接
+   *  同窗显示（1DM 同款，进页就拿好）。换页/过期（5 分钟，签名链
+   *  时效内）失效重取；同页在途只发一份请求，抓取撞上就等它。 */
+  private prefetchUrl: string = '';
+  private prefetchResult: ShareParseResult | null = null;
+  private prefetchAt: number = 0;
+  private prefetchInFlightUrl: string = '';
+  private prefetchPromise: Promise<ShareParseResult | null> | null = null;
   /** 隐私模式（Web 的 incognitoMode，不保存历史/Cookie） */
   @State incognito: boolean = false;
   /** r371：上次已应用的“无痕模式默认开启”设置值。浏览器组件常驻不销毁，
@@ -3156,13 +3214,28 @@ export struct BrowserLite {
 
   /** 底部栏滚动隐藏：向下滚时隐藏，向上滚时恢复（Web onScroll 驱动，animateTo 做平移动画） */
   @State bottomBarHidden: boolean = false;
-  /** r576：栏显隐防抖定时器与待应用状态。标题栏在布局流里 56↔0 变高会让
-   * Web 视口在滚动手势中途 resize、打断手势（真机「有时候滑动不了」）；
-   * 显隐改为滚动停稳 300ms 后才应用，手势期间布局恒定。 */
-  private barToggleTimer: number = -1;
-  private pendingBarsHidden: boolean = false;
-  /** r577：最后一次 onScroll 时刻与栏切换待应用时刻——定时器只挂一次、
-   * 到期自查是否停稳，旧口径每个 onScroll 事件 clear+重挂定时器，滚动热路径 churn */
+  /** r1084 站点固定底导航实测高（vp，注入扫描上报；0=无）。网页占满到
+   * 屏幕最底让站点栏贴边，OneDM 底栏按此高上移并排在其上面。 */
+  @State siteBottomBarVp: number = 0;
+
+  /** OneDM 底栏组上移量：胶囊底边原距屏底 max(bottomInset,28)+8，
+   * 上移后胶囊底边停在站点栏顶边上方 4vp；无站点栏时不上移。 */
+  private bottomBarLiftVp(): number {
+    if (this.siteBottomBarVp <= 0) { return 0; }
+    return Math.max(0, this.siteBottomBarVp - Math.max(this.bottomInsetVp, 28) - 4);
+  }
+  /** r1080：栏显隐改滚动中即时应用。r576 的「停稳 300ms 后才切换」是标题栏
+   * 还在布局流里变高、会让 Web 视口 resize 打断手势时的口径；r578 起地址栏
+   * 与底栏都是悬浮覆盖层，显隐只 translate/opacity、Web 尺寸恒定，即时切换
+   * 不再 resize。旧口径另有 y>100 门槛：短页面（YouTube 媒体库）滚不到 100vp，
+   * 栏永远不藏、一直压住站点自己的底部导航（真机视频）。新口径方向认定后
+   * y>40 即藏、上滑或回近页顶即现。
+   * 内层滚动容器站（m.youtube 等）文档本身不滚、Web onScroll 不报 yOffset，
+   * 再以触摸纵向位移兜底判定方向（见 onTouch 的 barTouch 段）。 */
+  private barTouchStartX: number = 0;
+  private barTouchStartY: number = 0;
+  private barTouchTracking: boolean = false;
+  /** 最后一次 Web onScroll 时刻（DOM 视频收集滚动期推迟判定用） */
   private lastScrollEventAt: number = 0;
   /** r576：浏览页触摸诊断计数（节流打点，判触摸是否到达 Web） */
   private touchDownCount: number = 0;
@@ -3190,6 +3263,23 @@ export struct BrowserLite {
   private scrollDirAnchorY: number = 0;
   private scrollDirDown: boolean = true;
 
+  /** r1080：地址栏+底栏显隐统一入口（onScroll 与触摸兜底共用）。
+   * 状态未变不重播动画。r1082 用户改口径：栏出现时站点固定顶/底栏
+   * 也不让位，保持原位贴边，OneDM 栏浮在上面覆盖；下滑隐藏露出。 */
+  private setBarsHidden(hidden: boolean): void {
+    if (hidden === this.bottomBarHidden && hidden === this.titleBarHiddenByScroll) {
+      return;
+    }
+    // r1083 网页区域随栏显隐留位/占满，视口 resize 可能挪动 yOffset；
+    // 锚点对齐当前偏移，吸收这次位移防方向误判来回翻转
+    this.scrollDirAnchorY = this.lastScrollY;
+    animateTo({ duration: 250, curve: Curve.EaseOut }, () => {
+      this.bottomBarHidden = hidden;
+      this.titleBarHiddenByScroll = hidden;
+    });
+  }
+
+
   /** 底部 TabBar 的一格：图标 + 可选的数量角标，透明底，材质从 TabBar 透出来。
    * 点击直接挂在格子 Row 的 onClick 上，不走 Tabs 的 onTabBarClick/onChange——
    * onTabBarClick 跟 Tabs 选中态联动，每次点按除了报点的那个 index，还会再报一次 0 把下载页顶上来；
@@ -3202,17 +3292,17 @@ export struct BrowserLite {
   private bottomTabItem(icon: Resource, countText: string, actionIndex: number, isImage: boolean = false) {
     Row({ space: 4 }) {
       if (isImage) {
-        Image(icon).width(28).height(28)
+        Image(icon).width(24).height(24)
           .fillColor(this.isPageDark ? '#007AFF' : '#18181B')
       } else {
-        SymbolGlyph(icon).fontSize(28).fontColor([this.isPageDark ? '#007AFF' : '#18181B'])
+        SymbolGlyph(icon).fontSize(24).fontColor([this.isPageDark ? '#007AFF' : '#18181B'])
       }
       if (countText !== '') {
         Text(countText).fontSize(14).fontColor(this.isPageDark ? '#007AFF' : '#18181B')
       }
       // 格子定高 64vp：Tabs 不再设固定高，高度由这格子撑开（和原来胶囊一样高）
       // 图标上移 5vp：浮动 TabBar 比格子略高，格子在里面贴底放，图标会比胶囊中心低约 5vp，整体上移对齐光学中心
-    }.justifyContent(FlexAlign.Center).width('100%').height(64).translate({ y: -5 })
+    }.justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Center).layoutWeight(1).height(48) // r1086 自绘窄栏：四格等高、图标垂直水平居中同一水平线，不再上移
     .onClick(() => {
       this.handleBottomTabAction(actionIndex);
     })
@@ -3330,6 +3420,7 @@ export struct BrowserLite {
       builder: MoreMenuDialog({
         tabsCount: this.tabs.length,
         bookmarked: BookmarkStore.getInstance().getAll().some((b) => b.url === this.currentUrl),
+        desktopMode: this.effectiveDesktopMode(),
         onTabs: () => { this.showMoreMenu = false; this.openTabsDialog(); },
         onHistory: () => { this.showMoreMenu = false; NavStore.push('History'); },
         onSiteSettings: () => { this.showMoreMenu = false; this.openSiteSettings(); },
@@ -3341,6 +3432,7 @@ export struct BrowserLite {
         onBookmark: () => { this.showMoreMenu = false; this.toggleBookmarkCurrentPage(); },
         onCopyLink: () => { this.showMoreMenu = false; this.copyCurrentLink(); },
         onUploadCookie: () => { this.showMoreMenu = false; this.uploadCurrentCookie(); },
+        onDesktopMode: () => { this.showMoreMenu = false; this.toggleDesktopMode(); },
         onRefresh: () => { this.showMoreMenu = false; this.webController.refresh(); },
         onDismiss: () => { this.showMoreMenu = false; }
       }),
@@ -3349,7 +3441,7 @@ export struct BrowserLite {
       // 安全区上抬，再叠 max(bottomInsetVp,28) 是双算避让。只补胶囊本体：
       // 底边距 8 + 胶囊高 64 + 间距 8，inset 不足 28 时补差；地址栏在
       // 底部时整组多一行 56 同步上移。
-      offset: { dx: 0, dy: -(Math.max(28 - this.bottomInsetVp, 0) + 8 + 64 + 8 + (this.addressBarAtBottom ? 56 : 0)) },
+      offset: { dx: 0, dy: -(Math.max(28 - this.bottomInsetVp, 0) + 8 + 48 + 8 + (this.addressBarAtBottom ? 56 : 0) + this.bottomBarLiftVp()) },
       keyboardAvoidMode: KeyboardAvoidMode.NONE,
       openAnimation: { duration: 0 },
       closeAnimation: { duration: 0 },
@@ -3827,6 +3919,14 @@ export struct BrowserLite {
     this.jsBridge.workerClueHandler = (url: string, kind: string) => {
       this.onWorkerClue(url, kind);
     };
+    this.jsBridge.siteBottomBarHandler = (heightVp: number) => {
+      const v: number = Math.max(0, Math.min(90, Math.round(heightVp)));
+      if (Math.abs(v - this.siteBottomBarVp) > 1) {
+        animateTo({ duration: 250, curve: Curve.EaseOut }, () => {
+          this.siteBottomBarVp = v;
+        });
+      }
+    };
     try {
       StrongSniffStore.getInstance().init(getContext(this) as Context).catch(() => {});
     } catch (e) {}
@@ -3937,11 +4037,6 @@ export struct BrowserLite {
     this.pendingBookmarkletUrl = '';
     this.grabGeneration++;
     this.releasePreviewAvPlayer();
-    // r576：清栏显隐防抖定时器，防销毁后回调改状态
-    if (this.barToggleTimer !== -1) {
-      clearTimeout(this.barToggleTimer);
-      this.barToggleTimer = -1;
-    }
   }
 
   /** 官方系统返回回调（左边缘侧滑 / 返回键都会走这里，仅 @Entry 页面生效）。
@@ -4190,6 +4285,12 @@ export struct BrowserLite {
           }
           .width('100%')
           .backgroundColor(this.topShieldColor)
+          // r1083 顶部留位：地址栏出现时网页从其下方开始，站点顶栏完整
+          // 露出无空块；隐藏时留位收零网页占满。与栏平移同 250ms。
+          Row().width('100%')
+            .height((!this.addressBarAtBottom && !this.titleBarHiddenByScroll) ? 56 : 0)
+            .backgroundColor(this.topShieldColor)
+            .animation({ duration: 250, curve: Curve.EaseOut })
           Column() {
         Web({ src: this.currentUrl, controller: this.webController, incognitoMode: this.incognito })
           // r152：总览模式关掉，改成跟原版 1DM 一样。原版 LightningView 默认
@@ -4209,7 +4310,7 @@ export struct BrowserLite {
           .javaScriptProxy({
             object: this.jsBridge,
             name: 'JSInterface',
-            methodList: ['onMediaFound', 'onLoginForm', 'onPageThemeDetected', 'onLinkClick', 'onUserAgent', 'onWebFetchChunk', 'onWebFetchError', 'onWidthReport', 'onMseDetected', 'onAttachmentFound', 'onWorkerClue'],
+            methodList: ['onMediaFound', 'onLoginForm', 'onPageThemeDetected', 'onLinkClick', 'onUserAgent', 'onWebFetchChunk', 'onWebFetchError', 'onWidthReport', 'onMseDetected', 'onAttachmentFound', 'onWorkerClue', 'onSiteBottomBar'],
             controller: this.webController
           })
           .onControllerAttached(() => {
@@ -4503,6 +4604,12 @@ export struct BrowserLite {
           })
           .onPageBegin((event: OnPageBeginEvent) => {
             this.uaNavInFlight = true;
+            // r1080：新导航栏复位显示、滚动方向锚点清零——上一页藏栏状态
+            // 带进新页会让新页顶部/底部一进来就没栏可用
+            this.scrollDirAnchorY = 0;
+            this.scrollDirDown = true;
+            this.lastScrollY = 0;
+            this.setBarsHidden(false);
             if (event.url && event.url.length > 0) { NavWebFetcher.onPageBegin(event.url); }
             // r716①：对齐 1DM「页面开始就注入」——在文档开始加载时尽早装上 XHR/fetch Hook，
             // 避免播放器在 onPageEnd 之前就把流地址请求完导致漏嗅。脚本自带 __onedmHooked
@@ -4592,6 +4699,7 @@ export struct BrowserLite {
             this.runBookmarklet();
             this.startDouyuEarly();
             this.startHuyaRateLabel();
+            this.startPrefetchLocalRule();
             // r637：规则库 siteOverrides customJs（播放触发等），独立 IIFE+try-catch
             this.runSiteCustomJs();
             // r182 M-24：允许复制粘贴选择——设置开着时注入强制选择脚本
@@ -4827,6 +4935,7 @@ export struct BrowserLite {
             // OnScrollEvent 带 yOffset（vp）：变大=向下滚，变小=向上滚。
             // 方向带 8vp 死区（见 scrollDirAnchorY）：单次 y 波动很小，直接比大小会反复翻转。
             const y: number = event.yOffset;
+            this.lastScrollEventAt = Date.now();
             // r469：原始最新偏移逐次记下（↓ 回程交接用，见 lastScrollY）
             this.lastScrollY = y;
             if (this.scrollDirDown) {
@@ -4855,44 +4964,20 @@ export struct BrowserLite {
                 this.topBarScroll = wantSolid;
               });
             }
-            // r576：栏显隐防抖——向下滚且滚出一段（>100vp）才隐藏、向上滚恢复，
-            // 但只记待应用状态，滚动停稳 300ms 后才真正切换。标题栏变高会让
-            // Web 视口 resize，滚动手势中途切换会打断手势（有时候滑动不了）。
-            const wantHidden: boolean = scrollingDown && y > 100;
-            this.lastScrollEventAt = Date.now();
-            if (wantHidden !== this.bottomBarHidden || wantHidden !== this.titleBarHiddenByScroll) {
-              this.pendingBarsHidden = wantHidden;
-              // r577：定时器只挂一次，到期自查距最后滚动是否满 300ms，未停稳再续挂；
-              // 旧口径每个 onScroll 事件 clear+重挂，滚动热路径上定时器 churn。
-              if (this.barToggleTimer === -1) {
-                const armBarTimer = (): void => {
-                  this.barToggleTimer = setTimeout(() => {
-                    if (Date.now() - this.lastScrollEventAt < 300) {
-                      armBarTimer();
-                      return;
-                    }
-                    this.barToggleTimer = -1;
-                    animateTo({ duration: 250, curve: Curve.EaseOut }, () => {
-                      this.bottomBarHidden = this.pendingBarsHidden;
-                    });
-                    this.titleBarHiddenByScroll = this.pendingBarsHidden;
-                  }, 300);
-                };
-                armBarTimer();
-              }
-            } else if (this.barToggleTimer !== -1) {
-              // 已回到当前状态：取消待应用切换
-              clearTimeout(this.barToggleTimer);
-              this.barToggleTimer = -1;
-            }
+            // r1080：栏显隐即时应用（悬浮覆盖层只 translate，不 resize Web，
+            // 见 bottomBarHidden 字段注）。向下滚出 40vp 即藏，向上滚或回
+            // 近页顶（y≤40）即现；短页面滚不到旧门槛 100vp 也能藏。
+            this.setBarsHidden(scrollingDown && y > 40);
           })
           // r181 M-10：视频全屏时按设置转横屏，退出全屏恢复竖屏
           .onFullScreenEnter((event: FullScreenEnterEvent) => {
+            this.setBarsHidden(true); // r1083 全屏占满，不被留位缩小
             if (SettingsStore.getInstance().playVideoLandscape) {
               this.setVideoOrientation(true);
             }
           })
           .onFullScreenExit(() => {
+            this.setBarsHidden(false);
             if (SettingsStore.getInstance().playVideoLandscape) {
               this.setVideoOrientation(false);
             }
@@ -4933,11 +5018,42 @@ export struct BrowserLite {
             } else if (event.type === TouchType.Move) {
               this.touchMoveCount++;
             }
+            // r1080：内层滚动容器站兜底——文档不滚时 Web onScroll 不报，
+            // 以手指纵向位移判方向：上推（内容向下滚）满 48vp 藏栏，
+            // 下拉满 32vp 现栏；横向为主的手势不判（站内轮播/边缘切标签）。
+            // 弹窗/菜单打开时不判，避免操作弹窗时栏乱动。
+            if (!this.showGrabDialog && !this.showMoreMenu && event.touches.length > 0) {
+              const bt: TouchObject = event.touches[0];
+              if (event.type === TouchType.Down) {
+                this.barTouchStartX = bt.windowX;
+                this.barTouchStartY = bt.windowY;
+                this.barTouchTracking = true;
+              } else if (event.type === TouchType.Move && this.barTouchTracking) {
+                const dx: number = bt.windowX - this.barTouchStartX;
+                const dy: number = bt.windowY - this.barTouchStartY;
+                if (Math.abs(dy) > Math.abs(dx) * 1.5) {
+                  if (dy < -48) {
+                    this.setBarsHidden(true);
+                    this.barTouchStartX = bt.windowX;
+                    this.barTouchStartY = bt.windowY;
+                  } else if (dy > 32) {
+                    this.setBarsHidden(false);
+                    this.barTouchStartX = bt.windowX;
+                    this.barTouchStartY = bt.windowY;
+                  }
+                }
+              } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+                this.barTouchTracking = false;
+              }
+            }
             this.handleEdgeSwipeTouch(event);
           })
           }
           .width('100%')
           .layoutWeight(1)
+          // r1084 底部顺序对调：网页占满到屏幕最底，站点底导航贴最底；
+          // OneDM 底栏按实测站点栏高上移并排在其上面（bottomBarLiftVp）。
+          // 无站点底栏的站上移量为 0，底栏回原贴底位置。
         }
         .width('100%')
         .height('100%')
@@ -5091,45 +5207,37 @@ export struct BrowserLite {
             .backgroundColor('#007AFF')
         }.width('100%').height(3).backgroundColor(Color.Transparent)
         .visibility(this.pageProgress > 0 && this.pageProgress < 100 ? Visibility.Visible : Visibility.None)
-        Tabs({ barPosition: BarPosition.End }) {
-          TabContent() {
-            Column() {}.width('100%').height('100%')
-          }.tabBar(this.bottomTabItem($r('app.media.ic_download'), '', 0, true))
-          TabContent() {
-            Column() {}.width('100%').height('100%')
-          }.tabBar(this.bottomTabItem($r('app.media.ic_search'), this.foundMediaLinks.length > 0 ? `${this.foundMediaLinks.length}` : '', 1, true))
-          TabContent() {
-            Column() {}.width('100%').height('100%')
-          }.tabBar(this.bottomTabItem($r('sys.symbol.square_and_square'), this.tabs.length > 0 ? `${this.tabs.length}` : '', 2))
-          TabContent() {
-            Column() {}.width('100%').height('100%')
-          }.tabBar(this.bottomTabItem($r('app.media.ic_hamburger'), '', 3, true))
-        }
-        .barOverlap(true)
-        .barFloatingStyle({
-          // 底部 TabBar 是少数“材质真正生效”的位置（官方 FAQ：只有 Navigation 标题栏和 barPosition=End 的 TabBar 会渲染材质）。
-          // 强度跟设置里的“材质强度”联动；applyShadow 关掉，投影由胶囊自己控制。
-          systemMaterial: Theme.barMaterial(),
-          // 胶囊左右各留 24vp（约等于原来 92% 宽），不能用百分比
-          barSideMargin: 24,
-          // 胶囊离 Tabs 底边 = max(底部避让, 28) + 8vp，胶囊底部正好停在系统小横条上方 8vp，不掉出屏幕、不重叠
-          barBottomMargin: Math.max(this.bottomInsetVp, 28) + 8,
-          // 浮动栏自带的底部渐隐遮罩（mask）默认是白的，会蒙白胶囊下方的网页文字；设成透明关掉它
-          maskColor: Color.Transparent
-        })
-        .width('100%')
-        // 固定高：76（胶囊/底栏本身）+ max(底部避让, 28)（底部安全区），紧贴屏幕物理底边，不被挤出屏幕
-        .height(76 + Math.max(this.bottomInsetVp, 28))
-        .priorityGesture(PanGesture({ fingers: 1, direction: PanDirection.Horizontal, distance: 8 })) // r825 底栏横滑不带动网页
+        // r1086 自绘窄底栏：系统浮动胶囊约60vp高改不了、格子修窄也撑不小，
+        // 改 Toggle 真材质宿主（同页内查找条配方）自绘 48vp 高、圆角24半高裁剪，
+        // 左右各留24vp。底边距 max(避让,28)+8 与原胶囊一致，lift 并排口径不变。
+        Row() {
+          Toggle({ type: ToggleType.Button, isOn: $$this.bottomBarToggleOn }) {
+            Row() {
+              this.bottomTabItem($r('app.media.ic_download'), '', 0, true)
+              this.bottomTabItem($r('app.media.ic_search'), this.foundMediaLinks.length > 0 ? `${this.foundMediaLinks.length}` : '', 1, true)
+              this.bottomTabItem($r('sys.symbol.square_and_square'), this.tabs.length > 0 ? `${this.tabs.length}` : '', 2)
+              this.bottomTabItem($r('app.media.ic_hamburger'), '', 3, true)
+            }.width('100%').height(48).alignItems(VerticalAlign.Center)
+          }
+          .width('100%').height(48).borderRadius(24).clip(true)
+          .selectedColor(Color.Transparent).backgroundColor(Color.Transparent)
+          .systemMaterial(Theme.barMaterial())
+          .onChange(() => { this.bottomBarToggleOn = false; })
+          .priorityGesture(PanGesture({ fingers: 1, direction: PanDirection.Horizontal, distance: 8 })) // r825 底栏横滑不带动网页
         }
         .width('100%')
-        // 滚动隐藏：下移滑出屏幕 + 淡出；恢复时平滑回来（挂在外层 Column 上，进度线跟底栏一起动）
+        .padding({ left: 24, right: 24, bottom: Math.max(this.bottomInsetVp, 28) + 8 })
+      }
+      .width('100%')
+      // 滚动隐藏：下移滑出屏幕 + 淡出；恢复时平滑回来（挂在外层 Column 上，进度线跟底栏一起动）
         // r373：地址栏放底部时整组高多出地址行 56vp，下移量同步加大（150→230），保证地址行也全滑出、不留边
         .translate({ y: this.bottomBarHidden ? (this.addressBarAtBottom ? 230 : 150) : 0 })
         .opacity(this.bottomBarHidden ? 0 : 1)
         // 底栏范围内吃掉点击，不传给下面的 Web；r576：隐藏态（透明+平移）
         // 必须 HitTestMode.None，否则不可见底栏区域继续拦截触摸、滑不动
         .hitTestBehavior(this.bottomBarHidden ? HitTestMode.None : HitTestMode.Default)
+        .margin({ bottom: this.bottomBarLiftVp() })
+        .animation({ duration: 250, curve: Curve.EaseOut })
 
       // r178 M-04：关闭标签撤销条（5 秒内可点“撤销”恢复刚关的标签）
       if (this.showUndoBar) {
@@ -5153,7 +5261,7 @@ export struct BrowserLite {
         .borderRadius(24)
         .align(Alignment.Bottom)
         // r373：地址栏放底部时底部 chrome 高多出地址行 56vp，撤销条同步上移避让，不被地址行盖住
-        .margin({ bottom: 76 + Math.max(this.bottomInsetVp, 28) + 12 + (this.addressBarAtBottom ? 56 : 0) })
+        .margin({ bottom: 48 + 8 + Math.max(this.bottomInsetVp, 28) + 12 + (this.addressBarAtBottom ? 56 : 0) + this.bottomBarLiftVp() })
         .shadow({ radius: 12, color: 'rgba(0, 0, 0, 0.18)', offsetY: 4 })
       }
 
@@ -5202,7 +5310,7 @@ export struct BrowserLite {
         .onChange(() => { this.findBarToggleOn = false; })
         .align(Alignment.Bottom)
         // r373：同撤销条——地址栏放底部时上移 56vp 避让底部地址行
-        .margin({ bottom: 76 + Math.max(this.bottomInsetVp, 28) + 12 + (this.addressBarAtBottom ? 56 : 0) })
+        .margin({ bottom: 48 + 8 + Math.max(this.bottomInsetVp, 28) + 12 + (this.addressBarAtBottom ? 56 : 0) + this.bottomBarLiftVp() })
         .shadow({ radius: 12, color: 'rgba(0, 0, 0, 0.18)', offsetY: 4 })
       }
 
@@ -5549,6 +5657,62 @@ export struct BrowserLite {
     this.shareParseController = controller;
     controller.open();
   }
+  /** 合并抓取窗预选：有直链档只选最高直链一档；纯视频多档只选首档；
+   *  图集等其余保持全部下载默认集合 */
+  private grabSharePresetFor(result: ShareParseResult): number[] {
+    const direct: number = result.candidates.findIndex(
+      (c) => c.kind === 'video' && c.label.includes('直链'));
+    if (direct >= 0) { return [direct]; }
+    const videos: number = result.candidates.filter((c) => c.kind === 'video').length;
+    const images: number = result.candidates.filter((c) => c.kind === 'image').length;
+    if (videos > 1 && images === 0) {
+      const first: number = result.candidates.findIndex((c) => c.kind === 'video');
+      return first >= 0 ? [first] : [];
+    }
+    return ShareCandidateDispatcher.shareDownloadAllIndices(result);
+  }
+  /** 本地/通用解析结果填进同一抓取窗（不关窗不换窗） */
+  private fillGrabShareResult(result: ShareParseResult, url: string): void {
+    result.sourceUrl = url;
+    this.grabSharePreset = this.grabSharePresetFor(result);
+    this.grabShareResult = result;
+    this.grabShareTick++;
+    this.grabLoading = false;
+    this.grabHint = '';
+    this.grabItems = this.grabItems.slice();
+    logInfo(`[local-rule] 同窗填入候选 n=${result.candidates.length} ` +
+      `preset=${this.grabSharePreset.join(',')}`);
+  }
+  private dispatchShareOne(result: ShareParseResult, index: number): boolean {
+    if (index < 0 || index >= result.candidates.length) { return false; }
+    const rc = result.candidates[index];
+    if (rc.recordQuality > 0) {
+      const extractor = getHostYtExtractor() ?? this.localYtExtractor;
+      if (extractor === null || rc.recordWatchUrl.length === 0) {
+        promptAction.showToast({ message: '录制不可用，请重试' });
+        return false;
+      }
+      if (!ShareParser.youtubeLoginPresent()) {
+        logLoginHint(loginHintText('youtubeAge'));
+        promptAction.showToast({ message: loginHintText('youtubeAge') });
+        return false;
+      }
+      logInfo(`ShareParse youtube 用户选档录制 quality=${rc.recordQuality}p label=${rc.label}`);
+      extractor(rc.recordWatchUrl, rc.recordQuality, rc.sizeBytes).then(() => {
+        promptAction.showToast({ message: '录制完成' });
+      }).catch((e: Error) => {
+        if (e.message.length > 0) { promptAction.showToast({ message: e.message }); }
+      });
+      return true;
+    }
+    const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+    ShareCandidateDispatcher.createShareDownloadSnapshot(result, ctx).then((snap) => {
+      return ShareCandidateDispatcher.downloadShareCandidate(result, index, false, snap, ctx);
+    }).then((state: string) => {
+      promptAction.showToast({ message: state === 'added' ? '已加入下载队列' : state === 'skipped' ? '已跳过' : '加入下载队列失败' });
+    }).catch(() => { promptAction.showToast({ message: '加入下载队列失败' }); });
+    return true;
+  }
   private openGrabDialogNow(): void {
     const result: ShareParseResult | null = this.shareResult;
     if (!result) { return; }
@@ -5792,10 +5956,18 @@ export struct BrowserLite {
     }
   }
 
-  /** 切换桌面模式（换桌面 UA 并重载当前页） */
+  /** 切换桌面模式（换桌面 UA 并重载当前页）；r1075 同步写入本站设置，
+   * 与本站设置弹窗同一状态源，下次进本站设置/导航回该站状态一致 */
   private toggleDesktopMode(): void {
-    this.desktopMode = !this.desktopMode;
-    this.applyUserAgent();
+    this.desktopMode = !this.effectiveDesktopMode();
+    const host: string = BrowserLite.hostOf(this.currentUrl);
+    if (host.length > 0) {
+      const site: SiteSettings = SiteSettingsStore.getInstance().getOrCreate(host);
+      site.desktopMode = this.desktopMode;
+      SiteSettingsStore.getInstance().set(host, site).catch(() => {});
+      this.siteSettingsTick++;
+    }
+    this.applyUserAgent(true);
     try {
       this.loadUrlApp(this.currentUrl);
     } catch (e) {
@@ -5879,6 +6051,8 @@ export struct BrowserLite {
       // r469：清的动作抽到 resetSniffForPage 与 onPageBegin 共用（导航一开始
       // 就清，不再等本页 onPageEnd）；这里保留作 SPA 跳转等的兜底，口径不变。
       this.resetSniffForPage(url);
+      // SPA 换页同样预取 preferLocal 直链（同页/在途内部去重）
+      this.startPrefetchLocalRule();
       // 记下访问过的 host（返回导航放行用）
       const visitedHost: string = hostOf(this.currentUrl);
       if (visitedHost.length > 0) {
@@ -5972,13 +6146,23 @@ export struct BrowserLite {
         // r578：地址栏悬浮覆盖后，页面顶部 56vp 会被盖住；给 body 补等高 padding
         // （CSS px 按 innerWidth/screen.width 换算，真机 480/366≈1.31，56vp≈73px），
         // 初始内容在地址栏下方，滚动时流过其下；地址栏放底部时不补。
-        `try{var __addrVp=${this.addressBarAtBottom ? 0 : 56};var __ratio=(window.screen&&window.screen.width>0)?(window.innerWidth/window.screen.width):1;if(!(__ratio>0.5&&__ratio<3)){__ratio=1;}var __pad=Math.round(__addrVp*__ratio);var __st=document.getElementById('onedm-top-pad');if(!__st){__st=document.createElement('style');__st.id='onedm-top-pad';(document.head||document.documentElement).appendChild(__st);}var __padCss=__pad>0?('body{padding-top:'+__pad+'px !important;}'):'';if(__st.textContent!==__padCss){__st.textContent=__padCss;}}catch(e){}` +
+        // r1082：用户改口径——站点固定顶/底栏不让位（r1080/r1081 的 translate
+        // 位移避让已取消，YouTube 底栏被顶悬空、Pornhub 同口径），栏出现时
+        // OneDM 地址栏/底栏浮在上面覆盖，下滑隐藏露出站点栏。body padding
+        // 只给普通流内容留初始位置，不推固定栏。
+        `try{var __addrVp=0;var __botVp=0;var __ratio=(window.screen&&window.screen.width>0)?(window.innerWidth/window.screen.width):1;if(!(__ratio>0.5&&__ratio<3)){__ratio=1;}var __pad=Math.round(__addrVp*__ratio);var __padB=Math.round(__botVp*__ratio);window.__onedmPadTop=__pad;window.__onedmPadBottom=__padB;var __st=document.getElementById('onedm-top-pad');if(!__st){__st=document.createElement('style');__st.id='onedm-top-pad';(document.head||document.documentElement).appendChild(__st);}var __padCss='body{padding-top:'+__pad+'px !important;padding-bottom:'+__padB+'px !important;}';if(__st.textContent!==__padCss){__st.textContent=__padCss;}}catch(e){}` +
         // r577：滚动期 defer——注入脚本的 DOM 扫描（主题探测/夹宽）全是强制重排，
         // 滚动中跑会占渲染主线程、页面跟不上手指。被动 scroll 监听记最后滚动时刻，
         // 扫描类工作一律等停稳 600ms 后再跑。
         `if(!window.__onedmScrollWatch){window.__onedmScrollWatch=true;window.__onedmLastScrollAt=0;` +
         `window.addEventListener('scroll',function(){window.__onedmLastScrollAt=Date.now();},{passive:true,capture:true});}` +
         `function __onedmScrolling(){return Date.now()-(window.__onedmLastScrollAt||0)<600;}` +
+        // r1084 站点固定底导航实测：扫 fixed/sticky、宽幅、贴视口底、高 32~90
+        // CSS px 的可见元素（含 ytm-pivot-bar-renderer 等自定义元素），换算 vp
+        // 上报原生，OneDM 底栏据此上移并排在站点栏上面；无则报 0 回贴底。
+        // 滚动中不扫（强制重排），注入后 0.6/1.8/4 秒复扫等 SPA 栏渲染。
+        `function __onedmScanBottomBar(){try{if(__onedmScrolling()){return;}var ih=window.innerHeight||0;var iw2=window.innerWidth||0;if(ih<=0||iw2<=0||!document.body){return;}var best=0;var nodes=document.body.querySelectorAll('*');var lim=nodes.length<1500?nodes.length:1500;for(var i=0;i<lim;i++){var el=nodes[i];if(!el||!el.getBoundingClientRect){continue;}var r=el.getBoundingClientRect();if(r.height<32||r.height>110||r.width<iw2*0.8){continue;}if(Math.abs(r.bottom-ih)>6){continue;}var cs=window.getComputedStyle(el);if(!cs||(cs.position!=='fixed'&&cs.position!=='sticky')){continue;}if(cs.visibility==='hidden'||cs.display==='none'||parseFloat(cs.opacity||'1')<0.1){continue;}try{if(el.querySelector&&el.querySelector('video')){continue;}}catch(e){}if(r.height>best){best=r.height;}}var ratio2=(window.screen&&window.screen.width>0)?(window.screen.width/iw2):1;if(!(ratio2>0.3&&ratio2<2)){ratio2=1;}var vp=Math.round(best*ratio2);if(window.__onedmSiteBottomVp!==vp){window.__onedmSiteBottomVp=vp;if(window.JSInterface&&window.JSInterface.onSiteBottomBar){window.JSInterface.onSiteBottomBar(vp);}}}catch(e){}}` +
+        `__onedmScanBottomBar();setTimeout(__onedmScanBottomBar,600);setTimeout(__onedmScanBottomBar,1800);setTimeout(__onedmScanBottomBar,4000);` +
         `function parseRGB(s){` +
         `try{var a=s.indexOf('(');var b=s.lastIndexOf(')');if(a<0||b<=a){return null;}var p=s.substring(a+1,b).split(',');var r=parseFloat(p[0]);var g=parseFloat(p[1]);var b2=parseFloat(p[2]);var al=p.length>3?parseFloat(p[3]):1;if(isNaN(r)||isNaN(g)||isNaN(b2)){return null;}return{r:r,g:g,b:b2,a:isNaN(al)?1:al};}catch(e){return null;}` +
         `}` +
@@ -6745,8 +6929,12 @@ export struct BrowserLite {
         // 能点到就说明弹窗已被关掉或状态与真实显隐脱节。重新打开同一轮
         // 弹窗（异步结果仍会经 @Prop 填进来），不再静默吞掉这次点击。
         logInfo(`抓取按钮: 本轮抓取进行中（${ageMs}ms），重新打开抓取弹窗`);
-        this.closeGrabDialog();
-        if (this.openGrabDialog()) {
+        // 不先关再开：旧窗 aboutToDisappear 迟到会把新窗状态清掉，
+        // 本地规则结果回来误判弹窗已关被丢弃。控制器还在就只校正状态，
+        // 已关（控制器为空）才新开一窗接同一轮结果。
+        if (this.grabController !== null) {
+          this.showGrabDialog = true;
+        } else if (this.openGrabDialog()) {
           promptAction.showToast({ message: '正在抓取本页链接…' });
         }
         return;
@@ -6768,8 +6956,49 @@ export struct BrowserLite {
     src.tabId = this.currentTabId; src.url = this.currentUrl; src.sniffGeneration = this.sniffGeneration; src.grabGeneration = generation;
     this.grabSource = src;
     this.grabStartedAt = Date.now();
+    this.grabShareResult = null;
+    this.grabSharePreset = [];
     this.grabLoading = true;
     this.grabHint = '正在抓取本页链接…';
+    // 预取缓存先查：命中直接开窗显示直链，不跑嗅探抓取等待；
+    // 预取在途只等这一份（8 秒封顶），超时/失败落回正常抓取。
+    if (GenericSiteParser.specificRulePreferLocal(this.currentUrl) &&
+      !ShareParser.isContentUrl(this.currentUrl) &&
+      (this.prefetchFresh(this.currentUrl) ||
+        this.prefetchInFlightUrl === this.currentUrl)) {
+      const urlAt: string = this.currentUrl;
+      if (this.prefetchFresh(urlAt) && this.prefetchResult !== null) {
+        logInfo('[local-rule] 预取命中，抓取直接显示（跳过嗅探等待）');
+        this.fillGrabShareResult(this.prefetchResult, urlAt);
+        if (!this.openGrabDialog()) { this.grabLoading = false; }
+        return;
+      }
+      this.grabItems = [];
+      if (!this.openGrabDialog()) { this.grabLoading = false; return; }
+      logInfo('[local-rule] 预取在途，抓取等预取结果');
+      Promise.race([
+        this.fetchLocalRule(urlAt),
+        new Promise<null>((resolve: (v: null) => void) => {
+          setTimeout(() => { resolve(null); }, 8000);
+        })
+      ]).then((r: ShareParseResult | null) => {
+        if (generation !== this.grabGeneration || this.currentUrl !== urlAt) { return; }
+        if (r !== null && r.candidates.length > 0) {
+          this.fillGrabShareResult(r, urlAt);
+          if (!this.showGrabDialog && this.grabController === null) {
+            this.openGrabDialog();
+          } else { this.showGrabDialog = true; }
+        } else {
+          logInfo('[local-rule] 预取未回，落回嗅探抓取');
+          this.grabCurrentPage(generation);
+        }
+      }).catch(() => {
+        if (generation === this.grabGeneration && this.currentUrl === urlAt) {
+          this.grabCurrentPage(generation);
+        }
+      });
+      return;
+    }
     try {
     // 先用已嗅探到的媒体把列表填上（视频站的 m3u8 只能靠嗅探拿到）；
     // r221：不再只留得分最高的一条——非广告视频都列出来让用户挑（原版 1DM 是列表任选），
@@ -6824,7 +7053,10 @@ export struct BrowserLite {
     }
     // r710：默认勾选只给排在首位的非广告视频；全广告时不默认勾任何一条。
     const primaryPick: number = sniffedOrdered.findIndex((l: GrabbedLink) => !l.adLike);
-    this.grabItems = sniffedOrdered.map((link: GrabbedLink, i: number) => {
+    // 合并抓取窗：广告候选不先出（本地规则回来同窗填正片档位）；
+    // 只剩广告时先空列表+抓取中，后台无结果再发布广告提示
+    this.grabItems = sniffedOrdered.filter((l: GrabbedLink) => !l.adLike)
+      .map((link: GrabbedLink, i: number) => {
       const selected: boolean = false;
       const item: GrabItem = new GrabItem(link, selected);
       if (link.isM3u8) {
@@ -6864,6 +7096,23 @@ export struct BrowserLite {
         pageTitle: this.currentPageTitle(),
         hint: this.grabHint,
         loading: this.grabLoading,
+        shareResult: this.grabShareResult,
+        sharePreset: this.grabSharePreset,
+        shareTick: this.grabShareTick,
+        onShareDownloadOne: (index: number): boolean => {
+          const r: ShareParseResult | null = this.grabShareResult;
+          return r !== null ? this.dispatchShareOne(r, index) : false;
+        },
+        onShareDownloadAll: (): boolean[] => {
+          const r: ShareParseResult | null = this.grabShareResult;
+          return r !== null ? ShareCandidateDispatcher.dispatchAllShareCandidates(
+            r, getContext(this) as common.UIAbilityContext) : [];
+        },
+        onShareDownloadSelected: (indices: number[]): boolean[] => {
+          const r: ShareParseResult | null = this.grabShareResult;
+          return r !== null ? ShareCandidateDispatcher.dispatchAllShareCandidates(
+            r, getContext(this) as common.UIAbilityContext, indices) : [];
+        },
         // r588：展开诊断时补拉空清单，尽量不靠播放就算出时长
         onRefreshPlaylists: () => {
           this.refreshPlaylistsForDiagnostics();
@@ -6894,6 +7143,8 @@ export struct BrowserLite {
           if (this.grabController === controller) {
             this.grabController = null;
             this.showGrabDialog = false;
+            // 不清 grabShareResult：关窗重开同一轮还要显示直链档，
+            // 新一轮抓取开始时自会清零。
           }
         }
       }),
@@ -7085,9 +7336,77 @@ export struct BrowserLite {
     return title === undefined || title === null ? '' : title;
   }
 
+  /** preferLocal 预取缓存是否可用（同页且未过期） */
+  private prefetchFresh(url: string): boolean {
+    return this.prefetchUrl === url && this.prefetchResult !== null &&
+      this.prefetchResult.candidates.length > 0 &&
+      Date.now() - this.prefetchAt < 5 * 60 * 1000;
+  }
+
+  /** 本地规则取链（预取与抓取共用）：同页在途去重，成功写缓存 */
+  private fetchLocalRule(url: string): Promise<ShareParseResult | null> {
+    if (this.prefetchFresh(url)) {
+      return Promise.resolve(this.prefetchResult);
+    }
+    if (this.prefetchInFlightUrl === url && this.prefetchPromise !== null) {
+      return this.prefetchPromise;
+    }
+    const p: Promise<ShareParseResult | null> = Promise.race([
+      GenericSiteParser.tryParse(url).catch((): null => null),
+      new Promise<null>((resolve: (v: null) => void) => {
+        setTimeout(() => { resolve(null); }, 15000);
+      })
+    ]).then((r: ShareParseResult | null): ShareParseResult | null => {
+      if (this.prefetchInFlightUrl === url) {
+        this.prefetchInFlightUrl = '';
+        this.prefetchPromise = null;
+      }
+      if (r !== null && r.candidates.length > 0) {
+        this.prefetchUrl = url;
+        this.prefetchResult = r;
+        this.prefetchAt = Date.now();
+      }
+      return r;
+    });
+    this.prefetchInFlightUrl = url;
+    this.prefetchPromise = p;
+    return p;
+  }
+
+  /** 进 preferLocal 视频页后台预取直链，点抓取直接显示 */
+  private startPrefetchLocalRule(): void {
+    const url: string = this.currentUrl;
+    if (!SettingsStore.getInstance().sniffEnabled) { return; }
+    if (!GenericSiteParser.specificRulePreferLocal(url) ||
+      ShareParser.isContentUrl(url)) { return; }
+    if (this.prefetchFresh(url) || this.prefetchInFlightUrl === url) { return; }
+    logInfo(`[local-rule] 预取开始 host=${BrowserLite.hostOf(url)}`);
+    this.fetchLocalRule(url).then((r: ShareParseResult | null) => {
+      if (r !== null && r.candidates.length > 0 && this.currentUrl === url) {
+        logInfo(`[local-rule] 预取完成 candidates=${r.candidates.length}`);
+      }
+    }).catch(() => {});
+  }
+
   /** r1048：浏览器抓取通用解析兜底（与首页 generic-first 同口径） */
   private async tryGenericGrabFallback(url: string,
     generation: number): Promise<ShareParseResult | null> {
+    // 规则下发本地取链：preferLocal 站（签名绑解析方 IP，如 Pornhub）
+    // 先本地按云端规则取链，链接绑手机 IP 直连；失败再落服务器竞速
+    if (GenericSiteParser.specificRulePreferLocal(url)) {
+      const hit: boolean = this.prefetchFresh(url);
+      const local: ShareParseResult | null = await this.fetchLocalRule(url);
+      if (hit && local !== null) {
+        logInfo('[local-rule] 预取命中，抓取直接显示');
+      }
+      if (local !== null && local.candidates.length > 0 &&
+        generation === this.grabGeneration) {
+        logInfo(`[local-rule] 浏览器本地规则胜出 name=${local.platform} ` +
+          `candidates=${local.candidates.length}`);
+        return local;
+      }
+      logInfo('[local-rule] 本地规则无候选，回落服务器通用解析');
+    }
     const eps: ParseServerEndpoint[] = ServerParseFallback.endpointsFor('generic')
       .filter((ep: ParseServerEndpoint) => ep.name === 'ready' || ep.name === 'cloady');
     if (eps.length === 0) {
@@ -7135,6 +7454,7 @@ export struct BrowserLite {
   private async grabCurrentPage(generation: number): Promise<void> {
     const url: string = this.currentUrl;
     if (!this.grabSourceStillCurrent(generation)) { return; }
+    let awaitingGeneric: boolean = false;
     try {
       // 抓取设上限：页面慢/被拦时不至于让用户盯着空窗口干等
       const timeout: Promise<GrabbedLink[]> = new Promise<GrabbedLink[]>((resolve: (v: GrabbedLink[]) => void) => {
@@ -7435,50 +7755,103 @@ export struct BrowserLite {
       // r1048：未知站抓取没抓到真视频（图集站只有缩略图/空/只有广告）时，
       // 补一路通用解析（ready/cloady yt-dlp，失败 gallery-dl/cobalt 备胎）；
       // 有候选就用候选窗（图集全量），失败保留原抓取列表不丢。
-      if (realVideos.length === 0 && !ShareParser.isContentUrl(url)) {
-        const genericWin: ShareParseResult | null =
-          await this.tryGenericGrabFallback(url, generation);
-        if (!this.grabSourceStillCurrent(generation)) { return; }
-        if (genericWin !== null && genericWin.candidates.length > 0) {
-          genericWin.sourceUrl = url;
-          this.shareResult = genericWin;
-          this.closeGrabDialog();
-          setTimeout(() => { this.openGrabDialogNow(); }, 350);
-          return;
+      // preferLocal 站（Pornhub 等绑 IP）无条件先本地规则取链：嗅探到的
+      // 广告/预览视频会让 realVideos 非空，旧条件永远进不了本地规则
+      // 先把嗅探候选定稿发布（结束 loading），通用/本地规则解析放后台补：
+      // 下载占满连接时本地取链会被拖慢，旧口径串行 await 它（服务器兜底
+      // 上限 300 秒），弹窗一直 loading、已有候选也选不了。
+      const publishOrdered = (): void => {
+        // 广告候选过滤不显示（用户定）：只剩广告时空列表+提示
+        this.grabItems = ordered.filter((l: GrabbedLink) => !l.adLike && !isAdByUrl(l.url))
+          .map((link: GrabbedLink) => {
+          const item: GrabItem = new GrabItem(link, false);
+          if (link.isM3u8) {
+            item.meta = '';
+          }
+          return item;
+        });
+        const diag: string = this.pageVideoSummary.length > 0 ? `（${this.pageVideoSummary}）` : '';
+        const adCount: number = links.filter((l: GrabbedLink) => l.adLike).length;
+        logInfo(`抓取完成: 候选 ${links.length} 条，视频 ${videoLinks.length} 条，广告标记 ${adCount} 条，页面时长 ${Math.round(pageDur)} 秒`);
+        if (onlyAds) {
+          this.grabHint = '只抓到广告/预览分片（正片还没开始加载）。先点一下播放器让正片开始播，再点放大镜' + diag;
+        } else {
+          this.grabHint = ordered.length === 0
+            ? '本页没抓到可下载链接：视频站请先在页面里播放视频，再点放大镜' + diag
+            : '';
         }
-      }
-      // 默认勾选：有视频只勾排第一的 ★ 主视频；没有视频全勾
-      this.grabItems = ordered.map((link: GrabbedLink, i: number) => {
-        const selected: boolean = false;
-        const item: GrabItem = new GrabItem(link, selected);
-        if (link.isM3u8) {
-          // m3u8 显示清晰度，清单本身的大小没意义，不用探测
-          item.meta = '';
+        if (generation === this.grabGeneration) {
+          this.grabLoading = false;
         }
-        return item;
-      });
-      // 一个链接都没有：窗口留着但把原因写清楚（视频站的 m3u8 是播放器用 XHR 拉的，没播放时静态解析本来就空）
-      const diag: string = this.pageVideoSummary.length > 0 ? `（${this.pageVideoSummary}）` : '';
-      const adCount: number = links.filter((l: GrabbedLink) => l.adLike).length;
-      logInfo(`抓取完成: 候选 ${links.length} 条，视频 ${videoLinks.length} 条，广告标记 ${adCount} 条，页面时长 ${Math.round(pageDur)} 秒`);
-      if (onlyAds) {
-        this.grabHint = '只抓到广告/预览分片（正片还没开始加载）。先点一下播放器让正片开始播，再点放大镜' + diag;
-      } else {
-        this.grabHint = ordered.length === 0
-          ? '本页没抓到可下载链接：视频站请先在页面里播放视频，再点放大镜' + diag
-          : '';
+        for (const item of this.grabItems) {
+          this.probeGrabItem(item.link.url);
+        }
+      };
+      if ((realVideos.length === 0 ||
+        GenericSiteParser.specificRulePreferLocal(url)) &&
+        !ShareParser.isContentUrl(url)) {
+        // 合并抓取窗：同一窗口先显示抓取中（非广告嗅探候选可先列），
+        // 本地/通用解析回来同窗填入，不关窗换窗、不先出广告。
+        // 超时兜底：20 秒未回先发布嗅探结果结束 loading，迟到结果
+        // 弹窗还开着再同窗填入（防下载占连接时卡 loading）。
+        awaitingGeneric = true;
+        this.grabItems = ordered.filter((l: GrabbedLink) => !l.adLike && !isAdByUrl(l.url))
+          .map((link: GrabbedLink) => {
+            const item: GrabItem = new GrabItem(link, false);
+            if (link.isM3u8) { item.meta = ''; }
+            return item;
+          });
+        this.grabLoading = true;
+        this.grabHint = '正在抓取本页链接…';
+        logInfo('[local-rule] 同窗抓取中，等待本地/通用解析填入');
+        const genericPromise: Promise<ShareParseResult | null> =
+          this.tryGenericGrabFallback(url, generation).catch((): null => null);
+        let settled: boolean = false;
+        const timer: number = setTimeout(() => {
+          if (settled) { return; }
+          if (generation !== this.grabGeneration || this.currentUrl !== url) { return; }
+          logInfo('[local-rule] 同窗等待超时，先发布嗅探候选');
+          publishOrdered();
+          // publishOrdered 已结束 loading；迟到结果仍可同窗填入
+          this.grabLoading = false;
+          if (this.grabHint === '正在抓取本页链接…') { this.grabHint = ''; }
+        }, 10000);
+        genericPromise.then((late: ShareParseResult | null) => {
+          settled = true;
+          clearTimeout(timer);
+          // 只认抓取轮次+页面地址：sniffGeneration 播放中会变、弹窗
+          // 显隐状态会与真实脱节，拿它们判迟到会把直链误丢（真机
+          // 第二次抓取只剩 HLS）。同轮同页就填当前窗，窗关了重开填。
+          if (generation !== this.grabGeneration || this.currentUrl !== url) {
+            logInfo('[local-rule] 后台解析迟到且已换页/换轮，丢弃');
+            return;
+          }
+          if (late !== null && late.candidates.length > 0) {
+            this.fillGrabShareResult(late, url);
+            if (!this.showGrabDialog && this.grabController === null) {
+              this.openGrabDialog();
+            } else {
+              this.showGrabDialog = true;
+            }
+          } else {
+            publishOrdered();
+          }
+        }).catch(() => {
+          settled = true;
+          clearTimeout(timer);
+          if (generation === this.grabGeneration && this.currentUrl === url) {
+            publishOrdered();
+          }
+        });
+        return;
       }
-      // 逐个探测大小（带 Referer），逐行更新
-      for (const item of this.grabItems) {
-        // r973：HLS/DASH 也探真实分片大小回填（探明前显示大小获取中）
-        this.probeGrabItem(item.link.url);
-      }
+      publishOrdered();
     } catch (e) {
       if (generation === this.grabGeneration) {
         this.grabHint = `抓取失败：${(e as Error).message}`;
       }
     } finally {
-      if (generation === this.grabGeneration) {
+      if (generation === this.grabGeneration && !awaitingGeneric) {
         this.grabLoading = false;
       }
       // 弹窗通过 @Prop 自动跟随 grabItems/grabHint/grabLoading 刷新，这里不需要重建

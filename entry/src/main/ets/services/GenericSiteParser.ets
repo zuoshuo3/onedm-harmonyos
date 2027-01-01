@@ -23,6 +23,7 @@ class FetchOutcome {
   code: number = 0;
   body: string = '';
   finalUrl: string = '';
+  cookie: string = '';
 }
 
 export class GenericSiteParser {
@@ -123,8 +124,42 @@ export class GenericSiteParser {
     if (fetched.code !== 200 || fetched.body.length === 0) {
       return null;
     }
-    const body: string = fetched.body.length > MAX_BODY_CHARS ?
+    let body: string = fetched.body.length > MAX_BODY_CHARS ?
       fetched.body.substring(0, MAX_BODY_CHARS) : fetched.body;
+    // 二段取链（规则 chainRegex）：首抓正文抠第二段接口地址，带首抓
+    // cookie 再抓合并正文——Pornhub 页面只有 HLS，get_media 才出 mp4
+    // 直链档（直链多连接分段远快于 HLS 逐片）；失败只用首段兜底。
+    if (parser.chainRegex.length > 0) {
+      try {
+        const cm: RegExpExecArray | null =
+          new RegExp(parser.chainRegex, 'i').exec(body);
+        const chainUrl: string = cm && cm[1] ?
+          GenericSiteParser.unescapeUrl(cm[1]) : '';
+        if (chainUrl.length > 0 &&
+          GenericSiteParser.isPublicHttps(chainUrl)) {
+          const chainHeaders: Record<string, string> = {};
+          for (const k of Object.keys(parser.fetchHeaders)) {
+            chainHeaders[k] = parser.fetchHeaders[k];
+          }
+          if (fetched.cookie.length > 0) {
+            chainHeaders['Cookie'] = fetched.cookie;
+          }
+          chainHeaders['X-Requested-With'] = 'XMLHttpRequest';
+          const chained: FetchOutcome = await GenericSiteParser.fetchText(
+            chainUrl, chainHeaders, referer);
+          if (chained.code === 200 && chained.body.length > 2) {
+            body = body + '\n' + chained.body;
+            logInfo(`[local-rule] chain ok name=${parser.name} ` +
+              `bytes=${chained.body.length}`);
+          } else {
+            logInfo(`[local-rule] chain miss name=${parser.name} ` +
+              `code=${chained.code} bytes=${chained.body.length}`);
+          }
+        }
+      } catch (e) {
+        logWarn(`[local-rule] chain fail name=${parser.name}`);
+      }
+    }
     let root: Object | null = null;
     if (parser.extractType === 'json') {
       try {
@@ -230,10 +265,20 @@ export class GenericSiteParser {
         const c: ShareCandidate = new ShareCandidate();
         c.kind = rule.kind === 'file' ? 'video' : rule.kind;
         c.url = url;
-        const baseLabel: string = rule.label.length > 0 ? rule.label :
+        let baseLabel: string = rule.label.length > 0 ? rule.label :
           (rule.kind === 'image' ? '图片' :
             (rule.kind === 'audio' ? '音频' : '视频'));
-        c.label = values.length > 1 ? `${baseLabel} ${idx}` : baseLabel;
+        // 规则标签 {quality} 占位：从候选 URL 抠档位（1080P_...），
+        // 抠不到退回序号，规则下发即可标档不用更新软件
+        if (baseLabel.indexOf('{quality}') >= 0) {
+          const qm: RegExpExecArray | null =
+            /(\d{3,4})[Pp][_/]/.exec(url);
+          baseLabel = qm ? baseLabel.split('{quality}').join(qm[1]) :
+            baseLabel.split(' {quality}P').join('');
+          c.label = baseLabel;
+        } else {
+          c.label = values.length > 1 ? `${baseLabel} ${idx}` : baseLabel;
+        }
         const ext: string = rule.ext.length > 0 ? rule.ext :
           GenericSiteParser.extOf(url, rule.kind);
         c.fileName = `${GenericSiteParser.fileBase(title)}` +
@@ -243,6 +288,22 @@ export class GenericSiteParser {
         c.thumbnailUrl = thumb;
         result.candidates.push(c);
       }
+    }
+    // 直链优先：同为视频候选，mp4 直链（多连接分段）排 HLS 清单前，
+    // 同类按档位高到低；图片/音频垫底保序。默认选中与列表顺序一致。
+    if (parser.preferLocal && result.candidates.length > 1) {
+      const rank = (c: ShareCandidate): number => {
+        if (c.kind !== 'video') {
+          return 100000;
+        }
+        const isHls: boolean = c.url.toLowerCase().indexOf('.m3u8') >= 0;
+        const qm: RegExpExecArray | null =
+          /(\d{3,4})[Pp][_/]/.exec(c.url);
+        const q: number = qm ? Number(qm[1]) : 0;
+        return (isHls ? 10000 : 0) - q;
+      };
+      result.candidates.sort((a: ShareCandidate, b: ShareCandidate) =>
+        rank(a) - rank(b));
     }
     return result.candidates.length > 0 ? result : null;
   }
@@ -300,6 +361,7 @@ export class GenericSiteParser {
       let code: number = 0;
       let body: string = '';
       let loc: string = '';
+      let setCookie: string = '';
       try {
         const options: http.HttpRequestOptions = {
           method: http.RequestMethod.GET,
@@ -320,6 +382,9 @@ export class GenericSiteParser {
           for (const k of Object.keys(headers)) {
             if (k.toLowerCase() === 'location') {
               loc = `${headers[k]}`;
+            }
+            if (k.toLowerCase() === 'set-cookie') {
+              setCookie = `${headers[k]}`;
             }
           }
         }
@@ -349,6 +414,15 @@ export class GenericSiteParser {
       out.code = code;
       out.body = body;
       out.finalUrl = current;
+      // Set-Cookie 只取 name=value 对拼回（属性段丢弃），供二段取链
+      const pairs: string[] = [];
+      for (const part of setCookie.split(/,(?=\s*[A-Za-z0-9_-]+=)/)) {
+        const pair: string = part.split(';')[0].trim();
+        if (pair.indexOf('=') > 0) {
+          pairs.push(pair);
+        }
+      }
+      out.cookie = pairs.join('; ');
       return out;
     }
     const out: FetchOutcome = new FetchOutcome();

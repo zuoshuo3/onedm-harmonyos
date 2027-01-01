@@ -556,13 +556,19 @@ export class DownloadEngine {
             task.downloadedSize = task.totalSize;
           }
         } else {
-          // 未完成：已下载字节以分段记录为准，避免库里的总数与分段累计漂移
+          // 未完成：分段记录与库里已记值取较大者（封顶总大小）。
+          // aria2 直链不更新分段记录（恒 0），只认分段和会在重启后
+          // 把已下载盖回 0，与 HLS 按落盘计数续传口径不一致；
+          // 原生分段两者本应相等，取大只防回退不假涨。
           let sum = 0;
           for (const seg of task.segments) {
             sum += seg.downloaded;
           }
           if (task.segments.length > 0) {
-            task.downloadedSize = sum;
+            const recorded: number = task.totalSize > 0 ?
+              Math.min(Math.max(task.downloadedSize, 0), task.totalSize) :
+              Math.max(task.downloadedSize, 0);
+            task.downloadedSize = Math.max(sum, recorded);
           }
         }
       }
@@ -3042,6 +3048,46 @@ export class DownloadEngine {
    * 返回补齐后的文件大小；被暂停/取消返回 -1（半成品保留，
    * 调用方交引擎尾巴对账）。续传轮次失败不抛错、保留半成品。
    */
+  /** r1095：读 .aria2 控制文件位图算真实完成字节。aria2 预分配
+   * (falloc/prealloc) 后 direct.tmp 文件大小≈总大小，只下几 MB 暂停
+   * 续传拿文件大小当已下载会瞬间假涨到 1.3G。控制文件格式(大端)：
+   * ver2+ext4+infoHashLen4+infoHash+pieceLen4+totalLen8+uploadLen8+
+   * bitfieldLen4+bitfield；完成字节=置位数*pieceLen(封顶 totalLen)。
+   * 解析失败返回 -1，调用方回落任务已记 downloadedSize。 */
+  private static aria2ControlCompleted(ariaTmp: string): number {
+    try {
+      const ctrl: string = `${ariaTmp}.aria2`;
+      if (!fs.accessSync(ctrl)) { return -1; }
+      const size: number = fs.statSync(ctrl).size;
+      if (size < 34 || size > 16 * 1024 * 1024) { return -1; }
+      const buf: ArrayBuffer = new ArrayBuffer(size);
+      const file: fs.File = fs.openSync(ctrl, fs.OpenMode.READ_ONLY);
+      try { fs.readSync(file.fd, buf, { offset: 0, length: size }); }
+      finally { fs.closeSync(file); }
+      const b: Uint8Array = new Uint8Array(buf);
+      const u32 = (o: number): number =>
+        ((b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]) >>> 0;
+      const u64 = (o: number): number => u32(o) * 4294967296 + u32(o + 4);
+      let o: number = 6;
+      const hashLen: number = u32(o); o += 4 + hashLen;
+      if (o + 24 > size) { return -1; }
+      const pieceLen: number = u32(o); o += 4;
+      const totalLen: number = u64(o); o += 16;
+      const bfLen: number = u32(o); o += 4;
+      if (pieceLen <= 0 || totalLen <= 0 || bfLen <= 0 || o + bfLen > size) {
+        return -1;
+      }
+      let bits: number = 0;
+      for (let i: number = 0; i < bfLen; i++) {
+        let v: number = b[o + i];
+        while (v !== 0) { v &= v - 1; bits++; }
+      }
+      return Math.min(totalLen, bits * pieceLen);
+    } catch (e) {
+      return -1;
+    }
+  }
+
   private async aria2ResumeFill(task: DownloadTaskInfo,
     bridge: typeof import('./Aria2Bridge'), url: string, ariaTmp: string,
     headers: Record<string, string>, runKey: string,
@@ -3059,12 +3105,23 @@ export class DownloadEngine {
         return -1;
       }
       const baseline: number = current;
+      // r1095/r1096：显示下限不用预分配文件大小；控制文件位图只算
+      // 整片，任务已记值含未满片的实报字节，取两者较大者（封顶
+      // 总大小）防续传已下回退（真机 26.9MB→16MB）。
+      const ctrlDone: number = DownloadEngine.aria2ControlCompleted(ariaTmp);
+      const recordedDone: number = task.totalSize > 0 ?
+        Math.min(Math.max(task.downloadedSize, 0), task.totalSize) :
+        Math.max(task.downloadedSize, 0);
+      let displayFloor: number = ctrlDone >= 0 ?
+        Math.max(ctrlDone, recordedDone) :
+        Math.min(recordedDone, baseline);
       logWarn(`Aria2 下载提前结束（应为 ${task.totalSize}，实际 ${current}，` +
         `缺 ${task.totalSize - current}），保留半成品续传补齐第 ${round} 轮: ${task.fileName}`);
       try {
         await bridge.download(url, ariaTmp, headers, undefined,
           (completed: number, total: number): void => {
-            task.downloadedSize = Math.max(completed, baseline);
+            if (completed > displayFloor) { displayFloor = completed; }
+            task.downloadedSize = displayFloor;
             // r936：aria2 totalLength 是本响应声明总量，大于已有
             // totalSize 时采信较大值（已有值可能被流式进度估算污染
             // 成偏小值，拿它核对会把截断文件判成下完）；小于已有值
@@ -3392,7 +3449,26 @@ export class DownloadEngine {
     } catch (e) {
       resumeBaseline = 0;
     }
+    // r1095/r1096：真实已下基线——预分配文件大小绝不当已下载
+    // （暂停续传假涨根因）；控制文件位图只算整片，任务已记值含
+    // 未满片的 aria2 实报字节，只取位图会回退（真机暂停继续
+    // 26.9MB→16MB），取两者较大者封顶总大小，显示单调不回退。
+    // 无控制文件时回落已记值封顶文件大小。
+    let trueBaseline: number = 0;
     if (resumeBaseline > 0) {
+      const ctrlDone: number = DownloadEngine.aria2ControlCompleted(ariaTmp);
+      const recordedDone: number = task.totalSize > 0 ?
+        Math.min(Math.max(task.downloadedSize, 0), task.totalSize) :
+        Math.max(task.downloadedSize, 0);
+      trueBaseline = ctrlDone >= 0 ? Math.max(ctrlDone, recordedDone) :
+        Math.min(recordedDone, resumeBaseline);
+      if (task.totalSize > 0) {
+        trueBaseline = Math.min(trueBaseline, task.totalSize);
+      }
+      logInfo(`[r1096] 续传真实已下 ${trueBaseline} B（位图 ${ctrlDone} B，已记 ${recordedDone} B，文件大小 ${resumeBaseline} B 含预分配）: ${task.fileName}`);
+      if (trueBaseline !== task.downloadedSize) {
+        task.downloadedSize = trueBaseline;
+      }
       const hasControl: boolean = fs.accessSync(`${ariaTmp}.aria2`);
       logInfo(`Aria2 直链续传: 已有半成品 ${resumeBaseline} B，控制文件${hasControl ? '在' : '缺失（按已有字节 Range 续）'}: ${task.fileName}`);
       if (task.totalSize > 0 && resumeBaseline > task.totalSize) {
@@ -3400,6 +3476,7 @@ export class DownloadEngine {
         try { fs.unlinkSync(ariaTmp); } catch (e) { /* 忽略 */ }
         try { fs.unlinkSync(`${ariaTmp}.aria2`); } catch (e) { /* 忽略 */ }
         resumeBaseline = 0;
+        trueBaseline = 0;
       }
     }
     // 593修复(1648)：半成品大小已满不等于下完（预分配/分片空洞），
@@ -3414,6 +3491,7 @@ export class DownloadEngine {
         try { fs.unlinkSync(ariaTmp); } catch (e) { /* 忽略 */ }
         try { fs.unlinkSync(`${ariaTmp}.aria2`); } catch (e) { /* 忽略 */ }
         resumeBaseline = 0;
+        trueBaseline = 0;
         task.downloadedSize = 0;
       }
     }
@@ -3428,8 +3506,11 @@ export class DownloadEngine {
       // r887：慢速自适应（持续慢速取消续传降连接+退避，见
       // downloadAria2Adaptive）；进度口径与原直调一致。
       const adaptive: Aria2AdaptiveResult = await this.downloadAria2Adaptive(
-        task, bridge, cand, ariaTmp, headers, isVideo, runKey, resumeBaseline);
+        task, bridge, cand, ariaTmp, headers, isVideo, runKey, trueBaseline);
       runKey = adaptive.runKey;
+      if (adaptive.completedFloor > trueBaseline) {
+        trueBaseline = adaptive.completedFloor;
+      }
       if (adaptive.completedFloor > resumeBaseline) {
         resumeBaseline = adaptive.completedFloor;
       }

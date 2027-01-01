@@ -35,6 +35,20 @@ function asRecord(v: Object | undefined): Record<string, Object> | null {
   }
   return v as Record<string, Object>;
 }
+/**
+ * r1071：saveFile 转存条目字段读取。真机结构 items[].keys=id,status,body，
+ * file_id/drive_id/size/download_url 都在 body 内，顶层读恒为空——云端
+ * 失败落本地时转存成功却取不到新文件 id，lazy no link。顶层优先、
+ * body 兜底，两种结构都认。
+ */
+function savedItemField(item: Record<string, Object>, key: string): Object | undefined {
+  const top: Object | undefined = item[key];
+  if (top !== undefined && top !== null && asString(top).length > 0) {
+    return top;
+  }
+  const body: Record<string, Object> | null = asRecord(item['body']);
+  return body !== null ? body[key] : top;
+}
 function asString(v: Object | undefined): string {
   if (typeof v === 'string') {
     return v;
@@ -334,6 +348,11 @@ export class AliShare {
    * 多 origin：token 可能存在 www.alipan.com / www.aliyundrive.com 等
    * 任一域名下，逐个载入读，命中 access_token 即停。
    */
+  /** 平台账号保存/检查用：localStorage 是否有可用登录态（只回布尔） */
+  static async hasSavedAuth(): Promise<boolean> {
+    return AliShare.ensureAuth();
+  }
+
   private static async ensureAuth(): Promise<boolean> {
     if (AliShare.accessToken.length > 0 &&
       Date.now() < AliShare.tokenExpireAt - 60000) {
@@ -1013,11 +1032,11 @@ export class AliShare {
     const items: Record<string, Object>[] = await AliShare.saveToOwn(shareId);
     const result: PageMediaResult = new PageMediaResult();
     for (const item of items) {
-      const driveId: string = asString(item['drive_id']).length > 0 ?
-        asString(item['drive_id']) :
-        (asString(item['tdrive_id']).length > 0 ?
-          asString(item['tdrive_id']) : AliShare.driveId);
-      const fileId: string = asString(item['file_id']);
+      const driveId: string = asString(savedItemField(item, 'drive_id')).length > 0 ?
+        asString(savedItemField(item, 'drive_id')) :
+        (asString(savedItemField(item, 'tdrive_id')).length > 0 ?
+          asString(savedItemField(item, 'tdrive_id')) : AliShare.driveId);
+      const fileId: string = asString(savedItemField(item, 'file_id'));
       if (fileId.length === 0) {
         continue;
       }
@@ -1221,11 +1240,11 @@ export class AliShare {
       }
       const items: Record<string, Object>[] = await AliShare.saveToOwn(shareId);
       for (const item of items) {
-        const driveId: string = asString(item['drive_id']).length > 0 ?
-          asString(item['drive_id']) :
-          (asString(item['tdrive_id']).length > 0 ?
-            asString(item['tdrive_id']) : AliShare.driveId);
-        const savedId: string = asString(item['file_id']);
+        const driveId: string = asString(savedItemField(item, 'drive_id')).length > 0 ?
+          asString(savedItemField(item, 'drive_id')) :
+          (asString(savedItemField(item, 'tdrive_id')).length > 0 ?
+            asString(savedItemField(item, 'tdrive_id')) : AliShare.driveId);
+        const savedId: string = asString(savedItemField(item, 'file_id'));
         if (savedId.length === 0) {
           continue;
         }
@@ -1255,14 +1274,15 @@ export class AliShare {
           return false;
         }
         const size: number = info !== null ? asNumber(info['size']) :
-          asNumber(item['size']);
+          asNumber(savedItemField(item, 'size'));
         if (size > 0) {
           candidate.estimatedBytes = size;
           candidate.sizeExact = true;
         }
         const itemUrl: string =
-          asString(item['download_url']).startsWith('https://') ?
-            asString(item['download_url']) : asString(item['url']);
+          asString(savedItemField(item, 'download_url')).startsWith('https://') ?
+            asString(savedItemField(item, 'download_url')) :
+            asString(savedItemField(item, 'url'));
         if (itemUrl.startsWith('https://') &&
           AliShare.fillDirect(candidate, itemUrl)) {
           return true;

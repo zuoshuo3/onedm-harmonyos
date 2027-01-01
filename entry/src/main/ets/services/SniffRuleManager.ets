@@ -73,6 +73,10 @@ export interface SniffSiteParser {
   preferLocal: boolean;
   // r967：分享短链先跟跳到真实地址再匹配（如 Reddit /r/x/s/xxx）
   resolveFirst: boolean;
+  // 二段取链：首抓正文里正则抠第二段接口地址（第 1 组），带首抓
+  // cookie 再抓，候选从两段正文合并提取（如 Pornhub get_media 出
+  // mp4 直链档，页面只有 HLS）；空=单段。只许 https 公网。
+  chainRegex: string;
   candidates: SniffSiteCandidateRule[];
 }
 
@@ -1057,12 +1061,14 @@ export class SniffRuleManager {
       const embeddedVar: string | null = str('embeddedVar', 128);
       const titlePath: string | null = str('titlePath', 512);
       const titleRegex: string | null = str('titleRegex', MAX_REGEX_LEN);
+      const chainRegex: string | null = str('chainRegex', MAX_REGEX_LEN);
       const hostPatterns: string[] | null =
         SniffRuleManager.stringArray(rec['hostPatterns']);
       if (name === null || name.length === 0 || urlPattern === null ||
         urlPattern.length === 0 || fetchUrlTemplate === null ||
         refererTemplate === null || extractType === null ||
         embeddedVar === null || titlePath === null || titleRegex === null ||
+        chainRegex === null ||
         !hostPatterns || hostPatterns.length === 0) {
         return null;
       }
@@ -1082,6 +1088,9 @@ export class SniffRuleManager {
         new RegExp(urlPattern, 'i');
         if (titleRegex.length > 0) {
           new RegExp(titleRegex, 'i');
+        }
+        if (chainRegex.length > 0) {
+          new RegExp(chainRegex, 'i');
         }
       } catch (e) {
         return null;
@@ -1177,7 +1186,8 @@ export class SniffRuleManager {
         embeddedVar: embeddedVar, titlePath: titlePath,
         titleRegex: titleRegex,
         preferLocal: rec['preferLocal'] === true,
-        resolveFirst: rec['resolveFirst'] === true, candidates: candidates
+        resolveFirst: rec['resolveFirst'] === true,
+        chainRegex: chainRegex, candidates: candidates
       });
     }
     return out;

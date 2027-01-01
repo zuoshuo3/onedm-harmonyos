@@ -108,6 +108,7 @@ import { VideoPlayer } from '../pages/VideoPlayer';
 import { ImageViewer } from '../pages/ImageViewer';
 import { AudioPlayer } from '../pages/AudioPlayer';
 import { FolderView } from '../pages/FolderView';
+import { PlatformAccountsPage, PlatformLoginPage } from '../pages/PlatformAccountsPage';
 
 @Entry
 @Component
@@ -710,11 +711,14 @@ struct MainTabs {
    */
   @Builder
   private mainTabItem(icon: Resource, label: string, index: number) {
+    // r1087：保留系统浮动胶囊（边缘高光/按压光效），只上移内容居中——
+    // 真机截图量测胶囊中心与图标+文字中心差约3vp，补偿 translate -5→-8
     Column({ space: 2 }) {
       SymbolGlyph(icon).fontSize(22).fontColor([this.selectedTab === index ? '#007AFF' : Theme.muted()])
       Text(label).fontSize(11).fontColor(this.selectedTab === index ? '#007AFF' : Theme.muted())
-    }.justifyContent(FlexAlign.Center).width('100%').height(64).translate({ y: -5 })
+    }.justifyContent(FlexAlign.Center).width('100%').height(64).translate({ y: -8 })
   }
+
 
   /**
    * r293：标题栏居中标题（经 content.stackBuilder 放进原生标题栏的 stack 层）。
@@ -2082,6 +2086,37 @@ struct MainTabs {
         }.width('100%').height('100%')
       }.hideTitleBar(true)
       .backgroundColor(this.themeTick >= 0 ? Theme.background() : Theme.background())
+    } else if (name === 'PlatformAccounts') {
+      HdsNavDestination() {
+        PlatformAccountsPage()
+      }.titleBar({
+        avoidLayoutSafeArea: true,
+        enableComponentSafeArea: false,
+        style: {
+          systemMaterialEffect: Theme.titleBarMaterialParams(),
+          scrollEffectOpts: { enableScrollEffect: true, scrollEffectType: ScrollEffectType.IMMERSIVE_GRADIENT_BLUR },
+          blurStrategy: BlurStrategy.ENABLE
+        },
+        content: { stackBuilder: () => { this.centeredBarTitle('平台账号'); } }
+      })
+      .hideBackButton(true)
+      .bindToScrollable([PageScrollers.platformAccounts])
+      .backgroundColor(this.themeTick >= 0 ? Theme.background() : Theme.background())
+      .transition(TransitionEffect.asymmetric(
+        TransitionEffect.translate({ x: '100%' }).animation({ duration: 320, curve: Curve.EaseOut }),
+        TransitionEffect.translate({ x: '100%' }).animation({ duration: 320, curve: Curve.EaseOut })))
+    } else if (name === 'PlatformLogin') {
+      // 登录页独立压栈：隐藏原生标题栏，页内顶栏自排返回/平台名/保存/关闭，
+      // 不与平台账号页标题栏重叠；返回/侧滑默认 pop 一层回列表
+      HdsNavDestination() {
+        PlatformLoginPage({
+          platformIdParam: (param as Record<string, string> | undefined)?.platformId ?? ''
+        })
+      }.hideTitleBar(true)
+      .backgroundColor(this.themeTick >= 0 ? Theme.background() : Theme.background())
+      .transition(TransitionEffect.asymmetric(
+        TransitionEffect.translate({ x: '100%' }).animation({ duration: 320, curve: Curve.EaseOut }),
+        TransitionEffect.translate({ x: '100%' }).animation({ duration: 320, curve: Curve.EaseOut })))
     } else if (name === 'SettingsDownload') {
       // r863 设置子页统一压栈（与定时/映射等 9 页同 transition/无底栏）
       HdsNavDestination() {

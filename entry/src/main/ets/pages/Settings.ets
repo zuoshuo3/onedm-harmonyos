@@ -520,6 +520,13 @@ export struct Settings {
           // ---- r254 主菜单：原版分组卡片样式 ----
           // 下载设置
           // r787：按使用频率重排——常用在前，清空（危险）放组内最后
+          this.groupTitle('账号')
+          Column() {
+            this.groupNavRow('平台账号', '扫码/网页登录', () => {
+              NavStore.push('PlatformAccounts');
+            })
+          }.padding({ left: 16, right: 16, top: 8, bottom: 8 })
+          .backgroundColor(Theme.surface()).borderRadius(12)
           this.groupTitle('下载设置')
           Column() {
             // r874：更多下载设置移组内最后

@@ -1,7 +1,8 @@
 /**
  * 百度网盘分享链接解析（r881 新增）。
  * 通用嗅探在提取码页加载失败、0 候选；本适配器走分享页同款接口：
- * share/verify 验提取码 → 分享页 locals-data 取 shareid/share_uk →
+ * share/verify 验提取码 → 分享页 locals-data（缺失时正则抠、
+ * 再 share/init 兜底）取 shareid/share_uk →
  * share/list 递归列文件先出候选（名称/大小精确）→ 勾选后
  * gettemplatevariable 取 sign + api/sharedownload 懒取直链。
  * 2026-12-22 本地实测：免登录可验码、列目录（该分享 1 文件
@@ -100,6 +101,12 @@ const PCS_UA_TIERS: string[] = [
   'aria2/1.37.0'
 ];
 const PCS_UA_LABELS: string[] = ['pan', 'netdisk', 'aria2'];
+/** locatedownload 客户端通道 UA（安卓客户端口径，自己拼的通用串，
+ *  不用任何第三方抓包的设备标识/签名常量）。 */
+const LOCATE_UA: string = 'netdisk;12.24.6;netdisk;android-android';
+/** 候选竞速探活封顶字节：32KB 在约 50KB/s 限速下约 0.65 秒，
+ *  够测出通道间速度差，又不至于探活本身吃掉太多流量/时间。 */
+const CHANNEL_PROBE_BYTES: number = 32768;
 
 class SignResult {
   sign: string = '';
@@ -119,6 +126,21 @@ class QueueItem {
   depth: number = 0;
   prefix: string = '';
 }
+class ProbeOutcome {
+  ok: boolean = false;
+  bytes: number = 0;
+  costMs: number = 0;
+  kbps: number = 0;
+}
+/** 转存后一条取链候选（filemetas / locate / pcs-path）竞速结果 */
+class ChannelCandidate {
+  channel: string = '';
+  url: string = '';
+  ua: string = '';
+  ok: boolean = false;
+  kbps: number = 0;
+  costMs: number = 0;
+}
 
 export class BaiduShare {
   static isShareHost(host: string): boolean {
@@ -135,6 +157,8 @@ export class BaiduShare {
   /** 最近一次懒取直链 errno / 是否真未登录（上层提示口径，113 不报未登录） */
   static lastLazyErrno: number = 0;
   static lastLazyNeedLogin: boolean = false;
+  /** 最近一次懒取直链可读错误（提取码错/风控/失效分开报，上层 toast 用） */
+  static lastLazyError: string = '';
   /** 会话 Cookie（name=value 只在内存，含浏览器登录态 BDUSS 若有） */
   private cookies: Map<string, string> = new Map<string, string>();
   lastError: string = '';
@@ -241,40 +265,77 @@ export class BaiduShare {
       const data: Record<string, Object> | null = bodyJson(resp);
       const errno: number = data !== null ? asNumber(data['errno']) : -1;
       this.randsk = data !== null ? asString(data['randsk']) : '';
+      // BDCLND 可能被合并 Set-Cookie 解析吞掉/写坏，用 randsk 显式种回；
+      // list 再带 sekey 双保险（缺两者百度回 -9/9013）
+      if (this.randsk.length > 0) {
+        this.cookies.set('BDCLND', this.randsk);
+      }
       if (errno !== 0) {
         logWarn(`[r881] baidu verify failed errno=${errno}`);
-        this.lastError = '百度网盘提取码不正确或分享已失效，请确认链接后重试';
+        this.lastError = '百度网盘提取码不正确，请确认提取码后重试';
         return false;
       }
     }
     const page: RawHttpResponse = await this.get(`${host()}/s/1${this.surl}`);
-    const html: string = bodyText(page);
-    const m: RegExpExecArray | null =
-      /id="locals-data"[^>]*>\s*(\{[\s\S]*?\})\s*<\/script>/.exec(html);
-    let locals: Record<string, Object> | null = null;
-    if (m !== null) {
-      try {
-        locals = asRecord(JSON.parse(m[1]) as Object);
-      } catch (e) {
-        locals = null;
-      }
-    }
-    if (locals !== null) {
-      this.shareId = asString(locals['shareid']);
-      this.shareUk = asString(locals['share_uk']);
-      const token: string = asString(locals['bdstoken']);
-      if (token.length > 0) {
-        this.bdstoken = token;
-      }
+    this.extractShareIds(bodyText(page));
+    if (this.shareId.length === 0 || this.shareUk.length === 0) {
+      // 风控/验证页不带 locals-data（r1072 真机必现）：与云端
+      // worker.js 同口径，share/init 页仍含 shareid/share_uk
+      logWarn('[r881] baidu locals missing, try share/init');
+      const init: RawHttpResponse = await this.get(
+        `${host()}/share/init?surl=${encodeURIComponent(this.surl)}`);
+      this.extractShareIds(bodyText(init));
     }
     if (this.shareId.length === 0 || this.shareUk.length === 0) {
-      logWarn('[r881] baidu locals missing shareid/share_uk');
+      logWarn('[r881] baidu locals+init missing shareid/share_uk');
+      // 提取码已验过（verify errno=0）却拿不到分享标识，是风控拦截
+      // 或链接失效，与提取码错分开报，不混报
       this.lastError = this.pwd.length === 0 ?
         '该百度分享需要提取码，请把提取码加到链接后重试（如链接后加 ?pwd=提取码）' :
-        '百度网盘分享解析失败：链接可能已失效';
+        '百度网盘暂时拦截了本地解析（风控）或链接已失效，请稍后重试';
       return false;
     }
     return true;
+  }
+
+  /** 从分享页/init 页 HTML 抠 shareid/share_uk/bdstoken：
+   *  先 locals-data JSON，缺字段再正则抠（与云端 worker.js 同口径）。
+   *  只填空缺，不覆盖已有值。 */
+  private extractShareIds(html: string): void {
+    const m: RegExpExecArray | null =
+      /id="locals-data"[^>]*>\s*(\{[\s\S]*?\})\s*<\/script>/.exec(html);
+    if (m !== null) {
+      try {
+        const locals: Record<string, Object> | null =
+          asRecord(JSON.parse(m[1]) as Object);
+        if (locals !== null) {
+          if (this.shareId.length === 0) {
+            this.shareId = asString(locals['shareid']);
+          }
+          if (this.shareUk.length === 0) {
+            this.shareUk = asString(locals['share_uk']);
+          }
+          const token: string = asString(locals['bdstoken']);
+          if (token.length > 0) {
+            this.bdstoken = token;
+          }
+        }
+      } catch (e) { /* 落正则抠 */ }
+    }
+    if (this.shareId.length === 0) {
+      const sm: RegExpExecArray | null =
+        /shareid"?\s*[:=]\s*"?([0-9]+)/.exec(html);
+      if (sm !== null) {
+        this.shareId = sm[1];
+      }
+    }
+    if (this.shareUk.length === 0) {
+      const um: RegExpExecArray | null =
+        /share_uk"?\s*[:=]\s*"?([0-9]+)/.exec(html);
+      if (um !== null) {
+        this.shareUk = um[1];
+      }
+    }
   }
 
   private async listDir(dir: string, root: boolean):
@@ -282,7 +343,8 @@ export class BaiduShare {
     const q: string = `uk=${encodeURIComponent(this.shareUk)}` +
       `&shareid=${encodeURIComponent(this.shareId)}` +
       (root ? '&root=1' : `&dir=${encodeURIComponent(dir)}`) +
-      `&web=1&page=1&num=100&order=time&desc=1&${COMMON_Q}`;
+      `&web=1&page=1&num=100&order=time&desc=1&${COMMON_Q}` +
+      (this.randsk.length > 0 ? `&sekey=${encodeURIComponent(this.randsk)}` : '');
     const resp: RawHttpResponse = await this.get(`${host()}/share/list?${q}`);
     const data: Record<string, Object> | null = bodyJson(resp);
     const errno: number = data !== null ? asNumber(data['errno']) : -1;
@@ -319,6 +381,10 @@ export class BaiduShare {
         failed.noteText = self.lastError;
         return failed;
       }
+      // openShare 一成功就登记 session：本地车道列目录被风控
+      // （9013）时服务器候选胜出，勾选下载仍能用这份
+      // shareid/uk/randsk/pwd 取直链，不必从零重建
+      BaiduShare.sessions.set(self.surl, self);
       const result: PageMediaResult = new PageMediaResult();
       result.pageUrl = shareUrl;
       const queue: QueueItem[] = [new QueueItem()];
@@ -353,7 +419,8 @@ export class BaiduShare {
             continue;
           }
           if (result.candidates.length < 200) {
-            BaiduShare.pushCandidate(file, self.surl, current.prefix, result);
+            BaiduShare.pushCandidate(file, self.surl, self.pwd,
+              current.prefix, result);
           }
         }
       }
@@ -380,14 +447,19 @@ export class BaiduShare {
   }
 
   private static pushCandidate(file: Record<string, Object>, surl: string,
-    prefix: string, result: PageMediaResult): void {
+    pwd: string, prefix: string, result: PageMediaResult): void {
     const fsId: string = asString(file['fs_id']);
     const name: string = asString(file['server_filename']);
     const size: number = asNumber(file['size']);
     const dot: number = name.lastIndexOf('.');
     const ext: string = dot > 0 ? name.substring(dot + 1).toLowerCase() : '';
     const candidate: PageMediaCandidate = new PageMediaCandidate();
-    candidate.url = `baidu://share/${surl}/${fsId}`;
+    // 懒链接带用户自己提供的提取码：服务器竞速胜出/杀进程后
+    // session 不在时，勾选下载靠它重建会话（verify+init）。
+    // 候选只在内存，建任务前 url 已换成直链，提取码不落任务库；
+    // randsk/sekey 是凭据，绝不进候选/不经服务器下发。
+    candidate.url = `baidu://share/${surl}/${fsId}` +
+      (pwd.length > 0 ? `?pwd=${encodeURIComponent(pwd)}` : '');
     candidate.fileName = name;
     candidate.title = name;
     candidate.format = ext;
@@ -444,15 +516,18 @@ export class BaiduShare {
    *  206 验 Content-Range 起点/总大小/Content-Length 与区间一致；
    *  200 无视 Range 但正文非错误体算通（UA 已放行，下载走单流）。
    *  不记直链签名/Cookie 值。 */
-  private async probeOnePcsUa(url: string, tier: number,
-    knownBytes: number): Promise<boolean> {
-    const ua: string = PCS_UA_TIERS[tier];
-    const label: string = PCS_UA_LABELS[tier];
+  private async probeUrl(url: string, ua: string, logTag: string,
+    knownBytes: number, capBytes: number): Promise<ProbeOutcome> {
+    const out: ProbeOutcome = new ProbeOutcome();
+    const startedAt: number = Date.now();
     try {
       const headers: Record<string, string> = this.pcsHeaders(ua);
-      headers['Range'] = 'bytes=0-511';
+      headers['Range'] = `bytes=0-${capBytes - 1}`;
       const resp: CappedProbeResult =
-        await HttpClient.fetchCapped(url, headers, 512);
+        await HttpClient.fetchCapped(url, headers, capBytes);
+      out.bytes = resp.body.byteLength;
+      out.costMs = Math.max(1, Date.now() - startedAt);
+      out.kbps = Math.round(out.bytes * 1000 / out.costMs / 1024);
       const lower: Record<string, string> = {};
       for (const key of Object.keys(resp.headers)) {
         lower[key.toLowerCase()] = resp.headers[key];
@@ -476,65 +551,73 @@ export class BaiduShare {
         }
       }
       if (errorCode.length > 0 && errorCode !== '0') {
-        logWarn(`[baidu] pcs probe fail ua=${label} HTTP ${resp.code} ` +
-          `error_code=${errorCode} bodyBytes=${resp.body.byteLength}`);
-        return false;
+        logWarn(`[baidu] probe fail ${logTag} HTTP ${resp.code} ` +
+          `error_code=${errorCode} bodyBytes=${resp.body.byteLength} ` +
+          `costMs=${out.costMs}`);
+        return out;
       }
       if (resp.code === 206) {
         const range: string = lower['content-range'] ?? '';
         const m: RegExpExecArray | null =
           /bytes\s+(\d+)-(\d+)\/(\d+|\*)/i.exec(range);
         if (m === null) {
-          logWarn(`[baidu] pcs probe fail ua=${label} 206无Content-Range`);
-          return false;
+          logWarn(`[baidu] probe fail ${logTag} 206无Content-Range`);
+          return out;
         }
         const rangeStart: number = parseInt(m[1], 10);
         const rangeEnd: number = parseInt(m[2], 10);
         const rangeTotal: number = m[3] !== '*' ? parseInt(m[3], 10) : -1;
-        if (rangeStart !== 0 || rangeEnd < 0 || rangeEnd > 511) {
-          logWarn(`[baidu] pcs probe fail ua=${label} ` +
+        if (rangeStart !== 0 || rangeEnd < 0 || rangeEnd > capBytes - 1) {
+          logWarn(`[baidu] probe fail ${logTag} ` +
             `区间不符 ${rangeStart}-${rangeEnd}`);
-          return false;
+          return out;
         }
         if (knownBytes > 0 && rangeTotal > 0 && rangeTotal !== knownBytes) {
-          logWarn(`[baidu] pcs probe fail ua=${label} ` +
+          logWarn(`[baidu] probe fail ${logTag} ` +
             `总大小不符 ${rangeTotal}!=${knownBytes}`);
-          return false;
+          return out;
         }
         // 头说给 rangeEnd+1 字节、正文却对不上 = 错误体冒充 206
         if (!isNaN(contentLength) && contentLength !== rangeEnd + 1) {
-          logWarn(`[baidu] pcs probe fail ua=${label} ` +
+          logWarn(`[baidu] probe fail ${logTag} ` +
             `Content-Length=${contentLength} 区间=${rangeEnd + 1} 错误体`);
-          return false;
+          return out;
         }
         if (!resp.truncated && resp.body.byteLength < rangeEnd + 1) {
-          logWarn(`[baidu] pcs probe fail ua=${label} ` +
+          logWarn(`[baidu] probe fail ${logTag} ` +
             `正文短读 ${resp.body.byteLength}/${rangeEnd + 1}`);
-          return false;
+          return out;
         }
         // 不按 Content-Type JSON 判死：真 JSON 文件也是这个类型，
         // 错误体已由 error_code/长度/总大小三道拦下。
-        logInfo(`[baidu] pcs probe ok ua=${label}`);
-        return true;
+        out.ok = true;
+        logInfo(`[baidu] probe ok ${logTag} bytes=${out.bytes} ` +
+          `costMs=${out.costMs} kbps=${out.kbps}`);
+        return out;
       }
       if (resp.code === 200) {
         // 小正文且大小与已知文件对不上 = 错误页，不是文件本体
         if (knownBytes > 512 && !isNaN(contentLength) &&
           contentLength >= 0 && contentLength <= 512) {
-          logWarn(`[baidu] pcs probe fail ua=${label} ` +
+          logWarn(`[baidu] probe fail ${logTag} ` +
             `200小正文 ${contentLength}B 错误体`);
-          return false;
+          return out;
         }
-        logInfo(`[baidu] pcs probe ok(200无Range) ua=${label}`);
-        return true;
+        out.ok = true;
+        logInfo(`[baidu] probe ok(200无Range) ${logTag} bytes=${out.bytes} ` +
+          `costMs=${out.costMs} kbps=${out.kbps}`);
+        return out;
       }
-      logWarn(`[baidu] pcs probe fail ua=${label} HTTP ${resp.code}` +
-        `${errorCode.length > 0 ? ` error_code=${errorCode}` : ''}`);
-      return false;
+      logWarn(`[baidu] probe fail ${logTag} HTTP ${resp.code}` +
+        `${errorCode.length > 0 ? ` error_code=${errorCode}` : ''} ` +
+        `costMs=${out.costMs}`);
+      return out;
     } catch (e) {
+      out.costMs = Math.max(1, Date.now() - startedAt);
       const msg: string = (e as Error).message ?? '';
-      logWarn(`[baidu] pcs probe fail ua=${label} ${msg.substring(0, 60)}`);
-      return false;
+      logWarn(`[baidu] probe fail ${logTag} ${msg.substring(0, 60)} ` +
+        `costMs=${out.costMs}`);
+      return out;
     }
   }
 
@@ -543,13 +626,14 @@ export class BaiduShare {
    *  第一个通过的（pan>netdisk>aria2 口径不变）。返回 UA，全灭空。 */
   private async probePcsUa(url: string, knownBytes: number = 0): Promise<string> {
     const startedAt: number = Date.now();
-    const jobs: Promise<boolean>[] = [];
+    const jobs: Promise<ProbeOutcome>[] = [];
     for (let i: number = 0; i < PCS_UA_TIERS.length; i++) {
-      jobs.push(this.probeOnePcsUa(url, i, knownBytes));
+      jobs.push(this.probeUrl(url, PCS_UA_TIERS[i],
+        `ua=${PCS_UA_LABELS[i]}`, knownBytes, 512));
     }
-    const results: boolean[] = await Promise.all(jobs);
+    const results: ProbeOutcome[] = await Promise.all(jobs);
     for (let i: number = 0; i < results.length; i++) {
-      if (results[i]) {
+      if (results[i].ok) {
         logInfo(`[baidu] pcs probe parallel ok ua=${PCS_UA_LABELS[i]} ` +
           `costMs=${Date.now() - startedAt}`);
         return PCS_UA_TIERS[i];
@@ -564,6 +648,165 @@ export class BaiduShare {
   private pcsPathUrl(path: string): string {
     return 'https://d.pcs.baidu.com/rest/2.0/pcs/file?method=download' +
       `&app_id=250528&path=${encodeURIComponent(path)}`;
+  }
+
+  /** locatedownload 设备标识：本机随机生成、进程内稳定，不用任何
+   *  第三方抓包的固定 deviceid/psign/rand（AGPL 参考只借接口口径）。 */
+  private static locateDeviceId: string = '';
+  private static deviceId(): string {
+    if (BaiduShare.locateDeviceId.length === 0) {
+      BaiduShare.locateDeviceId =
+        util.generateRandomUUID(true).split('-').join('');
+    }
+    return BaiduShare.locateDeviceId;
+  }
+
+  /** locatedownload 客户端通道取链：转存后按路径 POST pcs/file
+   *  method=locatedownload（clienttype=17、vip=0、客户端 UA），
+   *  响应 urls[] 只挑 encrypt=0 明文 https（加密通道需 AES 解密，
+   *  不接）。最小参数集：不带 psign/rand 等无法生成的签名参数，
+   *  待真机验证百度是否接受；失败只让本候选出局，不影响其他候选。
+   *  日志只记 errno/候选数，不记直链 query/Cookie。 */
+  private async locateDownload(path: string): Promise<string> {
+    try {
+      const devuid: string = BaiduShare.deviceId();
+      const url: string = 'https://d.pcs.baidu.com/rest/2.0/pcs/file' +
+        '?method=locatedownload&app_id=250528&clienttype=17&vip=0' +
+        `&path=${encodeURIComponent(path)}` +
+        `&time=${Math.floor(Date.now() / 1000)}` +
+        `&devuid=${devuid}&cuid=${devuid}`;
+      const headers: Record<string, string> = {
+        'User-Agent': LOCATE_UA,
+        'Referer': `${host()}/`,
+        'Content-Type': 'application/x-www-form-urlencoded'
+      };
+      const cookie: string = this.pcsCookieHeader();
+      if (cookie.length > 0) {
+        headers['Cookie'] = cookie;
+      }
+      const resp: RawHttpResponse =
+        await HttpClient.fetchRaw(url, 'POST', headers, '0', 0);
+      const data: Record<string, Object> | null = bodyJson(resp);
+      const errno: number = data !== null ? asNumber(data['errno']) : -1;
+      const urlsRaw: Object | undefined = data !== null ? data['urls'] : undefined;
+      const urls: Object[] = Array.isArray(urlsRaw) ? urlsRaw as Object[] : [];
+      for (const raw of urls) {
+        const rec: Record<string, Object> | null = asRecord(raw);
+        if (rec === null) {
+          continue;
+        }
+        const link: string = asString(rec['url']);
+        if (link.startsWith('https://') && asNumber(rec['encrypt']) === 0) {
+          logInfo(`[baidu] locatedownload ok candidates=${urls.length}`);
+          return link;
+        }
+      }
+      logWarn(`[baidu] locatedownload no plain link HTTP ${resp.code} ` +
+        `errno=${errno} candidates=${urls.length}`);
+      return '';
+    } catch (e) {
+      const msg: string = (e as Error).message ?? '';
+      logWarn(`[baidu] locatedownload failed ${msg.substring(0, 60)}`);
+      return '';
+    }
+  }
+
+  private async filemetasCandidate(dlink: string,
+    knownBytes: number): Promise<ChannelCandidate> {
+    const out: ChannelCandidate = new ChannelCandidate();
+    out.channel = 'filemetas';
+    out.url = dlink;
+    out.ua = await this.probePcsUa(dlink, knownBytes);
+    if (out.ua.length === 0) {
+      return out;
+    }
+    const probe: ProbeOutcome = await this.probeUrl(dlink, out.ua,
+      'channel=filemetas', knownBytes, CHANNEL_PROBE_BYTES);
+    out.ok = probe.ok;
+    out.kbps = probe.kbps;
+    out.costMs = probe.costMs;
+    return out;
+  }
+
+  private async pcsPathCandidate(path: string,
+    knownBytes: number): Promise<ChannelCandidate> {
+    const out: ChannelCandidate = new ChannelCandidate();
+    out.channel = 'pcs-path';
+    out.url = this.pcsPathUrl(path);
+    out.ua = await this.probePcsUa(out.url, knownBytes);
+    if (out.ua.length === 0) {
+      return out;
+    }
+    const probe: ProbeOutcome = await this.probeUrl(out.url, out.ua,
+      'channel=pcs-path', knownBytes, CHANNEL_PROBE_BYTES);
+    out.ok = probe.ok;
+    out.kbps = probe.kbps;
+    out.costMs = probe.costMs;
+    return out;
+  }
+
+  private async locateCandidate(path: string,
+    knownBytes: number): Promise<ChannelCandidate> {
+    const out: ChannelCandidate = new ChannelCandidate();
+    out.channel = 'locate';
+    out.ua = LOCATE_UA;
+    out.url = await this.locateDownload(path);
+    if (!out.url.startsWith('https://')) {
+      return out;
+    }
+    const probe: ProbeOutcome = await this.probeUrl(out.url, out.ua,
+      'channel=locate', knownBytes, CHANNEL_PROBE_BYTES);
+    out.ok = probe.ok;
+    out.kbps = probe.kbps;
+    out.costMs = probe.costMs;
+    return out;
+  }
+
+  /** 转存后三候选并行取链+探活选快：filemetas dlink、locatedownload
+   *  客户端链、pcs 按路径链同时跑，各探活封顶 32KB 按实测 kbps 选
+   *  最高；locate 与最高差在 15% 探活噪声内时优先 locate（新通道
+   *  待真机验证其持续速度，探活小段分不出高下时给它机会）。
+   *  任一失败只出局自己；全灭返回 null，上层保持旧回落行为。
+   *  注意三路并行探活共享账号聚合限速，kbps 是相对值不是真实下载速。 */
+  private async raceTransferredCandidates(transferred: LazyResult,
+    knownBytes: number): Promise<ChannelCandidate | null> {
+    const jobs: Promise<ChannelCandidate>[] = [];
+    if (transferred.dlink.startsWith('https://')) {
+      jobs.push(this.filemetasCandidate(transferred.dlink, knownBytes));
+    }
+    if (transferred.transferredPath.length > 0) {
+      jobs.push(this.locateCandidate(transferred.transferredPath, knownBytes));
+      jobs.push(this.pcsPathCandidate(transferred.transferredPath, knownBytes));
+    }
+    if (jobs.length === 0) {
+      return null;
+    }
+    const startedAt: number = Date.now();
+    const results: ChannelCandidate[] = await Promise.all(jobs);
+    let best: ChannelCandidate | null = null;
+    for (const r of results) {
+      logInfo(`[baidu] channel race ${r.channel} ok=${r.ok} ` +
+        `kbps=${r.kbps} costMs=${r.costMs}`);
+      if (r.ok && (best === null || r.kbps > best.kbps)) {
+        best = r;
+      }
+    }
+    if (best !== null && best.channel !== 'locate') {
+      for (const r of results) {
+        if (r.channel === 'locate' && r.ok && r.kbps >= best.kbps * 0.85) {
+          best = r;
+          break;
+        }
+      }
+    }
+    if (best === null) {
+      logWarn(`[baidu] channel race all failed ` +
+        `costMs=${Date.now() - startedAt}`);
+      return null;
+    }
+    logInfo(`[baidu] channel race winner=${best.channel} kbps=${best.kbps} ` +
+      `costMs=${Date.now() - startedAt}`);
+    return best;
   }
 
   /** 新版 sign：share/tplconfig 直给 sign/timestamp（须剥登录态防 passport 死循环）；
@@ -650,24 +893,17 @@ export class BaiduShare {
         `pwd=${encodeURIComponent(this.pwd)}&vcode=&vcode_str=`);
       const data: Record<string, Object> | null = bodyJson(resp);
       const randsk: string = data !== null ? asString(data['randsk']) : '';
-      if (randsk.length > 0) { this.randsk = randsk; }
+      if (randsk.length > 0) {
+        this.randsk = randsk;
+        this.cookies.set('BDCLND', randsk);
+      }
     }
     const page: RawHttpResponse = await this.get(`${host()}/s/1${this.surl}`);
-    const m: RegExpExecArray | null =
-      /id="locals-data"[^>]*>\s*(\{[\s\S]*?\})\s*<\/script>/.exec(bodyText(page));
-    if (m !== null) {
-      try {
-        const locals: Record<string, Object> | null =
-          asRecord(JSON.parse(m[1]) as Object);
-        if (locals !== null) {
-          const sid: string = asString(locals['shareid']);
-          const uk: string = asString(locals['share_uk']);
-          const token: string = asString(locals['bdstoken']);
-          if (sid.length > 0) { this.shareId = sid; }
-          if (uk.length > 0) { this.shareUk = uk; }
-          if (token.length > 0) { this.bdstoken = token; }
-        }
-      } catch (e) { /* 保留旧值 */ }
+    this.extractShareIds(bodyText(page));
+    if (this.shareId.length === 0 || this.shareUk.length === 0) {
+      const init: RawHttpResponse = await this.get(
+        `${host()}/share/init?surl=${encodeURIComponent(this.surl)}`);
+      this.extractShareIds(bodyText(init));
     }
     this.refreshBrowserCookies();
   }
@@ -772,22 +1008,39 @@ export class BaiduShare {
   static async fetchDirectLink(candidate: PageMediaCandidate): Promise<boolean> {
     BaiduShare.lastLazyErrno = 0;
     BaiduShare.lastLazyNeedLogin = false;
+    BaiduShare.lastLazyError = '';
     const m: RegExpExecArray | null =
-      /^baidu:\/\/share\/([A-Za-z0-9_-]+)\/(\d+)$/.exec(candidate.url);
+      /^baidu:\/\/share\/([A-Za-z0-9_-]+)\/(\d+)(?:\?pwd=([^&#]+))?$/
+        .exec(candidate.url);
     if (m === null) {
       return candidate.url.startsWith('https://');
     }
     const surl: string = m[1];
     const fsId: string = m[2];
+    const pwd: string = m[3] !== undefined && m[3].length > 0 ?
+      decodeURIComponent(m[3]) : '';
     let self: BaiduShare | undefined = BaiduShare.sessions.get(surl);
-    if (self === undefined || self.shareId.length === 0) {
-      const rebuilt: PageMediaResult | null =
-        await BaiduShare.resolve(`${host()}/s/1${surl}`);
+    // session 不在（服务器竞速胜出/杀进程）、标识缺失、或提取码
+    // 与存量 session 对不上时，带提取码重建：resolve 内
+    // verify+locals/init 兜底，不再只靠分享页 locals（r1072 必现）
+    if (self === undefined || self.shareId.length === 0 ||
+      self.shareUk.length === 0 ||
+      (pwd.length > 0 && self.pwd !== pwd)) {
+      const rebuilt: PageMediaResult | null = await BaiduShare.resolve(
+        `${host()}/s/1${surl}` +
+        (pwd.length > 0 ? `?pwd=${encodeURIComponent(pwd)}` : ''));
       self = BaiduShare.sessions.get(surl);
-      if (rebuilt === null || self === undefined) {
-        logWarn(`[r881] baidu lazy session rebuild failed name=${candidate.fileName}`);
+      if (self === undefined || self.shareId.length === 0 ||
+        self.shareUk.length === 0) {
+        BaiduShare.lastLazyError = rebuilt !== null &&
+          rebuilt.noteText.length > 0 ? rebuilt.noteText :
+          '百度网盘分享解析失败，请稍后重试';
+        logWarn(`[r881] baidu lazy session rebuild failed ` +
+          `name=${candidate.fileName} err=${BaiduShare.lastLazyError}`);
         return false;
       }
+      // 重建时列目录被风控也无妨：session 标识已齐，继续取直链
+      logInfo(`[baidu] lazy session rebuilt name=${candidate.fileName}`);
     }
     self.refreshBrowserCookies();
     let result: LazyResult = await self.trySharedownload(fsId, false);
@@ -807,33 +1060,42 @@ export class BaiduShare {
       self.hasCookie('BDUSS')) {
       logWarn(`[baidu] sharedownload errno=${result.errno}, transfer fallback`);
       transferred = await self.transferFallback(fsId, candidate.fileName);
-      if (transferred.dlink.startsWith('https://')) {
-        result = transferred;
-      } else if (transferred.errno !== 0) {
+      if (!transferred.dlink.startsWith('https://') &&
+        transferred.errno !== 0) {
         result.errno = transferred.errno;
       }
     }
-    // 直链到手先三档 UA 探活：浏览器 UA 必 403，哪档通哪档建任务。
-    // 全灭且还没转存过 → 转存拿路径；有转存路径 → pcs/file 按路径
-    // 下载再探一轮；仍全灭保留原直链+第一档 UA 建任务（最后手段，
-    // 下载侧 403 自愈保留身份头重试，不假装已通）。
+    // sharedownload 成功先三档 UA 探活：浏览器 UA 必 403，哪档通哪档
+    // 建任务，通了不转存（避免为新通道多转存触发风控/占空间）。
     if (result.dlink.startsWith('https://')) {
       result.ua = await self.probePcsUa(result.dlink, candidate.estimatedBytes);
     }
+    // 没拿到可用链（sharedownload 失败已转存，或其链探活全灭需转存）：
+    // 转存后 filemetas / locatedownload / pcs-path 三候选并行探活选快。
+    // 竞速全灭保持旧回落：有 sharedownload 链保留它；否则保留
+    // filemetas 链、再否则 pcs 按路径链，UA 回退第一档建任务
+    // （下载侧 403 自愈保留身份头重试，不假装已通）。
     if (result.ua.length === 0 && result.errno !== -6 && self.hasCookie('BDUSS')) {
       if (transferred === null) {
-        logWarn('[baidu] pcs probe all failed, transfer for pcs path');
+        logWarn('[baidu] pcs probe all failed, transfer for channel race');
         transferred = await self.transferFallback(fsId, candidate.fileName);
       }
-      if (transferred.transferredPath.length > 0) {
-        const pcsUrl: string = self.pcsPathUrl(transferred.transferredPath);
-        const pcsUa: string = await self.probePcsUa(pcsUrl, candidate.estimatedBytes);
-        if (pcsUa.length > 0 || !result.dlink.startsWith('https://')) {
-          result.dlink = pcsUrl;
-          result.ua = pcsUa;
+      const winner: ChannelCandidate | null =
+        await self.raceTransferredCandidates(transferred,
+          candidate.estimatedBytes);
+      if (winner !== null) {
+        result.dlink = winner.url;
+        result.ua = winner.ua;
+        result.errno = 0;
+      } else if (!result.dlink.startsWith('https://')) {
+        if (transferred.dlink.startsWith('https://')) {
+          result.dlink = transferred.dlink;
+          result.ua = '';
+        } else if (transferred.transferredPath.length > 0) {
+          result.dlink = self.pcsPathUrl(transferred.transferredPath);
+          result.ua = '';
           result.errno = 0;
-          logInfo(`[baidu] pcs path fallback ua=` +
-            `${pcsUa.length > 0 ? 'probed' : 'unprobed'}`);
+          logInfo('[baidu] pcs path fallback ua=unprobed');
         }
       }
     }

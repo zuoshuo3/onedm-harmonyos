@@ -23,7 +23,7 @@ export class NavStore {
   /** 打开一个目标页；param 是给目标页的参数对象（如 { taskId }），不需要可省略 */
   private static settingsPages: string[] = ['Licenses', 'Logs', 'Aria2Settings', 'DriveBrowser', 'ManualFilters',
     'Passwords', 'SchedulerPage', 'SiteSettingsList', 'UrlAppMapping',
-    'SettingsDownload', 'SettingsBrowser', 'SettingsEngine', 'SettingsLanguage', 'SettingsAppearance']; // r863 五子页统一压栈
+    'SettingsDownload', 'SettingsBrowser', 'SettingsEngine', 'SettingsLanguage', 'SettingsAppearance', 'PlatformAccounts', 'PlatformLogin']; // r863 五子页统一压栈
 
   static push(name: string, param?: ESObject): void {
     // r857 设置二级页关系统转场，改目标页自带整页滑入（同更多下载）

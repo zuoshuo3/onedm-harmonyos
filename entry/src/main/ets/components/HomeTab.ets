@@ -3787,9 +3787,10 @@ export struct HomeTab {
         ? (AliShare.lastLazyNeedLogin
           ? `取直链失败：${loginHintText('ali')}`
           : (AliShare.lastLazyError.length > 0 ? AliShare.lastLazyError
+          : (BaiduShare.lastLazyError.length > 0 ? BaiduShare.lastLazyError
           : (BaiduShare.lastLazyNeedLogin
           ? `取直链失败：${loginHintText('baidu')}（其他网盘可能需登录或提取码）`
-          : `取直链失败（errno=${BaiduShare.lastLazyErrno}），已自动重试/转存仍失败，请稍后再试`)))
+          : `取直链失败（errno=${BaiduShare.lastLazyErrno}），已自动重试/转存仍失败，请稍后再试`))))
         : '新建下载失败，请重试' });
     }
   }
